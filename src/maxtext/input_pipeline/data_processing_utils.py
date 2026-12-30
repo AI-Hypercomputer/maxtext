@@ -136,12 +136,47 @@ def validate_and_configure_sft_columns(data_columns, tokenizer_model, chat_templ
   ), f"Dataset column names mismatch. Expected columns to match one of {supported_columns}, but got {data_columns}"
 
 
+def _divide_for_tunix_gradient_accumulation(batch_size: int, config, *, field_name: str) -> int:
+  """Divides a step-level batch size by gradient_accumulation_steps when Tunix GA is enabled."""
+  if not config.use_tunix_gradient_accumulation:
+    return batch_size
+  grad_accum = int(config.gradient_accumulation_steps)
+  if batch_size % grad_accum != 0:
+    raise ValueError(
+        f"{field_name} ({batch_size}) must be divisible by "
+        f"gradient_accumulation_steps ({grad_accum}) when use_tunix_gradient_accumulation=True."
+    )
+  return batch_size // grad_accum
+
+
+def get_loaded_global_batch_size(config, *, is_eval: bool = False) -> int:
+  """Returns the global batch size per iterator yield, dividing by GA steps for Tunix GA."""
+  if is_eval:
+    return int(config.global_batch_size_to_load_eval)
+  return _divide_for_tunix_gradient_accumulation(
+      int(config.global_batch_size_to_load),
+      config,
+      field_name="global_batch_size_to_load",
+  )
+
+
+def get_loaded_logical_global_batch_size(config) -> int | None:
+  """Returns the logical global batch size per iterator yield, or None when unset."""
+  if not config.logical_global_batch_size_to_load:
+    return None
+  return _divide_for_tunix_gradient_accumulation(
+      int(config.logical_global_batch_size_to_load),
+      config,
+      field_name="logical_global_batch_size_to_load",
+  )
+
+
 def get_local_batch_size(config, *, is_eval: bool = False) -> int:
   """Computes local batch size based on process count and expansion factor."""
   if config.elastic_enabled:
     batch_size = elastic_utils.get_local_batch_size(config, is_eval=is_eval)
   else:
-    global_batch_size = config.global_batch_size_to_load_eval if is_eval else config.global_batch_size_to_load
+    global_batch_size = get_loaded_global_batch_size(config, is_eval=is_eval)
     batch_size = global_batch_size // jax.process_count()
   if config.expansion_factor_real_data > 1:
     # global_batch_size_to_load has been expanded in pyconfig.py when expansion_factor_real_data > 1.

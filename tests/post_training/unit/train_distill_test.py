@@ -47,6 +47,7 @@ from maxtext.trainers.post_train.distillation import lti_utils
 from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
 from maxtext.utils import sharding
+from maxtext.utils.globals import MAXTEXT_ASSETS_ROOT, MAXTEXT_CONFIGS_DIR
 from tests.utils.test_helpers import get_test_config_path
 
 DEFAULT_DATA_SHARDING = [
@@ -2051,6 +2052,30 @@ class TrainDistillTest(unittest.TestCase):
           train_distill._teacher_argv(["train_distill.py", "weight_sparsity_n=2", "max_target_length=64"]),
           ["train_distill.py", "max_target_length=64"],
       )
+    with self.subTest(name="tunix_ga"):
+      self.assertEqual(
+          train_distill._teacher_argv(
+              [
+                  "train_distill.py",
+                  "config.yml",
+                  "per_device_batch_size=2",
+                  "max_target_length=64",
+                  "--max_prefill_predict_length=32",
+                  "gradient_accumulation_steps=4",
+                  "use_tunix_gradient_accumulation=True",
+                  "weight_sparsity_n=2",
+              ]
+          ),
+          [
+              "train_distill.py",
+              "config.yml",
+              "per_device_batch_size=2",
+              "max_target_length=64",
+              "--max_prefill_predict_length=32",
+              "gradient_accumulation_steps=4",
+              "use_tunix_gradient_accumulation=True",
+          ],
+      )
     with self.subTest(name="empty"):
       self.assertEqual(train_distill._teacher_argv([]), [])
 
@@ -2642,6 +2667,8 @@ class TrainDistillTest(unittest.TestCase):
           "dcn_context_parallelism": 1,
           "context_sharding": "context",
           "optimizer_device_resident_gib": 0.0,
+          "gradient_accumulation_steps": 1,
+          "use_tunix_gradient_accumulation": True,
       }
       return SimpleNamespace(**{**defaults, **overrides})
 
@@ -3438,6 +3465,8 @@ class ShareFrozenParamsTest(unittest.TestCase):
         "distill_share_frozen_teacher_weights": True,
         "student_overrides": {"student_params_to_update": ["decoder/layers_0/"]},
         "offline_data_dir": "",
+        "gradient_accumulation_steps": 1,
+        "use_tunix_gradient_accumulation": True,
     }
     with self.subTest(name="empty_student_params"):
       with self.assertRaisesRegex(ValueError, "student_params_to_update"):
@@ -3898,6 +3927,8 @@ class DistillationConfigValidationTest(parameterized.TestCase):
         context_sharding="context",
         distill_save_trainable_params_only=True,
         student_params_to_update=[],
+        gradient_accumulation_steps=1,
+        use_tunix_gradient_accumulation=True,
     )
     with self.assertRaisesRegex(ValueError, "student_params_to_update"):
       train_distill.validate_config(cfg, is_offline=False)
@@ -3927,6 +3958,8 @@ class DistillationConfigValidationTest(parameterized.TestCase):
         context_sharding="context",
         distill_offload_unshared_teacher_params=True,
         offline_data_dir="",
+        gradient_accumulation_steps=1,
+        use_tunix_gradient_accumulation=True,
     )
     with self.assertRaisesRegex(ValueError, "distill_offload_unshared_teacher_params"):
       train_distill.validate_config(cfg, is_offline=True)
@@ -3983,6 +4016,8 @@ class DistillationConfigValidationTest(parameterized.TestCase):
         context_sharding="context",
         distill_offload_unshared_teacher_params=True,
         offline_data_dir="",
+        gradient_accumulation_steps=1,
+        use_tunix_gradient_accumulation=True,
     )
     teacher_defaults = {
         "context_parallel_load_balance": False,
@@ -4008,6 +4043,8 @@ class DistillationConfigValidationTest(parameterized.TestCase):
         context_sharding="context",
         distill_offload_unshared_teacher_params=True,
         offline_data_dir="",
+        gradient_accumulation_steps=1,
+        use_tunix_gradient_accumulation=True,
     )
     teacher_cfg = SimpleNamespace(
         context_parallel_load_balance=False,
@@ -4468,6 +4505,8 @@ class DistillationConfigValidationTest(parameterized.TestCase):
         "offline_data_dir": "",
         "packing": False,
         "enable_data_shuffling": False,
+        "gradient_accumulation_steps": 1,
+        "use_tunix_gradient_accumulation": True,
     }
     with self.subTest(name="offline_mode"):
       with self.assertRaisesRegex(ValueError, "offline_data_dir"):
@@ -4493,6 +4532,8 @@ class DistillationConfigValidationTest(parameterized.TestCase):
         "ici_context_parallelism": 1,
         "dcn_context_parallelism": 1,
         "context_sharding": "context",
+        "gradient_accumulation_steps": 1,
+        "use_tunix_gradient_accumulation": True,
     }
     unpacked_teacher = SimpleNamespace(**base, packing=False)
     packed_teacher = SimpleNamespace(**base, packing=True)
@@ -4523,6 +4564,154 @@ class DistillationConfigValidationTest(parameterized.TestCase):
     )
     train_distill.validate_config(mmap_no_reset, unpacked_teacher, is_offline=False)
     train_distill.validate_config(SimpleNamespace(**base, packing=False), packed_teacher, is_offline=False)
+
+
+class TrainDistillGradientAccumulationTest(parameterized.TestCase):
+  """Regression tests for Tunix gradient accumulation in `train_distill` and `distillation*.yml`."""
+
+  @parameterized.parameters(
+      "distillation.yml",
+      "distillation-sft.yml",
+      "distillation-qwen3.yml",
+      "distillation_gpt_oss_20b.yml",
+      "distillation_qwen3_30b_base.yml",
+      "distillation_qwen3_30b_base_pdbs8.yml",
+  )
+  def test_distillation_configs_enable_tunix_gradient_accumulation(self, config_name):
+    cfg = pyconfig.initialize(
+        ["", os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", config_name), "skip_jax_distributed_system=True"]
+    )
+    self.assertTrue(cfg.use_tunix_gradient_accumulation)
+
+  def test_validate_config_rejects_ga_without_tunix_ga(self):
+    base = {
+        "context_parallel_load_balance": False,
+        "ici_context_parallelism": 1,
+        "dcn_context_parallelism": 1,
+        "context_sharding": "context",
+    }
+    with self.assertRaisesRegex(ValueError, "use_tunix_gradient_accumulation=True"):
+      train_distill.validate_config(
+          SimpleNamespace(**base, gradient_accumulation_steps=2, use_tunix_gradient_accumulation=False),
+          is_offline=True,
+      )
+    train_distill.validate_config(
+        SimpleNamespace(**base, gradient_accumulation_steps=2, use_tunix_gradient_accumulation=True),
+        is_offline=True,
+    )
+    train_distill.validate_config(
+        SimpleNamespace(**base, gradient_accumulation_steps=1, use_tunix_gradient_accumulation=False),
+        is_offline=True,
+    )
+
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_rejects_mismatched_use_tunix_gradient_accumulation(self, mock_pyconfig_init, unused_mock_pathways):
+    """main() rejects mismatched use_tunix_gradient_accumulation between student and teacher."""
+    mock_global = mock.Mock(
+        student_overrides={},
+        teacher_overrides={"load_parameters_path": "gs://teacher"},
+        offline_data_dir=None,
+        base_output_directory="",
+        run_name="",
+        distill_beta=0.0,
+        distill_layer_indices=None,
+        distill_fused_lm_head=False,
+        distill_lm_head_chunks=8,
+    )
+    shared = {"per_device_batch_size": 2, "max_target_length": 64, "gradient_accumulation_steps": 2, "distill_beta": 0.0}
+    mock_student_cfg = mock.Mock(**shared, distill_fused_lm_head=False, use_tunix_gradient_accumulation=True)
+    mock_teacher_cfg = mock.Mock(**shared, distill_fused_lm_head=False, use_tunix_gradient_accumulation=False)
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    with self.assertRaisesRegex(ValueError, "use_tunix_gradient_accumulation"):
+      train_distill.main(["train_distill.py", "config.yml"])
+
+  @parameterized.named_parameters(
+      ("hf", "hf", "hf"),
+      ("grain_hf", "grain", "hf"),
+  )
+  def test_train_distill_gradient_accumulation_microbatch_and_step_counts(self, dataset_type, grain_file_type):
+    num_devices = jax.device_count()
+    ga_steps = 2
+    train_steps = 2
+    num_rows = max(64, num_devices * 16)
+    rows_per_fwd = []
+
+    orig_prepare = train_distill.MaxTextDistillationTrainer._prepare_inputs
+    orig_train_distill = train_distill.train_distill
+
+    def spy_prepare(trainer_self, input_data):
+      rows_per_fwd.append(int(input_data.input_tokens.shape[0]))
+      return orig_prepare(trainer_self, input_data)
+
+    def random_teacher(student_cfg, teacher_cfg, *args, **kwargs):
+      teacher_cfg.get_keys()["load_parameters_path"] = ""
+      return orig_train_distill(student_cfg, teacher_cfg, *args, **kwargs)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      text_path = os.path.join(tmp_dir, "text.jsonl")
+      with open(text_path, "w", encoding="utf-8") as f:
+        for i in range(num_rows):
+          f.write(json.dumps({"text": f"sample {i} " + "lorem ipsum dolor sit amet " * 3}) + "\n")
+
+      tiny = [
+          "base_emb_dim=32",
+          "base_num_query_heads=2",
+          "base_num_kv_heads=2",
+          "base_mlp_dim=64",
+          "base_num_decoder_layers=2",
+          "head_dim=16",
+      ]
+      argv = [
+          "",
+          os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "distillation.yml"),
+          f"base_output_directory={tmp_dir}",
+          "run_name=kd_ga_e2e",
+          f"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'qwen3-tokenizer')}",
+          "tokenizer_type=huggingface",
+          f"dataset_type={dataset_type}",
+          f"grain_file_type={grain_file_type}",
+          "hf_path=json",
+          f"hf_train_files={text_path}",
+          "train_split=train",
+          "enable_data_shuffling=False",
+          "student_overrides.model_name=default",
+          "teacher_overrides.model_name=default",
+          "teacher_overrides.load_parameters_path=/unused",
+          "vocab_size=151936",
+          "teacher_overrides.vocab_size=151936",
+          "packing=false",
+          "max_target_length=16",
+          "add_bos=False",
+          "add_eos=False",
+          "per_device_batch_size=1",
+          f"gradient_accumulation_steps={ga_steps}",
+          f"steps={train_steps}",
+          "enable_checkpointing=False",
+          "attention=dot_product",
+          "scan_layers=False",
+          "eval_interval=0",
+          "enable_goodput_recording=False",
+          "monitor_goodput=False",
+          "skip_jax_distributed_system=True",
+          "grain_worker_count=0",
+          *tiny,
+          *[f"teacher_overrides.{t}" for t in tiny],
+      ]
+      with (
+          mock.patch.object(
+              train_distill.MaxTextDistillationTrainer, "_prepare_inputs", autospec=True, side_effect=spy_prepare
+          ),
+          mock.patch.object(train_distill, "train_distill", side_effect=random_teacher),
+      ):
+        train_distill.main(argv)
+
+    expected_micro = num_devices
+    expected_step = expected_micro * ga_steps
+    self.assertEqual(rows_per_fwd, [expected_micro] * (train_steps * ga_steps))
+    per_step = [sum(rows_per_fwd[i : i + ga_steps]) for i in range(0, len(rows_per_fwd), ga_steps)]
+    self.assertEqual(per_step, [expected_step] * train_steps)
 
 
 if __name__ == "__main__":

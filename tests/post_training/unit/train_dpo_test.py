@@ -15,19 +15,23 @@
 """Unit tests for train_dpo.py."""
 
 import dataclasses
+import json
 import os
 import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
+from absl.testing import parameterized
+import jax
 from jax.sharding import Mesh
 import pytest
+from tunix.sft.dpo.dpo_trainer import DPOTrainer
 
 from maxtext.configs import pyconfig
 from maxtext.trainers.post_train.dpo import train_dpo
 from maxtext.utils import maxtext_utils
 from maxtext.utils import sharding
-from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
+from maxtext.utils.globals import MAXTEXT_ASSETS_ROOT, MAXTEXT_CONFIGS_DIR
 
 pytestmark = [pytest.mark.post_training]
 
@@ -36,6 +40,7 @@ class TrainDPOTest(unittest.TestCase):
   """Tests for train_dpo.py."""
 
   def _valid_config(self, **overrides):
+    """Returns a minimal valid config stub for `train_dpo.validate_config`."""
     defaults = {
         "optimizer_memory_host_offload": False,
         "num_vocab_tiling": 1,
@@ -43,6 +48,8 @@ class TrainDPOTest(unittest.TestCase):
         "ici_context_parallelism": 1,
         "dcn_context_parallelism": 1,
         "context_sharding": "context",
+        "gradient_accumulation_steps": 1,
+        "use_tunix_gradient_accumulation": True,
     }
     return SimpleNamespace(**{**defaults, **overrides})
 
@@ -92,6 +99,7 @@ class TrainDPOTest(unittest.TestCase):
         eval_interval=-1,
         steps=10,
         gradient_accumulation_steps=1,
+        use_tunix_gradient_accumulation=True,
         checkpoint_dir="",
         dpo=SimpleNamespace(
             algo="dpo",
@@ -155,6 +163,114 @@ class TrainDPOTest(unittest.TestCase):
           tunix_cfg = train_dpo.get_tunix_config(mt_config)
           expected = mt_config.checkpoint_dir if enable_checkpointing else None
           self.assertEqual(tunix_cfg.checkpoint_root_directory, expected)
+
+  def test_dpo_yml_enables_tunix_gradient_accumulation(self):
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      mt_config = pyconfig.initialize_pydantic(
+          ["", os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "dpo.yml")],
+          run_name="test",
+          base_output_directory=tmp_dir,
+          tensorboard_dir=tmp_dir,
+          skip_jax_distributed_system=True,
+      )
+    self.assertTrue(mt_config.use_tunix_gradient_accumulation)
+
+  def test_validate_config_rejects_ga_without_tunix_ga(self):
+    config = self._valid_config(gradient_accumulation_steps=2, use_tunix_gradient_accumulation=False)
+    with self.assertRaisesRegex(ValueError, "use_tunix_gradient_accumulation=True"):
+      train_dpo.validate_config(config)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      with self.assertRaisesRegex(ValueError, "use_tunix_gradient_accumulation=True"):
+        pyconfig.initialize_pydantic(
+            ["", os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "dpo.yml")],
+            run_name="test",
+            base_output_directory=tmp_dir,
+            tensorboard_dir=tmp_dir,
+            gradient_accumulation_steps=2,
+            use_tunix_gradient_accumulation=False,
+            skip_jax_distributed_system=True,
+        )
+
+
+class TrainDPOGradientAccumulationTest(parameterized.TestCase):
+  """End-to-end tests verifying DPO/ORPO gradient accumulation consumes g micro-batches per optimizer step."""
+
+  @parameterized.named_parameters(
+      ("hf_dpo", "hf", "hf", "dpo"),
+      ("grain_hf_dpo", "grain", "hf", "dpo"),
+      ("hf_orpo", "hf", "hf", "orpo"),
+  )
+  def test_dpo_gradient_accumulation_microbatch_and_step_counts(self, dataset_type, grain_file_type, algo):
+    num_devices = jax.device_count()
+    ga_steps = 2
+    train_steps = 2
+    num_rows = max(64, num_devices * 16)
+    rows_per_fwd = []
+
+    orig_prepare = DPOTrainer._prepare_inputs  # pylint: disable=protected-access
+
+    def spy_prepare(trainer_self, training_input):
+      chosen = training_input.chosen_ids if hasattr(training_input, "chosen_ids") else training_input["chosen_ids"]
+      rows_per_fwd.append(int(chosen.shape[0]))
+      return orig_prepare(trainer_self, training_input)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      pref_path = os.path.join(tmp_dir, "pref.jsonl")
+      with open(pref_path, "w", encoding="utf-8") as f:
+        for i in range(num_rows):
+          f.write(
+              json.dumps({"chosen": f"Human: q {i}? Assistant: yes {i}", "rejected": f"Human: q {i}? Assistant: no {i}"})
+              + "\n"
+          )
+
+      cfg = pyconfig.initialize_pydantic(
+          [
+              "",
+              os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "dpo.yml"),
+              f"base_output_directory={tmp_dir}",
+              "run_name=dpo_ga_e2e",
+              f"tokenizer_path={os.path.join(MAXTEXT_ASSETS_ROOT, 'tokenizers', 'qwen3-tokenizer')}",
+              "tokenizer_type=huggingface",
+              f"dataset_type={dataset_type}",
+              f"grain_file_type={grain_file_type}",
+              "hf_path=json",
+              f"hf_train_files={pref_path}",
+              "train_split=train",
+              "enable_data_shuffling=False",
+              "per_device_batch_size=1",
+              f"gradient_accumulation_steps={ga_steps}",
+              f"steps={train_steps}",
+              "max_target_length=64",
+              "scan_layers=False",
+              "override_model_config=True",
+              "attention=dot_product",
+              "enable_checkpointing=False",
+              "eval_interval=0",
+              "skip_jax_distributed_system=True",
+              "grain_worker_count=0",
+              "base_emb_dim=32",
+              "base_num_query_heads=2",
+              "base_num_kv_heads=2",
+              "base_mlp_dim=64",
+              "base_num_decoder_layers=2",
+              "head_dim=16",
+              f"dpo.algo={algo}",
+              f"ici_data_parallelism={num_devices}",
+              "mesh_axes=['data']",
+              "logical_axis_rules=[['batch','data']]",
+              "data_sharding=['data']",
+          ]
+      )
+      train_dpo.validate_config(cfg)
+      with mock.patch.object(DPOTrainer, "_prepare_inputs", autospec=True, side_effect=spy_prepare):
+        train_dpo.train(cfg)
+
+    expected_micro = num_devices
+    expected_step = expected_micro * ga_steps
+    self.assertEqual(rows_per_fwd, [expected_micro] * (train_steps * ga_steps))
+    per_step = [sum(rows_per_fwd[i : i + ga_steps]) for i in range(0, len(rows_per_fwd), ga_steps)]
+    self.assertEqual(per_step, [expected_step] * train_steps)
 
 
 if __name__ == "__main__":

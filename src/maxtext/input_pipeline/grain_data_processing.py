@@ -839,8 +839,6 @@ def sft_preprocessing_pipeline(
       if local_batch_size is not None
       else data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
   )
-  if not is_eval and getattr(config, "use_tunix_gradient_accumulation", False):
-    batch_size = batch_size // config.gradient_accumulation_steps
   dataset = data_processing_utils.format_and_batch(
       dataset,
       config,
@@ -1014,8 +1012,6 @@ def vision_sft_preprocessing_pipeline(
     dataset = dataset.map(input_pipeline_utils.ExtractAudios())
 
   batch_size = data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
-  if not is_eval and config.use_tunix_gradient_accumulation:
-    batch_size = batch_size // config.gradient_accumulation_steps
 
   dataset = dataset.batch(batch_size, drop_remainder=True)
   if image_column:
@@ -1256,12 +1252,13 @@ def _make_elastic_iterator(dataset, config, preprocessing_fn, shard_index=None, 
   If `preprocessing_fn` returns an IterDataset (packing or a mixture over virtual shards), the iterator keeps one
   state per virtual shard; Grain does not support multiprocessing for it, and a padded logical batch is padded per host.
   """
-  physical_batch_size = input_pipeline_utils.get_all_replicas_batch_size(config, config.global_batch_size_to_load)
-  logical_batch_size = (
-      input_pipeline_utils.get_all_replicas_batch_size(config, config.logical_global_batch_size_to_load)
-      if config.logical_global_batch_size_to_load
-      else physical_batch_size
-  )
+  loaded_global_batch = data_processing_utils.get_loaded_global_batch_size(config, is_eval=False)
+  physical_batch_size = input_pipeline_utils.get_all_replicas_batch_size(config, loaded_global_batch)
+  logical_loaded = data_processing_utils.get_loaded_logical_global_batch_size(config)
+  if logical_loaded is not None:
+    logical_batch_size = input_pipeline_utils.get_all_replicas_batch_size(config, logical_loaded)
+  else:
+    logical_batch_size = physical_batch_size
   shard_options = grain.ShardOptions(
       shard_index=shard_index if shard_index is not None else jax.process_index(),
       shard_count=shard_count if shard_count is not None else jax.process_count(),
@@ -1325,10 +1322,8 @@ def make_grain_train_iterator(
   the data source does not open every file to count its records.
   """
   _check_file_instructions(config, file_instructions)
-  assert (
-      config.global_batch_size_to_load % global_mesh.size == 0
-  ), "Batch size should be divisible by number of global devices."
-
+  loaded_global_batch_size = data_processing_utils.get_loaded_global_batch_size(config, is_eval=False)
+  assert loaded_global_batch_size % global_mesh.size == 0, "Batch size should be divisible by number of global devices."
   pipeline_fn = _get_pipeline_fn(config)
   # The mmap_npy index is sharded among every data replica, so it holds the samples of all of them.
   mmap_npy_num_samples = (
@@ -1342,7 +1337,7 @@ def make_grain_train_iterator(
       seed=config.data_shuffle_seed,
       split_ratio=config.mmap_npy_split or None,
       split_index=0,
-      batch_size=config.global_batch_size_to_load,
+      batch_size=loaded_global_batch_size,
   )
 
   grain_train_files = config.grain_train_files
@@ -1447,7 +1442,7 @@ def make_grain_train_iterator(
     if config.grain_use_elastic_iterator:
       preprocessing_fn = functools.partial(_make_elastic_iterator, config=config, preprocessing_fn=preprocessing_fn)
 
-    global_shape = (config.global_batch_size_to_load, config.max_target_length)
+    global_shape = (loaded_global_batch_size, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(
         get_ds_fn,
         preprocessing_fn,

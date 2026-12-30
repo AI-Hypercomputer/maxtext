@@ -72,6 +72,7 @@ def vision_sft_preprocessing_pipeline(
     text_columns,
     image_column,
     global_batch_size,
+    is_eval: bool = False,
 ):
   """pipeline for multimodal SFT with HF dataset"""
 
@@ -87,13 +88,18 @@ def vision_sft_preprocessing_pipeline(
   # Tunix GA requires per-micro-batch slicing at the data level,
   # whereas Native GA processes the full batch and splits it internally.
   if config.elastic_enabled:
-    local_batch_size = elastic_utils.get_local_batch_size(config)
+    batch_size = elastic_utils.get_local_batch_size(config, is_eval=is_eval)
   else:
-    local_batch_size = global_batch_size // jax.process_count()
-  if config.use_tunix_gradient_accumulation:
-    batch_size = local_batch_size // config.gradient_accumulation_steps
-  else:
-    batch_size = local_batch_size
+    if not is_eval and config.use_tunix_gradient_accumulation:
+      grad_accum = int(config.gradient_accumulation_steps)
+      if global_batch_size % grad_accum != 0:
+        raise ValueError(
+            f"global_batch_size ({global_batch_size}) must be divisible by "
+            f"gradient_accumulation_steps ({grad_accum}) when use_tunix_gradient_accumulation=True."
+        )
+      batch_size = (global_batch_size // grad_accum) // jax.process_count()
+    else:
+      batch_size = global_batch_size // jax.process_count()
 
   # for multi-epoch with shuffle, shuffle each epoch with different seeds then concat
   import datasets  # pylint: disable=import-outside-toplevel
@@ -275,6 +281,7 @@ def preprocessing_pipeline(
     chat_template: Optional[str] = None,
     formatting_func_path: Optional[str] = None,
     formatting_func_kwargs: Optional[dict] = None,
+    is_eval: bool = False,
 ):
   """pipeline for preprocessing HF dataset"""
   import datasets  # pylint: disable=import-outside-toplevel
@@ -283,13 +290,21 @@ def preprocessing_pipeline(
   # Tunix GA requires per-micro-batch slicing at the data level,
   # whereas Native GA processes the full batch and splits it internally.
   if config.elastic_enabled:
-    local_batch_size = elastic_utils.get_local_batch_size(config)
+    batch_size = elastic_utils.get_local_batch_size(config, is_eval=is_eval)
   else:
-    local_batch_size = global_batch_size // jax.process_count()
-  if use_tunix_gradient_accumulation:
-    batch_size = local_batch_size // num_microbatches
-  else:
-    batch_size = local_batch_size
+    if not is_eval and use_tunix_gradient_accumulation:
+      if global_batch_size % num_microbatches != 0:
+        raise ValueError(
+            f"global_batch_size ({global_batch_size}) must be divisible by "
+            f"num_microbatches ({num_microbatches}) when use_tunix_gradient_accumulation=True."
+        )
+      loaded_global_batch_size = global_batch_size // num_microbatches
+      assert (
+          loaded_global_batch_size % global_mesh.size == 0
+      ), "Per-microbatch global batch size should be divisible by number of global devices."
+      batch_size = loaded_global_batch_size // jax.process_count()
+    else:
+      batch_size = global_batch_size // jax.process_count()
 
   # for multi-epoch with shuffle, shuffle each epoch with different seeds then concat
   if shuffle and num_epoch > 1:
@@ -493,6 +508,7 @@ def make_hf_train_iterator(
         text_columns=config.train_data_columns,
         image_column=config.train_image_column,
         global_batch_size=config.global_batch_size_to_load,
+        is_eval=False,
     )
   else:
     train_iter = preprocessing_pipeline(
@@ -525,6 +541,7 @@ def make_hf_train_iterator(
         formatting_func_path=config.formatting_func_path,
         formatting_func_kwargs=config.formatting_func_kwargs,
         grain_worker_count=config.grain_worker_count,
+        is_eval=False,
     )
   return train_iter
 
@@ -559,6 +576,7 @@ def make_hf_eval_iterator(
         text_columns=config.eval_data_columns,
         image_column=config.eval_image_column,
         global_batch_size=config.global_batch_size_to_load_eval,
+        is_eval=True,
     )
   else:
     eval_iter = preprocessing_pipeline(
@@ -589,5 +607,6 @@ def make_hf_eval_iterator(
         formatting_func_path=config.formatting_func_path,
         formatting_func_kwargs=config.formatting_func_kwargs,
         grain_worker_count=config.grain_worker_count,
+        is_eval=True,
     )
   return eval_iter

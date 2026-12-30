@@ -32,6 +32,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from maxtext.input_pipeline import data_processing_utils
 from maxtext.input_pipeline import grain_data_processing
 from maxtext.input_pipeline import input_pipeline_utils
 from maxtext.input_pipeline import multihost_dataloading
@@ -195,7 +196,7 @@ class SyntheticDataIterator:
   @staticmethod
   def raw_generate_synthetic_data(config: pyconfig.HyperParameters, is_training: bool = True):
     """Generates a single batch of synthetic data"""
-    batch_size = config.global_batch_size_to_load if is_training else config.global_batch_size_to_load_eval
+    batch_size = data_processing_utils.get_loaded_global_batch_size(config, is_eval=not is_training)
     # When several data replicas share this process (threaded DiLoCo), `global_batch_size_to_load` is one replica's
     # batch. Build the batch of all replicas and keep this replica's rows, so replica i gets the same rows as replica i
     # of SPMD DiLoCo, which splits one global batch along its first axis. With one replica this is the full batch.
@@ -205,8 +206,10 @@ class SyntheticDataIterator:
     # exactly as they would be for the unpadded batch of the full job, so a padded run trains on the same rows, and
     # the rows beyond them are zero with zero segmentation, which the loss masks out.
     logical_batch_size = batch_size
-    if is_training and config.logical_global_batch_size_to_load is not None:
-      logical_batch_size = min(config.logical_global_batch_size_to_load, batch_size)
+    if is_training:
+      logical_loaded = data_processing_utils.get_loaded_logical_global_batch_size(config)
+      if logical_loaded is not None:
+        logical_batch_size = min(logical_loaded, batch_size)
     # Generate the logical rows of every replica with the shapes the unpadded full job uses, so they are bit-identical
     # to its rows, then zero-pad each replica's block to `batch_size` rows (segmentation 0 masks the padding rows).
     logical_rows = logical_batch_size * num_replicas
@@ -324,7 +327,7 @@ class PlaceHolderDataIterator:
         iterator loads `global_batch_size_to_load_eval` rows instead, and every host has
         to contribute the same number of rows to the global batch.
     """
-    global_batch_size_to_load = config.global_batch_size_to_load if is_training else config.global_batch_size_to_load_eval
+    global_batch_size_to_load = data_processing_utils.get_loaded_global_batch_size(config, is_eval=not is_training)
     batch_size = global_batch_size_to_load // jax.process_count()
     neg_ones = np.full((batch_size, config.max_target_length), -1, dtype=np.int32)
     batch = {

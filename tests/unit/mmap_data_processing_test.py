@@ -1428,6 +1428,8 @@ class TestMMapPretrainPipeline:
     config.train_data_columns = ["text"]
     config.max_target_length = max_target_length
     config.global_batch_size_to_load = batch_size
+    config.use_tunix_gradient_accumulation = False
+    config.gradient_accumulation_steps = 1
     config.expansion_factor_real_data = 1
     config.elastic_enabled = False
     config.packing = packing
@@ -1932,6 +1934,8 @@ class GrainMmapNpyEvalConfigTest(TestCase):
     return SimpleNamespace(
         global_batch_size_to_load=8,
         global_batch_size_to_load_eval=4,
+        use_tunix_gradient_accumulation=False,
+        gradient_accumulation_steps=1,
         max_target_length=128,
         grain_file_type="mmap_npy",
         eval_steps=3,
@@ -2062,6 +2066,43 @@ class GrainMmapNpyEvalConfigTest(TestCase):
   def test_one_data_replica_has_no_blend_window(self):
     self.assertIsNone(self._capture_dataset_config(self._config("99,1")).blend_shard_window)
 
+  def test_mmap_npy_train_tunix_ga_keeps_num_samples_and_divides_blend_window(self):
+    """Train mmap_npy keeps num_samples at step scale while dividing blend_shard_window for Tunix GA."""
+    config = self._config("99,1")
+    config.use_tunix_gradient_accumulation = True
+    config.gradient_accumulation_steps = 2
+    config.num_data_replicas_per_process = 2
+    config.data_replica_index = 0
+    config.grain_train_files = "unused"
+    config.grain_train_mixture_config_path = ""
+    config.grain_train_file_manifest_path = ""
+    config.enable_data_shuffling = False
+    config.grain_worker_count = 0
+    config.grain_num_threads = 1
+    config.grain_prefetch_buffer_size = 1
+    config.grain_per_worker_buffer_size = 1
+    config.train_data_columns = ("text",)
+    config.tokenize_train_data = False
+    config.generate_padding_batch_train = False
+    config.use_dpo = False
+    config.num_epoch = 1
+    config.elastic_enabled = False
+    config.grain_use_elastic_iterator = False
+    config.enable_diloco = False
+    config.expansion_factor_real_data = 1
+
+    with (
+        mock.patch.object(grain_data_processing, "_get_pipeline_fn", return_value=lambda **_kwargs: object()),
+        mock.patch.object(grain_data_processing, "get_datasets", return_value=object()) as get_datasets,
+        mock.patch.object(grain_data_processing.multihost_dataloading, "MultiHostDataLoadIterator"),
+    ):
+      grain_data_processing.make_grain_train_iterator(config, SimpleNamespace(size=1), [0])
+
+    dataset_config = get_datasets.call_args.kwargs["dataset_config"]
+    # 10 steps * 2 replicas * 8 step_batch = 160 samples total; blend_shard_window = 2 replicas * (8 // 2) = 8.
+    self.assertEqual(dataset_config.num_samples, 160)
+    self.assertEqual(dataset_config.blend_shard_window, 8)
+
 
 @pytest.mark.cpu_only
 class GrainMmapNpyDataReplicaTest(TestCase):
@@ -2130,6 +2171,20 @@ class GrainMmapNpyDataReplicaTest(TestCase):
       for batch in batches:
         self.assertEqual(batch.shape[0], replica_batch)
         self.assertTrue((batch != self.EOD).any(axis=1).all(), "padding row in a training batch")
+
+  def test_tunix_gradient_accumulation_yields_microbatches_for_all_steps(self):
+    """Per-replica mmap_npy iterator yields STEPS * GA micro-batches without exhausting num_samples."""
+    replica_batch = self.config.global_batch_size_to_load // self.NUM_REPLICAS
+    cfg = self._replica_config(0).replace(
+        global_batch_size_to_load=replica_batch * 2,
+        use_tunix_gradient_accumulation=True,
+        gradient_accumulation_steps=2,
+    )
+    batches = self._batches(cfg, self.STEPS * 2)
+    self.assertEqual(len(batches), self.STEPS * 2)
+    for batch in batches:
+      self.assertEqual(batch.shape[0], replica_batch)
+      self.assertTrue((batch != self.EOD).any(axis=1).all(), "padding row in a training batch")
 
   def test_replicas_split_each_global_batch_into_mixed_parts(self):
     control = self._batches(self.config, self.STEPS)
@@ -3237,6 +3292,8 @@ class TestMegatronNpyFixedLengthOutput:
         max_target_length=seq_length,
         use_truncation=False,
         global_batch_size_to_load=4,
+        use_tunix_gradient_accumulation=False,
+        gradient_accumulation_steps=1,
         expansion_factor_real_data=1,
         elastic_enabled=False,
         packing=False,
@@ -3314,6 +3371,8 @@ class TestMegatronNpyFixedLengthOutput:
           max_target_length=seq_length,
           use_truncation=False,
           global_batch_size_to_load=4,
+          use_tunix_gradient_accumulation=False,
+          gradient_accumulation_steps=1,
           expansion_factor_real_data=1,
           elastic_enabled=False,
           packing=False,

@@ -281,6 +281,8 @@ def _elastic_preprocessing_fn(global_batch):
       grain_num_threads=0,
       grain_prefetch_buffer_size=1,
       packing=False,
+      use_tunix_gradient_accumulation=False,
+      gradient_accumulation_steps=1,
   )
   return functools.partial(
       grain_data_processing._make_elastic_iterator, config=config, preprocessing_fn=lambda dataset: dataset

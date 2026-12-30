@@ -22,6 +22,7 @@ import os.path
 from unittest.mock import MagicMock
 
 import datasets
+import grain.python as grain
 import jax
 from jax.sharding import Mesh
 from jax.experimental import mesh_utils
@@ -544,6 +545,270 @@ class TrainingObjectiveTransformTest(unittest.TestCase):
     pad_ops = [op for op in operations if isinstance(op, input_pipeline_utils.PadOrTrimToMaxLength)]
     self.assertEqual(len(pad_ops), 1)
     self.assertEqual(pad_ops[0].pad_id, 2)
+
+
+class HfTunixGradientAccumulationBatchSizeTest(unittest.TestCase):
+  """Regression tests for HF vision SFT and text pipelines with elastic_enabled and Tunix GA."""
+
+  @staticmethod
+  def _vision_sft_batch_size(config, *, global_batch_size, is_eval, devices_per_host=4, process_count=1):
+    """Runs vision_sft_preprocessing_pipeline with lightweight mocks and returns (batch_size, prefetch_buffer_size)."""
+    dataset = mock.MagicMock()
+    dataset.features = ["prompt", "completion", "image"]
+    dataset.select_columns.return_value = dataset
+    dataset.map.return_value = dataset
+    tokenizer = SimpleNamespace(pad_token_id=0, unk_token_id=1, bos_token_id=2)
+
+    with (
+        mock.patch.object(hf_data_processing.transformers.AutoTokenizer, "from_pretrained", return_value=tokenizer),
+        mock.patch.object(hf_data_processing.mm_processor, "reformatted_prompt_needs_bos", return_value=False),
+        mock.patch.object(hf_data_processing.input_pipeline_utils, "HFDataSource", return_value=[object()]),
+        mock.patch.object(hf_data_processing.grain, "DataLoader", return_value=object()) as data_loader,
+        mock.patch.object(hf_data_processing.multihost_dataloading, "MultiHostDataLoadIterator", return_value=object()),
+        mock.patch.object(hf_data_processing.jax, "process_count", return_value=process_count),
+        mock.patch.object(hf_data_processing.elastic_utils, "get_devices_per_host", return_value=devices_per_host),
+    ):
+      hf_data_processing.vision_sft_preprocessing_pipeline(
+          dataset=dataset,
+          config=config,
+          dataloading_host_index=0,
+          dataloading_host_count=1,
+          global_mesh=SimpleNamespace(size=devices_per_host),
+          text_columns=["prompt", "completion"],
+          image_column="image",
+          global_batch_size=global_batch_size,
+          is_eval=is_eval,
+      )
+
+    operations = data_loader.call_args.kwargs["operations"]
+    batch_op = next(op for op in operations if isinstance(op, grain.Batch))
+    read_options = data_loader.call_args.kwargs["read_options"]
+    return batch_op.batch_size, read_options.prefetch_buffer_size
+
+  @staticmethod
+  def _text_pipeline_batch_size(
+      config,
+      *,
+      global_batch_size,
+      use_tunix_ga,
+      num_microbatches,
+      is_eval=False,
+      devices_per_host=4,
+      process_count=1,
+      mesh_size=4,
+  ):
+    """Runs preprocessing_pipeline with lightweight mocks and returns the configured grain.Batch size."""
+    dataset = mock.MagicMock()
+    dataset.select_columns.return_value = dataset
+    tokenizer = SimpleNamespace(pad_token_id=0, unk_token_id=1, bos_token_id=2)
+
+    with (
+        mock.patch.object(hf_data_processing.transformers.AutoTokenizer, "from_pretrained", return_value=tokenizer),
+        mock.patch.object(hf_data_processing.input_pipeline_utils, "HFDataSource", return_value=[object()]),
+        mock.patch.object(hf_data_processing.grain, "DataLoader", return_value=object()) as data_loader,
+        mock.patch.object(hf_data_processing.multihost_dataloading, "MultiHostDataLoadIterator", return_value=object()),
+        mock.patch.object(hf_data_processing.jax, "process_count", return_value=process_count),
+        mock.patch.object(hf_data_processing.elastic_utils, "get_devices_per_host", return_value=devices_per_host),
+    ):
+      hf_data_processing.preprocessing_pipeline(
+          dataloading_host_index=0,
+          dataloading_host_count=1,
+          global_mesh=SimpleNamespace(size=mesh_size),
+          dataset=dataset,
+          config=config,
+          data_column_names=("text",),
+          tokenize=False,
+          tokenizer_path="unused",
+          hf_access_token=None,
+          global_batch_size=global_batch_size,
+          max_target_length=8,
+          shuffle=False,
+          data_shuffle_seed=0,
+          packing=False,
+          use_dpo=False,
+          use_sft=False,
+          use_tunix_gradient_accumulation=use_tunix_ga,
+          num_microbatches=num_microbatches,
+          is_eval=is_eval,
+      )
+
+    operations = data_loader.call_args.kwargs["operations"]
+    batch_op = next(op for op in operations if isinstance(op, grain.Batch))
+    return batch_op.batch_size
+
+  def test_vision_sft_non_elastic_divides_train_only(self):
+    """Non-elastic vision SFT divides only train batches by gradient_accumulation_steps."""
+    cfg = SimpleNamespace(
+        elastic_enabled=False,
+        use_tunix_gradient_accumulation=True,
+        gradient_accumulation_steps=2,
+        enable_data_shuffling=False,
+        num_epoch=1,
+        default_prompt="",
+        image_placeholder="<image>",
+        model_name="default",
+        tokenizer_path="unused",
+        hf_access_token=None,
+        max_target_length=8,
+        max_num_images_per_example=1,
+        use_mrope=False,
+        grain_worker_count=0,
+    )
+    self.assertEqual(self._vision_sft_batch_size(cfg, global_batch_size=8, is_eval=False), (4, 16))
+    self.assertEqual(self._vision_sft_batch_size(cfg, global_batch_size=8, is_eval=True), (8, 32))
+
+  def test_vision_sft_elastic_does_not_double_divide(self):
+    """Elastic vision SFT uses elastic_utils.get_local_batch_size directly without dividing by GA."""
+    cfg = SimpleNamespace(
+        elastic_enabled=True,
+        per_device_batch_size=1,
+        eval_per_device_batch_size=3,
+        use_tunix_gradient_accumulation=True,
+        gradient_accumulation_steps=2,
+        enable_data_shuffling=False,
+        num_epoch=1,
+        default_prompt="",
+        image_placeholder="<image>",
+        model_name="default",
+        tokenizer_path="unused",
+        hf_access_token=None,
+        max_target_length=8,
+        max_num_images_per_example=1,
+        use_mrope=False,
+        grain_worker_count=0,
+    )
+    self.assertEqual(self._vision_sft_batch_size(cfg, global_batch_size=8, is_eval=False), (4, 16))
+    self.assertEqual(self._vision_sft_batch_size(cfg, global_batch_size=12, is_eval=True), (12, 48))
+
+  def test_vision_sft_rejects_non_divisible_global_batch_size(self):
+    """Non-elastic vision SFT rejects global_batch_size not divisible by gradient_accumulation_steps."""
+    cfg = SimpleNamespace(
+        elastic_enabled=False,
+        use_tunix_gradient_accumulation=True,
+        gradient_accumulation_steps=4,
+        enable_data_shuffling=False,
+        num_epoch=1,
+        default_prompt="",
+        image_placeholder="<image>",
+        model_name="default",
+        tokenizer_path="unused",
+        hf_access_token=None,
+        max_target_length=8,
+        max_num_images_per_example=1,
+        use_mrope=False,
+        grain_worker_count=0,
+    )
+    with self.assertRaisesRegex(ValueError, "must be divisible"):
+      self._vision_sft_batch_size(cfg, global_batch_size=6, is_eval=False)
+
+  def test_preprocessing_pipeline_elastic_and_non_elastic_tunix_ga(self):
+    """Text preprocessing_pipeline avoids elastic double-division and validates non-elastic division."""
+    elastic_cfg = SimpleNamespace(
+        elastic_enabled=True,
+        per_device_batch_size=1,
+        eval_per_device_batch_size=3,
+        training_objective="causal_lm",
+    )
+    self.assertEqual(
+        self._text_pipeline_batch_size(
+            elastic_cfg,
+            global_batch_size=8,
+            use_tunix_ga=True,
+            num_microbatches=2,
+            is_eval=False,
+        ),
+        4,
+    )
+    self.assertEqual(
+        self._text_pipeline_batch_size(
+            elastic_cfg,
+            global_batch_size=12,
+            use_tunix_ga=False,
+            num_microbatches=2,
+            is_eval=True,
+        ),
+        12,
+    )
+
+    non_elastic_cfg = SimpleNamespace(elastic_enabled=False, training_objective="causal_lm")
+    self.assertEqual(
+        self._text_pipeline_batch_size(
+            non_elastic_cfg,
+            global_batch_size=8,
+            use_tunix_ga=True,
+            num_microbatches=2,
+            mesh_size=4,
+        ),
+        4,
+    )
+    self.assertEqual(
+        self._text_pipeline_batch_size(
+            non_elastic_cfg,
+            global_batch_size=8,
+            use_tunix_ga=True,
+            num_microbatches=2,
+            is_eval=True,
+            mesh_size=4,
+        ),
+        8,
+    )
+    with self.assertRaisesRegex(ValueError, "must be divisible"):
+      self._text_pipeline_batch_size(
+          non_elastic_cfg,
+          global_batch_size=6,
+          use_tunix_ga=True,
+          num_microbatches=4,
+          mesh_size=1,
+      )
+    with self.assertRaisesRegex(AssertionError, "Per-microbatch global batch size"):
+      self._text_pipeline_batch_size(
+          non_elastic_cfg,
+          global_batch_size=12,
+          use_tunix_ga=True,
+          num_microbatches=2,
+          mesh_size=4,
+      )
+
+  def test_make_hf_eval_iterator_forwards_is_eval_true(self):
+    """make_hf_eval_iterator passes is_eval=True and leaves use_tunix_gradient_accumulation disabled."""
+    cfg = SimpleNamespace(
+        use_sft=False,
+        use_multimodal=False,
+        hf_path="json",
+        hf_name=None,
+        hf_data_dir=None,
+        hf_eval_files="eval.json",
+        hf_eval_split="validation",
+        hf_access_token=None,
+        eval_data_columns=("text",),
+        tokenize_eval_data=False,
+        tokenizer_path="unused",
+        global_batch_size_to_load_eval=4,
+        max_target_length=8,
+        data_shuffle_seed=0,
+        add_bos=False,
+        add_eos=False,
+        packing=False,
+        generate_padding_batch_eval=False,
+        use_dpo=False,
+        gradient_accumulation_steps=2,
+        sft_train_on_completion_only=True,
+        chat_template_path="",
+        max_segments_per_seq=None,
+        chat_template=None,
+        formatting_func_path=None,
+        formatting_func_kwargs=None,
+        grain_worker_count=0,
+    )
+    with (
+        mock.patch.object(datasets, "load_dataset", return_value=object()),
+        mock.patch.object(hf_data_processing.input_pipeline_utils, "get_dataloading_shard", return_value=(0, 1)),
+        mock.patch.object(hf_data_processing, "preprocessing_pipeline", return_value=object()) as mock_pipe,
+    ):
+      hf_data_processing.make_hf_eval_iterator(cfg, SimpleNamespace(size=1), [0])
+
+    self.assertTrue(mock_pipe.call_args.kwargs["is_eval"])
+    self.assertNotIn("use_tunix_gradient_accumulation", mock_pipe.call_args.kwargs)
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ tokenizer_type: "huggingface"
 max_target_length: 32768
 per_device_batch_size: 1
 gradient_accumulation_steps: 1
+use_tunix_gradient_accumulation: true
 
 # Keep attention outputs on device instead of rematerializing them: the
 # backward pass skips the splash-forward re-runs (~+8% MFU). pdbs=1 is the

@@ -34,6 +34,7 @@ except ImportError as error:
 
 import jax
 
+from maxtext.input_pipeline import data_processing_utils
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline.packing import sequence_packing
 from maxtext.input_pipeline import input_pipeline_utils
@@ -211,10 +212,8 @@ def make_tfds_train_iterator(
     process_indices_train,
 ):
   """load dataset, preprocess and return iterators"""
-  assert (
-      config.global_batch_size_to_load % global_mesh.size == 0
-  ), "Batch size should be divisible by number of global devices."
-
+  loaded_global_batch_size = data_processing_utils.get_loaded_global_batch_size(config, is_eval=False)
+  assert loaded_global_batch_size % global_mesh.size == 0, "Batch size should be divisible by number of global devices."
   get_datasets_kwargs = {
       "dataset_name": config.dataset_name,
       "dataset_path": config.dataset_path,
@@ -235,7 +234,7 @@ def make_tfds_train_iterator(
         dataset=train_ds,
         tokenizer_path=config.tokenizer_path,
         tokenizer_type=config.tokenizer_type,
-        global_batch_size=config.global_batch_size_to_load,
+        global_batch_size=loaded_global_batch_size,
         max_target_length=config.max_target_length,
         data_column_names=config.train_data_columns,
         shuffle=config.enable_data_shuffling,
@@ -260,7 +259,7 @@ def make_tfds_train_iterator(
         preprocessing_pipeline,
         tokenizer_path=config.tokenizer_path,
         tokenizer_type=config.tokenizer_type,
-        global_batch_size=config.global_batch_size_to_load,
+        global_batch_size=loaded_global_batch_size,
         max_target_length=config.max_target_length,
         data_column_names=config.train_data_columns,
         shuffle=config.enable_data_shuffling,
@@ -273,7 +272,7 @@ def make_tfds_train_iterator(
         hf_access_token=config.hf_access_token,
         tokenizer_trust_remote_code=config.tokenizer_trust_remote_code,
     )
-    global_shape = (config.global_batch_size_to_load, config.max_target_length)
+    global_shape = (loaded_global_batch_size, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(
         get_ds_fn, preprocessing_fn, global_mesh, global_shape, checkpoint_path=config.checkpoint_dir
     )

@@ -381,6 +381,28 @@ class GrainHfPretrainTest(_GrainHfConfigMixin, unittest.TestCase):
     batch = next(grain_data_processing.make_grain_eval_iterator(config, mesh, process_indices))
     self.assertEqual(list(batch["inputs"].shape), [jax.device_count(), config.max_target_length])
 
+  def test_tunix_gradient_accumulation_divides_train_batch_only(self):
+    """Pretrain with `use_tunix_gradient_accumulation=True` yields microbatches for train and full batches for eval."""
+    common = {
+        "hf_train_files": self.train_files,
+        "hf_eval_files": self.train_files,
+        "per_device_batch_size": 1,
+        "gradient_accumulation_steps": 2,
+        "packing": False,
+        "max_target_length": 32,
+        "eval_interval": 10,
+        "eval_steps": 1,
+    }
+    cfg_tunix, mesh, process_indices = self._init(**common, use_tunix_gradient_accumulation=True)
+    train_batch = next(grain_data_processing.make_grain_train_iterator(cfg_tunix, mesh, process_indices))
+    eval_batch = next(grain_data_processing.make_grain_eval_iterator(cfg_tunix, mesh, process_indices))
+    self.assertEqual(train_batch["inputs"].shape[0], jax.device_count())
+    self.assertEqual(eval_batch["inputs"].shape[0], jax.device_count())
+
+    cfg_manual, mesh_m, process_indices_m = self._init(**common, use_tunix_gradient_accumulation=False)
+    manual_train_batch = next(grain_data_processing.make_grain_train_iterator(cfg_manual, mesh_m, process_indices_m))
+    self.assertEqual(manual_train_batch["inputs"].shape[0], jax.device_count() * 2)
+
   def test_block_diffusion_masks_padding(self):
     """End-to-end block diffusion with non-zero pad_id (qwen3) keeps padding zeroed in masks."""
     short_file = os.path.join(self.tmp, "short.jsonl")
@@ -614,6 +636,35 @@ class GrainHfDpoTest(_GrainHfConfigMixin, unittest.TestCase):
       expected_len = prompt_len if k.startswith("prompt") else response_len
       self.assertEqual(list(batch[k].shape), [jax.device_count(), expected_len], k)
     self.assertTrue(np.all(batch["chosen_mask"].sum(axis=1) > 0))
+
+  def test_tunix_gradient_accumulation_divides_train_batch_size(self):
+    """DPO with `use_tunix_gradient_accumulation=True` yields microbatches for train and full batches for eval."""
+    dpo_file = os.path.join(self.tmp, "dpo.jsonl")
+    num_rows = max(16, jax.device_count() * 4)
+    _write_jsonl(
+        dpo_file,
+        [{"prompt": f"p {i}", "chosen": f"c {i}", "rejected": f"r {i}"} for i in range(num_rows)],
+    )
+    config, mesh, process_indices = self._init(
+        use_pydantic=True,
+        use_dpo=True,
+        train_data_columns=["prompt", "chosen", "rejected"],
+        eval_data_columns=["prompt", "chosen", "rejected"],
+        hf_train_files=dpo_file,
+        hf_eval_files=dpo_file,
+        enable_data_shuffling=False,
+        packing=False,
+        max_target_length=64,
+        per_device_batch_size=1,
+        gradient_accumulation_steps=2,
+        use_tunix_gradient_accumulation=True,
+        eval_interval=10,
+        eval_steps=1,
+    )
+    train_batch = next(grain_data_processing.make_grain_train_iterator(config, mesh, process_indices))
+    eval_batch = next(grain_data_processing.make_grain_eval_iterator(config, mesh, process_indices))
+    self.assertEqual(train_batch["chosen_ids"].shape[0], jax.device_count())
+    self.assertEqual(eval_batch["chosen_ids"].shape[0], jax.device_count())
 
 
 class VisionSftElementHelpersTest(unittest.TestCase):

@@ -101,6 +101,8 @@ class MakeElasticIteratorLogicalBatchSizeTest(unittest.TestCase):
         grain_num_threads=1,
         grain_prefetch_buffer_size=1,
         packing=False,
+        use_tunix_gradient_accumulation=False,
+        gradient_accumulation_steps=1,
     )
 
   @staticmethod
@@ -632,6 +634,8 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
         "use_multimodal": False,
         "colocated_python_data_input": True,
         "checkpoint_dir": "",
+        "use_tunix_gradient_accumulation": False,
+        "gradient_accumulation_steps": 1,
     }
     mesh = SimpleNamespace(size=4)
     with (
@@ -2012,6 +2016,8 @@ class GrainElasticDataReplicaTest(unittest.TestCase):
           grain_num_threads=1,
           grain_prefetch_buffer_size=1,
           packing=False,
+          use_tunix_gradient_accumulation=False,
+          gradient_accumulation_steps=1,
       )
       # The shard arguments make_grain_train_iterator passes on one loading process.
       with mock.patch.object(input_pipeline_utils.jax, "process_index", return_value=0):
@@ -2232,6 +2238,8 @@ def _elastic_cfg(global_batch, **overrides):
       "grain_prefetch_buffer_size": 4,
       "packing": False,
       "add_bos": False,
+      "use_tunix_gradient_accumulation": False,
+      "gradient_accumulation_steps": 1,
   }
   fields.update(overrides)
   return SimpleNamespace(**fields)
@@ -2691,6 +2699,8 @@ class GrainElasticNumShardsAutoTest(parameterized.TestCase):
         data_replica_index=0,
         steps=0,
         mmap_npy_split="",
+        use_tunix_gradient_accumulation=False,
+        gradient_accumulation_steps=1,
     )
     with (
         mock.patch.object(jax, "process_index", return_value=0),
@@ -2701,6 +2711,116 @@ class GrainElasticNumShardsAutoTest(parameterized.TestCase):
     ):
       grain_data_processing.make_grain_train_iterator(cfg, mesh, [0])
     self.assertEqual(get_ds.call_args.kwargs["elastic_num_shards"], 0)
+
+
+class TunixGradientAccumulationBatchSizeTest(unittest.TestCase):
+  """Tests centralized Tunix GA batch-size division in `data_processing_utils` and Grain entrypoints."""
+
+  def test_get_loaded_global_batch_size_and_local_batch_size(self):
+    cfg = SimpleNamespace(
+        global_batch_size_to_load=16,
+        global_batch_size_to_load_eval=8,
+        gradient_accumulation_steps=4,
+        use_tunix_gradient_accumulation=True,
+        elastic_enabled=False,
+        expansion_factor_real_data=-1,
+    )
+    with mock.patch.object(data_processing_utils.jax, "process_count", return_value=2):
+      self.assertEqual(data_processing_utils.get_loaded_global_batch_size(cfg, is_eval=False), 4)
+      self.assertEqual(data_processing_utils.get_loaded_global_batch_size(cfg, is_eval=True), 8)
+      self.assertEqual(data_processing_utils.get_local_batch_size(cfg, is_eval=False), 2)
+      self.assertEqual(data_processing_utils.get_local_batch_size(cfg, is_eval=True), 4)
+
+      cfg.use_tunix_gradient_accumulation = False
+      self.assertEqual(data_processing_utils.get_loaded_global_batch_size(cfg, is_eval=False), 16)
+      self.assertEqual(data_processing_utils.get_local_batch_size(cfg, is_eval=False), 8)
+
+    bad_cfg = SimpleNamespace(
+        global_batch_size_to_load=10,
+        global_batch_size_to_load_eval=8,
+        gradient_accumulation_steps=4,
+        use_tunix_gradient_accumulation=True,
+    )
+    with self.assertRaisesRegex(ValueError, "must be divisible by gradient_accumulation_steps"):
+      data_processing_utils.get_loaded_global_batch_size(bad_cfg, is_eval=False)
+
+  def test_make_elastic_iterator_divides_for_tunix_ga(self):
+    ds = (
+        grain.MapDataset.range(100)
+        .map(lambda i: {"inputs": np.full((4,), i + 1, np.int32), "inputs_segmentation": np.ones((4,), np.int32)})
+        .repeat(None)
+    )
+    cfg = _elastic_cfg(
+        8,
+        logical_global_batch_size_to_load=6,
+        use_tunix_gradient_accumulation=True,
+        gradient_accumulation_steps=2,
+    )
+    it = iter(
+        grain_data_processing._make_elastic_iterator(  # pylint: disable=protected-access
+            ds, cfg, _identity_preprocessing, shard_index=0, shard_count=1
+        )
+    )
+    self.addCleanup(it.close)
+    batch = next(it)
+    self.assertEqual(batch["inputs"].shape, (4, 4))
+    real = np.any(batch["inputs_segmentation"] != 0, axis=1)
+    self.assertEqual(int(real.sum()), 3)
+    self.assertEqual(it.get_state(), {"global_next_index": 3})
+
+  def test_make_grain_train_iterator_colocated_uses_microbatch_global_shape(self):
+    cfg = SimpleNamespace(
+        global_batch_size_to_load=16,
+        global_batch_size_to_load_eval=8,
+        logical_global_batch_size_to_load=None,
+        max_target_length=32,
+        grain_file_type="parquet",
+        grain_train_files="/worker/train.parquet",
+        grain_train_mixture_config_path="",
+        grain_train_file_manifest_path="",
+        grain_write_file_manifest=False,
+        hf_path="",
+        dataset_path="",
+        dataset_name="",
+        train_split="",
+        enable_data_shuffling=False,
+        data_shuffle_seed=0,
+        grain_shuffle_buffer_size=1,
+        num_epoch=1,
+        grain_worker_count=0,
+        grain_per_worker_buffer_size=1,
+        grain_num_threads=1,
+        grain_prefetch_buffer_size=1,
+        grain_data_source_max_workers=1,
+        grain_index_storage_option=None,
+        grain_use_elastic_iterator=False,
+        grain_elastic_num_shards=0,
+        packing=False,
+        hf_access_token=None,
+        train_data_columns=("text",),
+        tokenize_train_data=False,
+        use_sft=False,
+        use_dpo=False,
+        use_multimodal=False,
+        colocated_python_data_input=True,
+        elastic_enabled=False,
+        checkpoint_dir="",
+        expansion_factor_real_data=-1,
+        generate_padding_batch_train=False,
+        num_data_replicas_per_process=1,
+        data_replica_index=0,
+        steps=0,
+        mmap_npy_split="",
+        use_tunix_gradient_accumulation=True,
+        gradient_accumulation_steps=4,
+    )
+    mesh = SimpleNamespace(size=4)
+    with (
+        mock.patch.object(grain_data_processing, "_get_pipeline_fn", return_value=lambda **_kw: object()),
+        mock.patch.object(grain_data_processing.multihost_dataloading, "RemoteIteratorWrapper") as wrapper_cls,
+    ):
+      grain_data_processing.make_grain_train_iterator(cfg, mesh, [0])
+    self.assertEqual(wrapper_cls.call_args.args[3], (4, 32))
 
 
 if __name__ == "__main__":

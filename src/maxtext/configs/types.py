@@ -12039,6 +12039,12 @@ class MaxTextConfig(
     if self.use_dpo:
       if self.packing:
         raise ValueError("For DPO/ORPO, `packing` is not supported.")
+      if self.gradient_accumulation_steps > 1 and not self.use_tunix_gradient_accumulation:
+        raise ValueError(
+            "DPO/ORPO with `gradient_accumulation_steps > 1` requires `use_tunix_gradient_accumulation=True` "
+            f"(got gradient_accumulation_steps={self.gradient_accumulation_steps}, "
+            "use_tunix_gradient_accumulation=False)."
+        )
       if self.dpo.max_prompt_length is None:
         self.dpo.max_prompt_length = self.max_target_length // 2
       if self.dpo.max_prompt_length >= self.max_target_length:

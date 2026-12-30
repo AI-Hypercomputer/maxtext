@@ -1,6 +1,7 @@
 base_config: "base.yml"
 
 use_dpo: true
+use_tunix_gradient_accumulation: true
 dpo:
   algo: 'dpo'
   orpo_lambda: 0.1

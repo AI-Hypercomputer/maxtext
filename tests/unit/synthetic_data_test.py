@@ -175,6 +175,8 @@ class SyntheticDataPaddedRowsTest(parameterized.TestCase):
         num_data_replicas_per_process=num_replicas,
         data_replica_index=replica_index,
         enable_diloco=False,
+        use_tunix_gradient_accumulation=False,
+        gradient_accumulation_steps=1,
     )
     batch = SyntheticDataIterator.raw_generate_synthetic_data(config, is_training=True)
     return batch["inputs"], batch["inputs_position"], batch["inputs_segmentation"]
@@ -485,6 +487,8 @@ class PlaceHolderDataIteratorTest(absltest.TestCase):
         global_batch_size_to_load=16,
         global_batch_size_to_load_eval=8,
         max_target_length=4,
+        use_tunix_gradient_accumulation=False,
+        gradient_accumulation_steps=1,
     )
 
   def test_eval_placeholder_uses_eval_batch_size(self):
@@ -494,6 +498,42 @@ class PlaceHolderDataIteratorTest(absltest.TestCase):
   def test_train_placeholder_uses_train_batch_size(self):
     data = next(PlaceHolderDataIterator.get_place_holder_synthetic_data(self._config()))
     self.assertEqual(data["inputs"].shape, (16 // jax.process_count(), 4))
+
+  def test_tunix_gradient_accumulation_divides_train_batch_only(self):
+    cfg = self._config()
+    cfg.gradient_accumulation_steps = 4
+    cfg.use_tunix_gradient_accumulation = True
+    train_data = next(PlaceHolderDataIterator.get_place_holder_synthetic_data(cfg, is_training=True))
+    eval_data = next(PlaceHolderDataIterator.get_place_holder_synthetic_data(cfg, is_training=False))
+    self.assertEqual(train_data["inputs"].shape, (4 // jax.process_count(), 4))
+    self.assertEqual(eval_data["inputs"].shape, (8 // jax.process_count(), 4))
+
+    syn_cfg = types.SimpleNamespace(
+        global_batch_size_to_load=8,
+        global_batch_size_to_load_eval=4,
+        logical_global_batch_size_to_load=6,
+        logical_axis_rules_for_eval=None,
+        max_target_length=4,
+        max_segments_per_seq=2,
+        vocab_size=32,
+        packing=False,
+        num_data_replicas_per_process=1,
+        data_replica_index=0,
+        enable_diloco=False,
+        use_tunix_gradient_accumulation=True,
+        gradient_accumulation_steps=2,
+    )
+    train_syn = SyntheticDataIterator.raw_generate_synthetic_data(syn_cfg, is_training=True)
+    eval_syn = SyntheticDataIterator.raw_generate_synthetic_data(syn_cfg, is_training=False)
+    self.assertEqual(train_syn["inputs"].shape, (4, 4))
+    self.assertEqual(eval_syn["inputs"].shape, (4, 4))
+    # logical_batch=6 // 2 = 3 real rows + 1 padded zero-segmentation row.
+    self.assertEqual(int(jnp.sum(jnp.all(train_syn["inputs_segmentation"] == 1, axis=-1))), 3)
+    self.assertEqual(int(jnp.sum(jnp.all(train_syn["inputs_segmentation"] == 0, axis=-1))), 1)
+
+    syn_cfg.logical_global_batch_size_to_load = 5
+    with self.assertRaisesRegex(ValueError, "logical_global_batch_size_to_load"):
+      SyntheticDataIterator.raw_generate_synthetic_data(syn_cfg, is_training=True)
 
 
 if __name__ == "__main__":

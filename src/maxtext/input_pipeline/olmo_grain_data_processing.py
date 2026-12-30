@@ -47,6 +47,7 @@ from typing import List
 import jax
 from etils import epath
 
+from maxtext.input_pipeline import data_processing_utils
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline.olmo_data import load_index
 from maxtext.input_pipeline.olmo_data_grain import make_olmo_grain_data_loader
@@ -89,6 +90,7 @@ def _make_loader_for_host(
     *,
     process_indices: List[int],
     seed: int,
+    is_eval: bool = False,
 ):
   """Construct an OLMo grain DataLoader for the current data-loading host."""
   index = load_index(config.olmo_index_path)
@@ -103,17 +105,17 @@ def _make_loader_for_host(
   shard_index = process_indices.index(this_proc)
   shard_count = len(process_indices)
 
-  per_host_batch = config.global_batch_size_to_load // shard_count
-  if per_host_batch * shard_count != config.global_batch_size_to_load:
-    raise ValueError(
-        f"global_batch_size_to_load={config.global_batch_size_to_load} is not " f"divisible by shard_count={shard_count}"
-    )
+  loaded_global_batch = data_processing_utils.get_loaded_global_batch_size(config, is_eval=is_eval)
+  per_host_batch = loaded_global_batch // shard_count
+  if per_host_batch * shard_count != loaded_global_batch:
+    raise ValueError(f"loaded_global_batch={loaded_global_batch} is not " f"divisible by shard_count={shard_count}")
 
   # Resume = step counter from the latest checkpoint (if any) × per-host
-  # batch. Our sampler is stateless, so this single integer is enough to
+  # step batch. Our sampler is stateless, so this single integer is enough to
   # rejoin the stream — no Grain iterator-state serialization needed.
-  resumed_step = _detect_resumed_step(config)
-  initial_step = resumed_step * per_host_batch
+  resumed_step = 0 if is_eval else _detect_resumed_step(config)
+  per_host_step_batch = (config.global_batch_size_to_load // shard_count) if not is_eval else per_host_batch
+  initial_step = resumed_step * per_host_step_batch
 
   max_logging.log(
       f"OLMo grain loader: index={config.olmo_index_path} "
@@ -156,6 +158,7 @@ def make_olmo_grain_train_iterator(config, global_mesh, process_indices):
       config,
       process_indices=process_indices,
       seed=int(getattr(config, "data_shuffle_seed", 0)),
+      is_eval=False,
   )
   return multihost_dataloading.MultiHostDataLoadIterator(
       loader,
@@ -182,6 +185,7 @@ def make_olmo_grain_eval_iterator(config, global_mesh, process_indices):
       process_indices=process_indices,
       # Distinct seed so eval doesn't overlap train batch order.
       seed=int(getattr(config, "data_shuffle_seed", 0)) ^ 0x1F1F1F1F,
+      is_eval=True,
   )
   return multihost_dataloading.MultiHostDataLoadIterator(
       loader,

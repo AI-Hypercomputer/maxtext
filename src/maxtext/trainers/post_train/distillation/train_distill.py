@@ -1265,6 +1265,13 @@ def _validate_teacher_offload_layout(teacher_config) -> None:
 
 def validate_config(student_config, teacher_config=None, is_offline: bool = False, mesh=None) -> None:
   """Validates configuration parameters for distillation training."""
+  if student_config.gradient_accumulation_steps > 1 and not student_config.use_tunix_gradient_accumulation:
+    raise ValueError(
+        "train_distill accumulates gradients across Tunix micro-batches and requires "
+        "use_tunix_gradient_accumulation=True when gradient_accumulation_steps > 1 "
+        f"(got gradient_accumulation_steps={student_config.gradient_accumulation_steps}, "
+        "use_tunix_gradient_accumulation=False)."
+    )
   max_utils.check_no_load_balanced_context_parallelism(student_config, "train_distill", mesh=mesh)
   if not is_offline and teacher_config is not None:
     max_utils.check_no_load_balanced_context_parallelism(teacher_config, "train_distill (teacher)", mesh=mesh)
@@ -1802,6 +1809,7 @@ _TEACHER_SHARED_CLI_KEYS = frozenset(
         "max_target_length",
         "max_prefill_predict_length",
         "gradient_accumulation_steps",
+        "use_tunix_gradient_accumulation",
         "skip_jax_distributed_system",
         "jax_cache_dir",
         "base_output_directory",
@@ -1901,6 +1909,14 @@ def main(argv: Sequence[str]) -> None:
           f"student-driven input pipeline, so these must agree. Set '{batch_field}' at "
           f"the YAML top level (not inside *_overrides) so both configs inherit it."
       )
+  if bool(student_config.use_tunix_gradient_accumulation) != bool(teacher_config.use_tunix_gradient_accumulation):
+    raise ValueError(
+        "Distillation batch shape mismatch on 'use_tunix_gradient_accumulation': "
+        f"student={student_config.use_tunix_gradient_accumulation} vs "
+        f"teacher={teacher_config.use_tunix_gradient_accumulation}. The teacher consumes batches from the "
+        "student-driven input pipeline, so these must agree. Set 'use_tunix_gradient_accumulation' at "
+        "the YAML top level (not inside *_overrides) so both configs inherit it."
+    )
   if bool(student_config.distill_fused_lm_head) != bool(teacher_config.distill_fused_lm_head):
     raise ValueError(
         "distill_fused_lm_head must match between student and teacher configs, got "
