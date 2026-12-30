@@ -1546,7 +1546,7 @@ class Attention(nnx.Module):
           f" ({2 * self.num_kv_heads}), and power-of-two static scales ({act_scale=}, {weight_scale=})."
       )
     kernel_supported = on_tpu and shape_and_scale_supported
-    defer_axes = get_deferred_norm_psum_axes(self.config, self.mesh)
+    defer_axes = get_deferred_norm_psum_axes(self.config, self.mesh, input_shape=inputs_q.shape)
     if self.defer_qk_norm_grad_allreduce and model_mode == MODEL_MODE_TRAIN:
       if not defer_axes or set(batch_seq_axes) != set(defer_axes):
         raise ValueError(

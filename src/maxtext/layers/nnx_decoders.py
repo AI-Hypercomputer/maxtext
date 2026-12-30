@@ -598,6 +598,28 @@ class NNXScannedPipelineStage(nnx.Module):
     return final_carry
 
 
+def _deferred_norm_input_shape(x_in: Any) -> tuple[int, ...] | None:
+  """Extracts the activation `(batch, seq, ...)` shape from an array or composite scan carry."""
+  if hasattr(x_in, "shape"):
+    return tuple(x_in.shape)
+  leaves = jax.tree_util.tree_leaves(x_in)
+  for leaf in leaves:
+    shape = getattr(leaf, "shape", None)
+    if shape is not None and len(shape) >= 2:
+      return tuple(shape)
+  return () if leaves else None
+
+
+def _has_deferred_qk_norm(self_attn: Any) -> bool:
+  """Returns True when self-attention supports deferred QK RMSNorm and both norms exist."""
+  return (
+      self_attn is not None
+      and hasattr(self_attn, "defer_qk_norm_grad_allreduce")
+      and getattr(self_attn, "query_norm", None) is not None
+      and getattr(self_attn, "key_norm", None) is not None
+  )
+
+
 def _wrap_deferred_norm_scales(params, defer_targets, mesh, psum_axes):
   """Wraps the scanned norm scales named by `defer_targets` with `normalizations.post_scan_psum_grad`.
 
@@ -1849,7 +1871,7 @@ class NNXDecoder(nnx.Module):
       return full
 
     defer_psum_axes = (
-        normalizations.get_deferred_norm_psum_axes(self.config, self.mesh)
+        normalizations.get_deferred_norm_psum_axes(self.config, self.mesh, input_shape=_deferred_norm_input_shape(x_in))
         if not use_kv and not dynamic_graph_init and call_model_mode == MODEL_MODE_TRAIN
         else ()
     )
@@ -1934,15 +1956,18 @@ class NNXDecoder(nnx.Module):
         current_params = hoist_fsdp_weight_gather(current_params, self.mesh, self.config)
 
       layer = nnx.merge(graphdef, current_params, current_state)
-      for norm_attr in ("pre_self_attention_layer_norm", "post_self_attention_layer_norm"):
-        norm_mod = getattr(layer, norm_attr, None)
-        if norm_mod is not None and hasattr(norm_mod, "defer_scale_grad_allreduce"):
-          norm_mod.defer_scale_grad_allreduce = use_deferred_norm_grad
-      self_attn = getattr(layer, "self_attention", None)
-      if self_attn is not None and hasattr(self_attn, "defer_qk_norm_grad_allreduce"):
-        self_attn.defer_qk_norm_grad_allreduce = use_deferred_norm_grad and bool(
-            getattr(self.config, "use_fused_qkv_kernel", False)
-        )
+      sub_layers = (
+          (layer.layers_0, layer.layers_1) if hasattr(layer, "layers_0") and hasattr(layer, "layers_1") else (layer,)
+      )
+      defer_qk_norm = use_deferred_norm_grad and bool(getattr(self.config, "use_fused_qkv_kernel", False))
+      for sub in sub_layers:
+        for norm_attr in ("pre_self_attention_layer_norm", "post_self_attention_layer_norm"):
+          norm_mod = getattr(sub, norm_attr, None)
+          if norm_mod is not None and hasattr(norm_mod, "defer_scale_grad_allreduce"):
+            norm_mod.defer_scale_grad_allreduce = use_deferred_norm_grad
+        self_attn = getattr(sub, "self_attention", None)
+        if self_attn is not None and hasattr(self_attn, "defer_qk_norm_grad_allreduce"):
+          self_attn.defer_qk_norm_grad_allreduce = defer_qk_norm and _has_deferred_qk_norm(self_attn)
 
       # Build call kwargs, injecting per-layer kv_cache / forced routing / per-iteration kwargs when available
       call_kwargs = dict(valid_kwargs)
@@ -2043,13 +2068,27 @@ class NNXDecoder(nnx.Module):
       state = maxtext_utils_nnx.nnx_ensure_scan_leading_axis(state, length)
 
       if use_deferred_norm_grad:
-        defer_targets = {
-            ("pre_self_attention_layer_norm", "scale"),
-            ("post_self_attention_layer_norm", "scale"),
-        }
-        if getattr(self.config, "use_fused_qkv_kernel", False):
-          defer_targets.add(("self_attention", "query_norm", "scale"))
-          defer_targets.add(("self_attention", "key_norm", "scale"))
+        if hasattr(layers, "layers_0") and hasattr(layers, "layers_1"):
+          defer_targets = set()
+          for sub_name in ("layers_0", "layers_1"):
+            sub_layer = getattr(layers, sub_name)
+            defer_targets.add((sub_name, "pre_self_attention_layer_norm", "scale"))
+            defer_targets.add((sub_name, "post_self_attention_layer_norm", "scale"))
+            if getattr(self.config, "use_fused_qkv_kernel", False) and _has_deferred_qk_norm(
+                getattr(sub_layer, "self_attention", None)
+            ):
+              defer_targets.add((sub_name, "self_attention", "query_norm", "scale"))
+              defer_targets.add((sub_name, "self_attention", "key_norm", "scale"))
+        else:
+          defer_targets = {
+              ("pre_self_attention_layer_norm", "scale"),
+              ("post_self_attention_layer_norm", "scale"),
+          }
+          if getattr(self.config, "use_fused_qkv_kernel", False) and _has_deferred_qk_norm(
+              getattr(layers, "self_attention", None)
+          ):
+            defer_targets.add(("self_attention", "query_norm", "scale"))
+            defer_targets.add(("self_attention", "key_norm", "scale"))
         params = _wrap_deferred_norm_scales(params, defer_targets, self.mesh, defer_psum_axes)
 
       if use_forced_routing:

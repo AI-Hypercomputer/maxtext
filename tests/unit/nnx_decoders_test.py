@@ -4553,6 +4553,293 @@ class TestDeferredNormGradAllreduce(unittest.TestCase):
       self.assertFalse(layer.pre_self_attention_layer_norm.defer_scale_grad_allreduce)
       self.assertFalse(layer.self_attention.defer_qk_norm_grad_allreduce)
 
+    # Composite dict/tuple carries (e.g., multimodal stacks) must not raise AttributeError on `.shape`.
+    class _DictCarryLayer(nnx.Module):
+
+      def __init__(self, norm: RMSNorm):
+        self.pre_self_attention_layer_norm = norm
+
+      def __call__(self, x_carry, *_, **__):
+        return x_carry, None
+
+    cfg_base = _make_config(scan_layers=True, defer_norm_grad_allreduce=False, **base_kw)
+    stacked_dummy = nnx.vmap(lambda _: _DictCarryLayer(RMSNorm(cfg_defer.emb_dim, mesh=amesh, rngs=nnx.Rngs(0))))(
+        jnp.arange(2)
+    )
+    with jax.sharding.use_abstract_mesh(amesh), nn.logical_axis_rules(cfg_defer.logical_axis_rules):
+      out_base, _, _ = dec_unscanned._apply_layers_sequentially(  # pylint: disable=protected-access
+          stacked_dummy,
+          {"step": jnp.zeros((), jnp.int32), "x": jnp.ones((4, 8, cfg_base.emb_dim), jnp.float32)},
+          length=2,
+          model_mode=MODEL_MODE_TRAIN,
+          skip_block_remat=True,
+      )
+      self.assertIn("x", out_base)
+      normalizations._warn_deferred_norm_unavailable.cache_clear()  # pylint: disable=protected-access
+      with mock.patch.object(
+          normalizations.max_logging, "warning", wraps=normalizations.max_logging.warning
+      ) as mock_warn:
+        _, _, _ = dec_scanned._apply_layers_sequentially(  # pylint: disable=protected-access
+            stacked_dummy,
+            {"step": jnp.zeros((), jnp.int32), "x": jnp.ones((2, 8, cfg_defer.emb_dim), jnp.float32)},
+            length=2,
+            model_mode=MODEL_MODE_TRAIN,
+            skip_block_remat=True,
+        )
+      self.assertTrue(
+          any("not divisible" in str(call.args[0]) for call in mock_warn.call_args_list),
+          msg=mock_warn.call_args_list,
+      )
+
+  _DS4_SHARED_CASE: dict[int, tuple] = {}
+  _DS4_DEFER_EVAL: dict[int, tuple] = {}
+
+  @classmethod
+  def tearDownClass(cls):
+    cls._DS4_SHARED_CASE.clear()
+    cls._DS4_DEFER_EVAL.clear()
+    super().tearDownClass()
+
+  def test_defer_norm_grad_allreduce_compressed_config_guards(self):
+    rl_base = {
+        **_BASE_CONFIG,
+        **_DEEPSEEK4_SCANNED_CONFIG,
+        "attention_type": "compressed",
+        "packing": False,
+        "tokenizer_type": "sentencepiece",
+        "tokenizer_path": os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "tokenizer.llama2"),
+    }
+    self.assertEqual(pyconfig.types.RLConfig(**rl_base).attention_type, "compressed")
+    for make_cfg in (_make_config, lambda **kw: pyconfig.types.RLConfig(**{**rl_base, **kw})):
+      for bad_kw in ({"use_fused_qkv_kernel": True, "use_qk_norm": True}, {"use_fused_out_kernel": True}):
+        with self.assertRaisesRegex(ValueError, "attention_type='compressed'"):
+          make_cfg(**_DEEPSEEK4_SCANNED_CONFIG, attention_type="compressed", **bad_kw)
+
+  @staticmethod
+  def _build_deepseek4_eval_case(**kw_overrides):
+    n_dev = jax.device_count()
+    base_kw = {
+        **_DEEPSEEK4_SCANNED_CONFIG,
+        "run_name": "defer_norm_deepseek4_test",
+        "scan_layers": True,
+        "first_num_hash_layers": 1,
+        "base_num_decoder_layers": 3,
+        "num_decoder_layers": 3,
+        "compress_ratios": [0, 4, 128],
+        "use_indexer": False,
+        "mhc_expansion_rate": 4,
+        "base_emb_dim": 32,
+        "base_num_query_heads": 2,
+        "base_num_kv_heads": 1,
+        "head_dim": 16,
+        "qk_rope_head_dim": 16,
+        "q_lora_rank": 8,
+        "o_groups": 2,
+        "o_lora_rank": 8,
+        "indexer_head_dim": 16,
+        "indexer_n_heads": 2,
+        "indexer_topk": 2,
+        "base_mlp_dim": 32,
+        "base_moe_mlp_dim": 32,
+        "num_experts": 2,
+        "num_experts_per_tok": 1,
+        "vocab_size": 16,
+        "max_target_length": 4,
+        "per_device_batch_size": 1,
+        "ici_fsdp_parallelism": -1,
+        "remat_policy": "minimal",
+        "load_balance_loss_weight": 0.0,
+        "enable_dropout": False,
+        "matmul_precision": "highest",
+        "float32_qk_product": True,
+        "float32_logits": True,
+        **kw_overrides,
+    }
+    cfg_base = _make_config(defer_norm_grad_allreduce=False, **base_kw)
+    cfg_defer = _make_config(defer_norm_grad_allreduce=True, **base_kw)
+    mesh = _make_mesh(cfg_base)
+    batch, seq_len, vocab = n_dev, cfg_base.max_target_length, cfg_base.vocab_size
+    k_tok, k_cot = jax.random.split(jax.random.PRNGKey(2107))
+    toks = jax.random.randint(k_tok, (batch, seq_len), 0, vocab, jnp.int32)
+    pos = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch, seq_len))
+    seg = jnp.ones((batch, seq_len), jnp.int32)
+    cot = jax.random.normal(k_cot, (batch, seq_len, vocab), jnp.float32)
+
+    with jax.set_mesh(mesh), nn.logical_axis_rules(cfg_base.logical_axis_rules):
+      shared_emb = Embed(
+          num_embeddings=vocab,
+          num_features=cfg_base.emb_dim,
+          dtype=cfg_base.dtype,
+          embedding_init=nn.initializers.normal(stddev=1.0),
+          config=cfg_base,
+          mesh=mesh,
+          rngs=nnx.Rngs(params=1),
+      )
+      dec = nnx.jit(lambda: NNXDecoder(config=cfg_base, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0)))()
+      nnx.pop(dec, nnx.Intermediate)
+
+    def eval_decoder(cfg, batch_size: int | None = None):
+      b = batch if batch_size is None else batch_size
+      dec.config = cfg
+      graphdef, params, rest = nnx.split(dec, nnx.Param, ...)
+
+      def loss_fn(p_, r_):
+        m = nnx.merge(graphdef, p_, r_, copy=True)
+        y, _, _ = m(
+            shared_emb,
+            toks[:b],
+            pos[:b],
+            decoder_segment_ids=seg[:b],
+            deterministic=True,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+        return jnp.sum(y.astype(jnp.float32) * cot[:b]), y
+
+      with jax.set_mesh(mesh), nn.logical_axis_rules(cfg.logical_axis_rules):
+        (_, y), grads = jax.jit(jax.value_and_grad(loss_fn, has_aux=True))(params, rest)
+      flat = {
+          jax.tree_util.keystr(k): np.asarray(v, np.float32) for k, v in jax.tree_util.tree_flatten_with_path(grads)[0]
+      }
+      return np.asarray(y, np.float32), flat, params
+
+    return base_kw, cfg_base, cfg_defer, mesh, dec, eval_decoder
+
+  @classmethod
+  def _get_deepseek4_test_case(cls):
+    n_dev = jax.device_count()
+    if n_dev in cls._DS4_SHARED_CASE:
+      return cls._DS4_SHARED_CASE[n_dev]
+    bundle = cls._build_deepseek4_eval_case()
+    cls._DS4_SHARED_CASE[n_dev] = bundle
+    return bundle
+
+  @classmethod
+  def _get_deepseek4_defer_eval(cls):
+    n_dev = jax.device_count()
+    cached = cls._DS4_DEFER_EVAL.get(n_dev)
+    if cached is not None:
+      return cached
+    _, _, cfg_defer, _, _, eval_decoder = cls._get_deepseek4_test_case()
+    result = eval_decoder(cfg_defer)
+    cls._DS4_DEFER_EVAL[n_dev] = result
+    return result
+
+  def test_defer_norm_grad_allreduce_deepseek4_paired_parity(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    _, cfg_base, cfg_defer, mesh, dec, eval_decoder = self._get_deepseek4_test_case()
+    y_defer, g_defer, _ = self._get_deepseek4_defer_eval()
+    y_base, g_base, _ = eval_decoder(cfg_base)
+
+    self.assertTrue(bool(normalizations.get_deferred_norm_psum_axes(cfg_defer, mesh)))
+    self.assertEqual(normalizations.get_deferred_norm_psum_axes(cfg_base, mesh), ())
+    self.assertFalse(dec.layers_0.pre_self_attention_layer_norm.defer_scale_grad_allreduce)
+    self.assertFalse(dec.layers_0.post_self_attention_layer_norm.defer_scale_grad_allreduce)
+    for sub_name in ("layers_0", "layers_1"):
+      sub = getattr(dec.scanned_blocks, sub_name)
+      self.assertFalse(sub.pre_self_attention_layer_norm.defer_scale_grad_allreduce)
+      self.assertFalse(sub.post_self_attention_layer_norm.defer_scale_grad_allreduce)
+    np.testing.assert_allclose(y_defer, y_base, rtol=1e-5, atol=1e-5)
+    self.assertEqual(set(g_base), set(g_defer))
+    for k in g_base:
+      np.testing.assert_allclose(g_defer[k], g_base[k], rtol=1e-4, atol=1e-4, err_msg=k)
+
+  def test_defer_norm_grad_allreduce_deepseek4_paired_parity_negative_control_and_guards(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    base_kw, _, cfg_defer, mesh, dec, eval_decoder = self._get_deepseek4_test_case()
+    _, g_defer, params_defer = self._get_deepseek4_defer_eval()
+
+    self.assertFalse(
+        nnx_decoders._has_deferred_qk_norm(dec.scanned_blocks.layers_0.self_attention)  # pylint: disable=protected-access
+    )
+    paired_norm_keys = [
+        k
+        for k in g_defer
+        if "scanned_blocks" in k
+        and any(layer in k for layer in ("layers_0", "layers_1"))
+        and any(norm in k for norm in ("pre_self_attention_layer_norm", "post_self_attention_layer_norm"))
+        and "scale" in k
+    ]
+    self.assertEqual(len(paired_norm_keys), 4, msg=paired_norm_keys)
+    prefix_norm_keys = [
+        k
+        for k in g_defer
+        if k.startswith("['layers_0']")
+        and any(norm in k for norm in ("pre_self_attention_layer_norm", "post_self_attention_layer_norm"))
+        and "scale" in k
+    ]
+    self.assertEqual(len(prefix_norm_keys), 2, msg=prefix_norm_keys)
+
+    with mock.patch.object(normalizations, "post_scan_psum_grad", side_effect=lambda w, *_: w):
+      _, g_unwrapped, _ = eval_decoder(cfg_defer)
+    for k in paired_norm_keys:
+      self.assertGreater(float(np.max(np.abs(g_unwrapped[k] - g_defer[k]))), 0.1, msg=k)
+    for k in prefix_norm_keys:
+      np.testing.assert_allclose(g_unwrapped[k], g_defer[k], rtol=1e-5, atol=1e-5, err_msg=k)
+
+    defer_axes = normalizations.get_deferred_norm_psum_axes(cfg_defer, mesh)
+    with self.assertRaisesRegex(ValueError, "no parameter found for the deferred norm scale"):
+      nnx_decoders._wrap_deferred_norm_scales(  # pylint: disable=protected-access
+          params_defer["scanned_blocks"], {("layers_1", "no_such_layer_norm", "scale")}, mesh, defer_axes
+      )
+
+    cfg_unscanned = _make_config(**{**base_kw, "scan_layers": False}, defer_norm_grad_allreduce=True)
+    self.assertEqual(normalizations.get_deferred_norm_psum_axes(cfg_unscanned, mesh), ())
+    with jax.set_mesh(mesh), nn.logical_axis_rules(cfg_unscanned.logical_axis_rules):
+      norm = RMSNorm(cfg_unscanned.emb_dim, mesh=mesh, defer_scale_grad_allreduce=True, rngs=nnx.Rngs(0))
+      with self.assertRaisesRegex(ValueError, "3D inputs"):
+        norm(jnp.ones((1, 4, 4, cfg_unscanned.emb_dim), dtype=jnp.float32))
+      with self.assertRaisesRegex(ValueError, "divisible"):
+        norm(jnp.ones((2, 8, cfg_unscanned.emb_dim), dtype=jnp.float32))
+
+  def test_defer_norm_grad_allreduce_deepseek4_fractional_microbatch_fallback(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    frac_kw, cfg_frac_base, cfg_frac_defer, mesh, _, eval_decoder = self._build_deepseek4_eval_case(
+        first_num_hash_layers=0,
+        base_num_decoder_layers=2,
+        num_decoder_layers=2,
+        compress_ratios=[4, 128],
+        remat_policy="none",
+        per_device_batch_size=0.5,
+        gradient_accumulation_steps=2,
+    )
+    frac_batch = cfg_frac_defer.micro_batch_size_to_train_on
+    self.assertEqual(frac_batch, jax.device_count() // 2)
+    self.assertNotEqual(frac_batch % jax.device_count(), 0)
+
+    with jax.set_mesh(mesh), nn.logical_axis_rules(cfg_frac_defer.logical_axis_rules):
+      self.assertEqual(
+          normalizations.get_deferred_norm_psum_axes(
+              cfg_frac_defer,
+              mesh,
+              input_shape=(
+                  frac_batch,
+                  cfg_frac_defer.max_target_length,
+                  frac_kw["mhc_expansion_rate"],
+                  cfg_frac_defer.emb_dim,
+              ),
+          ),
+          (),
+      )
+
+    y_base, g_base, _ = eval_decoder(cfg_frac_base, batch_size=frac_batch)
+    normalizations._warn_deferred_norm_unavailable.cache_clear()  # pylint: disable=protected-access
+    with (
+        mock.patch.object(normalizations, "post_scan_psum_grad", side_effect=AssertionError("must not defer")),
+        mock.patch.object(normalizations.max_logging, "warning", wraps=normalizations.max_logging.warning) as mock_warn,
+    ):
+      y_defer, g_defer, _ = eval_decoder(cfg_frac_defer, batch_size=frac_batch)
+    self.assertTrue(
+        any("not divisible" in str(call.args[0]) for call in mock_warn.call_args_list),
+        msg=mock_warn.call_args_list,
+    )
+    np.testing.assert_allclose(y_defer, y_base, rtol=1e-5, atol=1e-5)
+    self.assertEqual(set(g_base), set(g_defer))
+    for k in g_base:
+      np.testing.assert_allclose(g_defer[k], g_base[k], rtol=1e-4, atol=1e-4, err_msg=k)
+
 
 @pytest.mark.skip_on_tpu7x  # OSS CI libtpu 0.0.51 hits SparseCore all-gather ComputeEmitter UNIMPLEMENTED.
 @pytest.mark.tpu_only
