@@ -18,7 +18,6 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import PurePosixPath
 import stat
 import tempfile
 from typing import Any
@@ -107,23 +106,11 @@ def _ensure_private_cache_root() -> str:
   return root
 
 
-def _validate_shard_path(shard: Any, local_dir: str) -> str:
-  """Validates a checkpoint shard path from index.json stays strictly within local_dir."""
-  if not isinstance(shard, str) or not shard or shard.startswith(("/", "\\")) or "\\" in shard:
-    raise ValueError(f"Invalid checkpoint shard path {shard!r}: must be a non-empty relative path.")
-  posix_path = PurePosixPath(shard)
-  if posix_path.is_absolute() or not posix_path.parts or any(part in ("", ".", "..") for part in posix_path.parts):
-    raise ValueError(f"Invalid checkpoint shard path {shard!r}: path traversal or empty segments are not allowed.")
-  real_local_dir = os.path.realpath(local_dir)
-  shard_local = os.path.join(local_dir, shard)
-  real_shard = os.path.realpath(shard_local)
-  if os.path.commonpath([real_local_dir, real_shard]) != real_local_dir or real_shard == real_local_dir:
-    raise ValueError(f"Invalid checkpoint shard path {shard!r}: resolved path escapes {real_local_dir!r}.")
-  return shard_local
-
-
 def _stage_gcs_mtp_hf_checkpoint(gcs_uri: str) -> str:
   """Stages index.json and mtp.* safetensors shards from a gs:// URI to a user-private cache."""
+  # pylint: disable=import-outside-toplevel
+  from maxtext.checkpoint_conversion.utils.utils import validate_local_shard_path
+
   cache_root = _ensure_private_cache_root()
   cache_key = hashlib.sha256(gcs_uri.rstrip("/").encode("utf-8")).hexdigest()[:16]
   local_dir = os.path.join(cache_root, cache_key)
@@ -147,7 +134,10 @@ def _stage_gcs_mtp_hf_checkpoint(gcs_uri: str) -> str:
       weight_map = json.loads(index_text).get("weight_map", {})
       if not isinstance(weight_map, dict):
         raise ValueError(f"Invalid weight_map in {gcs_uri}/model.safetensors.index.json")
-      validated_shards = {shard: _validate_shard_path(shard, local_dir) for shard in set(weight_map.values())}
+      validated_shards = {
+          shard: validate_local_shard_path(shard, local_dir, require_safetensors=True, must_exist=False)
+          for shard in set(weight_map.values())
+      }
       mtp_shards = sorted({shard for k, shard in weight_map.items() if k.startswith("mtp.")})
       if not mtp_shards:
         raise ValueError(f"No mtp.* keys found in {gcs_uri}/model.safetensors.index.json")
@@ -228,6 +218,11 @@ def load_mtp_block_from_hf(
       QWEN3_5_MAXTEXT_TO_HF_PARAM_MAPPING,
   )
   from maxtext.checkpoint_conversion.utils.tensor_handling import apply_hook_fns
+  from maxtext.checkpoint_conversion.utils.utils import (
+      read_safetensors_index_weight_map,
+      validate_local_shard_path,
+      validate_relative_shard_path,
+  )
   from safetensors import safe_open
 
   if getattr(model, "mtp_block", None) is None:
@@ -253,12 +248,22 @@ def load_mtp_block_from_hf(
           f"No model.safetensors.index.json or model.safetensors found in MTP checkpoint dir {local_or_repo}"
       )
     if "model.safetensors.index.json" in files:
-      with open(os.path.join(local_or_repo, "model.safetensors.index.json"), "r", encoding="utf-8") as f:
-        local_weight_map = json.load(f).get("weight_map", {})
-      if not isinstance(local_weight_map, dict):
-        raise ValueError(f"Invalid weight_map in {local_or_repo}/model.safetensors.index.json")
-      for shard in set(local_weight_map.values()):
-        _validate_shard_path(shard, local_or_repo)
+      index_path = validate_local_shard_path("model.safetensors.index.json", local_or_repo)
+      local_weight_map = read_safetensors_index_weight_map(
+          index_path, "model.safetensors.index.json", follow_symlinks=False
+      )
+      mtp_shards = set()
+      all_shards = set()
+      for key, shard in local_weight_map.items():
+        validate_relative_shard_path(shard, require_safetensors=True)
+        all_shards.add(shard)
+        if isinstance(key, str) and key.startswith("mtp."):
+          mtp_shards.add(shard)
+      for shard in all_shards:
+        present = os.path.lexists(os.path.join(local_or_repo, shard))
+        validate_local_shard_path(
+            shard, local_or_repo, require_safetensors=True, must_exist=present or shard in mtp_shards
+        )
     if hf_config_dict is None and "config.json" in files:
       with open(os.path.join(local_or_repo, "config.json"), "r", encoding="utf-8") as f:
         hf_config_dict = json.load(f)
@@ -278,7 +283,7 @@ def load_mtp_block_from_hf(
   if None in loader.shard_map:
     shard_name = loader.shard_map[None]
     if os.path.isdir(local_or_repo):
-      single_shard_path = _validate_shard_path(shard_name, local_or_repo)
+      single_shard_path = validate_local_shard_path(shard_name, local_or_repo, require_safetensors=True)
     else:
       from huggingface_hub import hf_hub_download  # pylint: disable=import-outside-toplevel
 
@@ -288,7 +293,7 @@ def load_mtp_block_from_hf(
           token=hf_token,
           revision=getattr(loader, "revision", None),
       )
-    loader._local_shard_paths[shard_name] = single_shard_path  # pylint: disable=protected-access
+      loader._local_shard_paths[shard_name] = single_shard_path  # pylint: disable=protected-access
     with safe_open(single_shard_path, framework="np") as sf:
       available_hf_keys = set(sf.keys())
   else:

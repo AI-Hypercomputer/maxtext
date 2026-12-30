@@ -1697,6 +1697,32 @@ class Qwen3_5MTPTest(unittest.TestCase):
         # Second call reuses .done without re-copying.
         with mock.patch.object(mtp, "_atomic_copy", side_effect=AssertionError("should reuse .done")):
           self.assertEqual(mtp._stage_gcs_mtp_hf_checkpoint(str(good_remote)), str(staged_dir))  # pylint: disable=protected-access
+        # Multi-shard staging skips trunk shards; allow absent non-MTP shards while still requiring MTP shards.
+        from maxtext.checkpoint_conversion import to_maxtext  # pylint: disable=import-outside-toplevel
+
+        staged_cfg = {
+            "hidden_size": 32,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "num_experts": 4,
+            "moe_intermediate_size": 16,
+        }
+        with (
+            mock.patch.object(mtp, "_stage_gcs_mtp_hf_checkpoint", return_value=str(staged_dir)),
+            mock.patch.object(to_maxtext, "LazyHFLoader", side_effect=RuntimeError("reached_loader")),
+        ):
+          for ckpt_arg in ("gs://bucket/multi-shard", str(staged_dir)):
+            with self.assertRaisesRegex(RuntimeError, "reached_loader"):
+              mtp.load_mtp_block_from_hf(dummy_model, self.cfg, self.mesh, ckpt_arg, hf_config_dict=staged_cfg)
+        missing_mtp_dir = Path(tmpdir) / "missing_mtp"
+        missing_mtp_dir.mkdir()
+        (missing_mtp_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"mtp.norm.weight": "missing.safetensors"}}), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+          mtp.load_mtp_block_from_hf(dummy_model, self.cfg, self.mesh, str(missing_mtp_dir), hf_config_dict=staged_cfg)
 
       # GCS staging must reject shard path traversal before writing index_local or copying shards.
       for bad_shard in ("../escape.safetensors", "/tmp/abs.safetensors", "sub/../../escape.safetensors", ""):

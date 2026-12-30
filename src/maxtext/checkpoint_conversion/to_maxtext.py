@@ -69,7 +69,20 @@ from maxtext.configs.types import DType
 from maxtext.checkpoint_conversion.utils.hf_model_configs import HF_MODEL_CONFIGS
 from maxtext.checkpoint_conversion.utils.param_mapping import HOOK_FNS, PARAM_MAPPING
 from maxtext.checkpoint_conversion.utils.tensor_handling import apply_hook_fns, nesting_depth, single_stack_axis, slice_shape, stacked_axes
-from maxtext.checkpoint_conversion.utils.utils import MemoryMonitorTqdm, load_hf_dict_from_transformers, load_hf_dict_from_safetensors, param_key_parts_from_path, print_peak_memory, print_ram_usage, read_safetensor_slice, save_weights_to_checkpoint, validate_and_filter_param_map_keys
+from maxtext.checkpoint_conversion.utils.utils import (
+    MemoryMonitorTqdm,
+    load_hf_dict_from_safetensors,
+    load_hf_dict_from_transformers,
+    param_key_parts_from_path,
+    print_peak_memory,
+    print_ram_usage,
+    read_safetensor_slice,
+    read_safetensors_index_weight_map,
+    save_weights_to_checkpoint,
+    validate_and_filter_param_map_keys,
+    validate_local_shard_path,
+    validate_relative_shard_path,
+)
 from maxtext.inference.inference_utils import str2bool
 from maxtext.utils import checkpoint_dtype_utils
 from maxtext.utils import index_share_utils, max_logging, max_utils, maxtext_utils, model_creation_utils
@@ -240,7 +253,7 @@ class LazyHFLoader:
     self.shard_map = {}
     self.current_shard_name = None
     self.current_shard_content = {}
-    # Cache for resolved local shard paths
+    # Cache for resolved remote shard paths
     self._local_shard_paths = {}
     # Use a lock to serialize heavy RAM operations, but NOT downloads
     self._ram_lock = threading.Lock()
@@ -277,7 +290,7 @@ class LazyHFLoader:
     # Download and parse the index
     max_logging.log(f"Loading index file: {index_file}")
     if self.is_local:
-      index_path = os.path.join(self.model_id, index_file)
+      index_path = validate_local_shard_path(index_file, self.model_id)
     else:
       index_path = hf_hub_download(
           repo_id=self.model_id,
@@ -285,9 +298,20 @@ class LazyHFLoader:
           token=self.token,
           revision=self.revision,
       )
-    with open(index_path, "r", encoding="utf-8") as f:
-      index_data = json.load(f)
-    self.shard_map = index_data["weight_map"]
+    self.shard_map = read_safetensors_index_weight_map(index_path, index_file, follow_symlinks=not self.is_local)
+
+  def _resolve_shard_path(self, shard_name: str) -> str:
+    """Validates `shard_name` and returns its local path (caching remote downloads only)."""
+    validate_relative_shard_path(shard_name, require_safetensors=True)
+    if self.is_local:
+      return validate_local_shard_path(shard_name, self.model_id, require_safetensors=True)
+    with self._ram_lock:
+      local_path = self._local_shard_paths.get(shard_name)
+    if local_path is not None:
+      return local_path
+    local_path = hf_hub_download(repo_id=self.model_id, filename=shard_name, token=self.token, revision=self.revision)
+    with self._ram_lock:
+      return self._local_shard_paths.setdefault(shard_name, local_path)
 
   def get_tensor(self, key: str, dtype: str | None = None) -> np.ndarray:
     """
@@ -311,25 +335,15 @@ class LazyHFLoader:
       # You might need advanced fuzzy matching here if you encounter errors.
       raise ValueError(f"Key {key} not found in HF checkpoint index.")
 
-    if shard_name in self._local_shard_paths:
-      local_path = self._local_shard_paths[shard_name]
-    else:
-      if self.is_local:
-        local_path = os.path.join(self.model_id, shard_name)
-      else:
-        # STEP 1: Download outside the lock.
-        # multiple threads can download different shards at the same time.
-        local_path = hf_hub_download(
-            repo_id=self.model_id,
-            filename=shard_name,
-            token=self.token,
-            revision=self.revision,
-        )
-      self._local_shard_paths[shard_name] = local_path
+    # STEP 1: Download remote shards outside `_ram_lock` so threads fetch concurrently;
+    # resolve local shards inside `_ram_lock` immediately before opening.
+    local_path = None if self.is_local else self._resolve_shard_path(shard_name)
 
-    # STEP 2: Lock ONLY the reading into RAM.
+    # STEP 2: Lock ONLY local path resolution and reading into RAM.
     # This prevents multiple threads from simultaneously allocating large chunks of RAM.
     with self._ram_lock:
+      if self.is_local:
+        local_path = self._resolve_shard_path(shard_name)
       framework = "flax" if (self.is_ds41 and torch is None) else ("pt" if torch is not None else "np")
       with safe_open(local_path, framework=framework, device="cpu") as f:
         try:
@@ -337,7 +351,7 @@ class LazyHFLoader:
         except (AttributeError, TypeError):
           if not (self.is_ds41 and torch is None):
             raise
-          t = read_safetensor_slice(local_path, resolved_key)
+          t = read_safetensor_slice(local_path, resolved_key, follow_symlinks=not self.is_local)
         return _convert_tensor_to_numpy(t, dtype or self.save_dtype, is_ds41=self.is_ds41)
 
 

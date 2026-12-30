@@ -14,6 +14,10 @@
 
 """Tests for to_maxtext.py"""
 
+import json
+import os
+import struct
+import tempfile
 import threading
 import types
 import unittest
@@ -33,6 +37,7 @@ except ImportError:
 
 pytestmark = [pytest.mark.decoupled_target]
 
+from maxtext.checkpoint_conversion import to_maxtext
 from maxtext.checkpoint_conversion.to_maxtext import (
     _build_multi_axis_stacked_tensor,
     _build_single_axis_stacked_tensor,
@@ -174,8 +179,6 @@ class ParamSaveDtypeTest(unittest.TestCase):
     self.assertEqual(proj_out.dtype, ml_dtypes.bfloat16)
 
   def test_load_orbax_checkpoint_preserves_full_precision_keys(self):
-    import tempfile  # pylint: disable=import-outside-toplevel
-
     fp32_vals = np.array([47.3456789, -16.061234], dtype=np.float32)
     ckpt_tree = {
         "params": {
@@ -250,9 +253,6 @@ class DeepSeekDequantizeTest(unittest.TestCase):
   def test_non_quantized_tensors_keep_dtype(self):
     if torch is None:
       self.skipTest("torch not available")
-    import json  # pylint: disable=import-outside-toplevel
-    import os  # pylint: disable=import-outside-toplevel
-    import tempfile  # pylint: disable=import-outside-toplevel
     from safetensors.torch import load_file, save_file  # pylint: disable=import-outside-toplevel
     from maxtext.checkpoint_conversion.standalone_scripts import deepseek_dequantize  # pylint: disable=import-outside-toplevel
 
@@ -414,8 +414,6 @@ class SaveWeightsToCheckpointTest(unittest.TestCase):
 
   def _save_real(self, config):
     """Runs save_weights_to_checkpoint end-to-end into a temp dir and returns build_context's concurrent GB."""
-    import tempfile  # pylint: disable=import-outside-toplevel
-
     build_ctx = conversion_utils.checkpointing.checkpoint_context.build_context
     with (
         tempfile.TemporaryDirectory() as tmp_dir,
@@ -449,6 +447,279 @@ class SaveWeightsToCheckpointTest(unittest.TestCase):
     for config in (None, types.SimpleNamespace(), types.SimpleNamespace(checkpoint_storage_concurrent_gb=None)):
       with self.subTest(config=config):
         self.assertEqual(self._save_real(config), 96)
+
+
+def _write_raw_safetensors(path: str, tensors: dict[str, tuple[str, np.ndarray]]) -> None:
+  """Writes a minimal safetensors file from raw `(dtype_code, array)` pairs without requiring torch."""
+  header = {}
+  chunks = []
+  offset = 0
+  for name, (dtype_code, arr) in tensors.items():
+    raw = np.ascontiguousarray(arr).tobytes()
+    header[name] = {"dtype": dtype_code, "shape": list(arr.shape), "data_offsets": [offset, offset + len(raw)]}
+    chunks.append(raw)
+    offset += len(raw)
+  header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+  with open(path, "wb") as f:
+    f.write(struct.pack("<Q", len(header_bytes)))
+    f.write(header_bytes)
+    for chunk in chunks:
+      f.write(chunk)
+
+
+class CheckpointShardPathValidationTest(unittest.TestCase):
+  """Tests shard path validation, Hub blob-store handling, and bounded SafeTensors reads."""
+
+  def test_lexical_and_local_shard_path_validation(self):
+    # pylint: disable=protected-access
+    tensors = {"layers.0.weight": ("F32", np.ones((2, 2), dtype=np.float32))}
+    with tempfile.TemporaryDirectory() as tmpdir:
+      single_dir = os.path.join(tmpdir, "single")
+      os.makedirs(single_dir)
+      single_path = os.path.join(single_dir, "model.safetensors")
+      _write_raw_safetensors(single_path, tensors)
+
+      for bad in ("", None, 123, ["a"], "foo\x00.safetensors", "/etc/passwd", "\\abs\\shard", "a\\b.safetensors"):
+        with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "non-empty relative path"):
+          conversion_utils.validate_local_shard_path(bad, single_dir)
+      for bad in (".", "./", "a/./b.safetensors", "a//b.safetensors", "../escape.safetensors", "a/../../b.safetensors"):
+        with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "not allowed"):
+          conversion_utils.validate_local_shard_path(bad, single_dir)
+      for bad in ("C:foo.safetensors", "C:/foo.safetensors", "sub/C:foo.safetensors"):
+        with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "drive-prefix"):
+          conversion_utils.validate_local_shard_path(bad, single_dir)
+      with self.assertRaisesRegex(ValueError, r"must end with '\.safetensors'"):
+        conversion_utils.validate_relative_shard_path("config.json", require_safetensors=True)
+
+      # Non-existent paths fail when must_exist=True and resolve inside local_dir when must_exist=False.
+      with self.assertRaisesRegex(ValueError, "does not exist"):
+        conversion_utils.validate_local_shard_path("missing.safetensors", single_dir, require_safetensors=True)
+      staged = conversion_utils.validate_local_shard_path(
+          "sub/new.safetensors", single_dir, require_safetensors=True, must_exist=False
+      )
+      self.assertEqual(staged, os.path.join(os.path.realpath(single_dir), "sub", "new.safetensors"))
+
+      os.symlink(".", os.path.join(single_dir, "self.safetensors"))
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("self.safetensors", single_dir)
+      os.makedirs(os.path.join(single_dir, "subdir"))
+      with self.assertRaisesRegex(ValueError, "regular file"):
+        conversion_utils.validate_local_shard_path("subdir", single_dir)
+
+      # Local paths are re-validated (not cached); remote downloads are cached and validated before download.
+      local_loader = to_maxtext.LazyHFLoader(single_dir, token=None)
+      local_loader.get_tensor("layers.0.weight")
+      self.assertEqual(local_loader._local_shard_paths, {})
+      with (
+          mock.patch.object(to_maxtext, "list_repo_files", return_value=["model.safetensors"]),
+          mock.patch.object(to_maxtext, "hf_hub_download", return_value=single_path) as dl_spy,
+      ):
+        remote = to_maxtext.LazyHFLoader("org/repo", token=None)
+        remote.get_tensor("layers.0.weight")
+        remote.get_tensor("layers.0.weight")
+        self.assertEqual(dl_spy.call_count, 1)
+        for bad_remote in ("", ".", 123, ["a.safetensors"], {}, "foo\x00bar.safetensors", "config.json"):
+          with self.subTest(bad_remote=bad_remote), self.assertRaisesRegex(ValueError, "Invalid checkpoint shard path"):
+            remote._resolve_shard_path(bad_remote)
+        self.assertEqual(dl_spy.call_count, 1)
+
+      # Escaping shard symlinks are rejected across lazy, eager, index, and passthrough loaders.
+      escape_dir = os.path.join(tmpdir, "escape")
+      os.makedirs(escape_dir)
+      os.symlink(single_path, os.path.join(escape_dir, "model.safetensors"))
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        to_maxtext.LazyHFLoader(escape_dir, token=None).get_tensor("layers.0.weight")
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.load_hf_dict_from_safetensors(escape_dir, token=None, revision=None, framework="np")
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.load_passthrough_hf_weights_by_prefix(escape_dir, ("layers.",))
+
+      bad_remote_idx = os.path.join(tmpdir, "bad_remote.index.json")
+      with open(bad_remote_idx, "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {"layers.0.weight": "../escape.safetensors"}}, f)
+      with (
+          mock.patch.object(conversion_utils, "hf_hub_download", return_value=bad_remote_idx) as pass_dl,
+          self.assertRaisesRegex(ValueError, "not allowed"),
+      ):
+        conversion_utils.load_passthrough_hf_weights_by_prefix("org/bad", ("layers.",))
+      self.assertEqual(pass_dl.call_count, 1)
+
+      idx_path = os.path.join(tmpdir, "model.safetensors.index.json")
+      with open(idx_path, "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {"layers.0.weight": "model.safetensors"}}, f)
+      escape_idx_dir = os.path.join(tmpdir, "escape_idx")
+      os.makedirs(escape_idx_dir)
+      os.symlink(idx_path, os.path.join(escape_idx_dir, "model.safetensors.index.json"))
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        to_maxtext.LazyHFLoader(escape_idx_dir, token=None)
+
+      bad_idx_dir = os.path.join(tmpdir, "bad_idx")
+      os.makedirs(bad_idx_dir)
+      for payload, pattern in (("[]", "JSON object"), ('{"weight_map": []}', "weight_map")):
+        with open(os.path.join(bad_idx_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+          f.write(payload)
+        with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, pattern):
+          to_maxtext.LazyHFLoader(bad_idx_dir, token=None)
+    # pylint: enable=protected-access
+
+  def test_hf_hub_blobs_and_shared_blob_store(self):
+    tensors = {"layers.0.weight": ("F32", np.ones((2, 2), dtype=np.float32))}
+    with tempfile.TemporaryDirectory() as tmpdir:
+      outside = os.path.join(tmpdir, "outside.safetensors")
+      _write_raw_safetensors(outside, tensors)
+
+      hub_root = os.path.join(tmpdir, "hub")
+      repo_dir = os.path.join(hub_root, "models--org--demo")
+      blobs_dir = os.path.join(repo_dir, "blobs")
+      snap_dir = os.path.join(repo_dir, "snapshots", "rev1")
+      talker_dir = os.path.join(snap_dir, "talker")
+      os.makedirs(blobs_dir)
+      os.makedirs(talker_dir)
+      blob_file = os.path.join(blobs_dir, "sha256deadbeef")
+      _write_raw_safetensors(blob_file, tensors)
+      os.symlink("../../blobs/sha256deadbeef", os.path.join(snap_dir, "model.safetensors"))
+      os.symlink("../../../blobs/sha256deadbeef", os.path.join(talker_dir, "model.safetensors"))
+      os.symlink(outside, os.path.join(snap_dir, "outside.safetensors"))
+      self.assertEqual(
+          conversion_utils.validate_local_shard_path("model.safetensors", snap_dir), os.path.realpath(blob_file)
+      )
+      self.assertEqual(
+          conversion_utils.validate_local_shard_path("model.safetensors", talker_dir), os.path.realpath(blob_file)
+      )
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("outside.safetensors", snap_dir)
+      # Reject staging target into blobs/ when must_exist=False.
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("model.safetensors", snap_dir, must_exist=False)
+
+      # Reject nested subdirectory entries and `.incomplete` files inside repo blobs/.
+      nested_dir = os.path.join(blobs_dir, "sub")
+      os.makedirs(nested_dir)
+      nested_file = os.path.join(nested_dir, "blob")
+      _write_raw_safetensors(nested_file, tensors)
+      os.symlink("../../blobs/sub/blob", os.path.join(snap_dir, "nested.safetensors"))
+      inc_file = os.path.join(blobs_dir, "etag.incomplete")
+      _write_raw_safetensors(inc_file, tensors)
+      os.symlink("../../blobs/etag.incomplete", os.path.join(snap_dir, "inc.safetensors"))
+      for name in ("nested.safetensors", "inc.safetensors"):
+        with self.subTest(name=name), self.assertRaisesRegex(ValueError, "escapes"):
+          conversion_utils.validate_local_shard_path(name, snap_dir)
+
+      # Reject symlinked blobs/ directory (even when accessed via a symlinked checkpoint root) and bare `models--`.
+      sym_repo = os.path.join(tmpdir, "unpacked", "models--x")
+      sym_snap = os.path.join(sym_repo, "snapshots", "rev1")
+      os.makedirs(sym_snap)
+      os.symlink(tmpdir, os.path.join(sym_repo, "blobs"))
+      os.symlink(outside, os.path.join(sym_snap, "model.safetensors"))
+      alias_ckpt = os.path.join(tmpdir, "unpacked", "ckpt")
+      os.symlink(sym_snap, alias_ckpt)
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("model.safetensors", alias_ckpt)
+
+      bare_repo = os.path.join(tmpdir, "bare", "models--")
+      bare_blobs = os.path.join(bare_repo, "blobs")
+      bare_snap = os.path.join(bare_repo, "snapshots", "rev1")
+      os.makedirs(bare_blobs)
+      os.makedirs(bare_snap)
+      _write_raw_safetensors(os.path.join(bare_blobs, "etag"), tensors)
+      os.symlink("../../blobs/etag", os.path.join(bare_snap, "model.safetensors"))
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("model.safetensors", bare_snap)
+
+      # Allow two-hop huggingface_hub v1 shared blob store only when marked and routed through repo blobs/.
+      xet_hash = "ab" + "0123456789abcdef" * 3 + "0123456789abcd"
+      shared_dir = os.path.join(hub_root, "blobs")
+      prefix_dir = os.path.join(shared_dir, "ab")
+      os.makedirs(prefix_dir)
+      shared_file = os.path.join(prefix_dir, xet_hash)
+      _write_raw_safetensors(shared_file, tensors)
+      hop1 = os.path.join(blobs_dir, "etag_xet")
+      os.symlink(f"../../blobs/ab/{xet_hash}", hop1)
+      os.symlink("../../blobs/etag_xet", os.path.join(snap_dir, "xet.safetensors"))
+      os.symlink(f"../../../blobs/ab/{xet_hash}", os.path.join(snap_dir, "direct_xet.safetensors"))
+      # Unmarked shared blobs dir is rejected.
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("xet.safetensors", snap_dir)
+      # Adding the regular marker file permits two-hop xet.safetensors, while a direct link stays rejected.
+      marker = os.path.join(shared_dir, ".huggingface-shared-blobs")
+      with open(marker, "w", encoding="utf-8") as f:
+        f.write("1\n")
+      self.assertEqual(
+          conversion_utils.validate_local_shard_path("xet.safetensors", snap_dir), os.path.realpath(shared_file)
+      )
+      with self.assertRaisesRegex(ValueError, "escapes"):
+        conversion_utils.validate_local_shard_path("direct_xet.safetensors", snap_dir)
+
+  def test_read_safetensors_bounds_nofollow_and_malformed_inputs(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      valid = os.path.join(tmpdir, "valid.safetensors")
+      _write_raw_safetensors(valid, {"x": ("F32", np.array([1.0, 2.0], dtype=np.float32))})
+      np.testing.assert_array_equal(conversion_utils.read_safetensor_slice(valid, "x"), np.array([1.0, 2.0]))
+
+      if hasattr(os, "O_NOFOLLOW"):
+        link = os.path.join(tmpdir, "link.safetensors")
+        os.symlink(valid, link)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+          conversion_utils.read_safetensor_slice(link, "x", follow_symlinks=False)
+
+      with self.assertRaisesRegex(ValueError, "metadata"):
+        conversion_utils.read_safetensor_slice(valid, "__metadata__")
+
+      for name, raw_bytes, pattern in (
+          ("short.safetensors", b"\x01\x02", "header length"),
+          ("zero.safetensors", struct.pack("<Q", 0), "header length"),
+          ("huge.safetensors", struct.pack("<Q", 999999) + b"{}", "header length"),
+      ):
+        bad_file = os.path.join(tmpdir, name)
+        with open(bad_file, "wb") as f:
+          f.write(raw_bytes)
+        with self.subTest(bad_file=name), self.assertRaisesRegex(ValueError, pattern):
+          conversion_utils.read_safetensor_slice(bad_file, "x")
+
+      # UTF-16 header and deeply nested JSON raise ValueError (not Unicode/RecursionError).
+      utf16_hdr = json.dumps({"x": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}).encode("utf-16")
+      utf16_file = os.path.join(tmpdir, "utf16.safetensors")
+      with open(utf16_file, "wb") as f:
+        f.write(struct.pack("<Q", len(utf16_hdr)) + utf16_hdr + b"\x00")
+      with self.assertRaisesRegex(ValueError, "header JSON"):
+        conversion_utils.read_safetensor_slice(utf16_file, "x")
+
+      # Patch json.loads because CPython's C-stack recursion threshold varies across Python versions.
+      nested_idx = os.path.join(tmpdir, "nested.index.json")
+      with open(nested_idx, "wb") as f:
+        f.write(b"{}")
+      with (
+          mock.patch.object(conversion_utils.json, "loads", side_effect=RecursionError("depth")),
+          self.assertRaisesRegex(ValueError, "index JSON"),
+      ):
+        conversion_utils.read_safetensors_index_weight_map(nested_idx, "nested.index.json")
+      with (
+          mock.patch.object(conversion_utils.json, "loads", side_effect=RecursionError("depth")),
+          self.assertRaisesRegex(ValueError, "header JSON"),
+      ):
+        conversion_utils.read_safetensor_slice(valid, "x")
+
+      # Unknown dtype, out-of-bounds offsets, excessive rank, and oversized dimension raise ValueError concisely.
+      cases = [
+          ("bad_dtype.safetensors", {"x": {"dtype": "F4", "shape": [2], "data_offsets": [0, 2]}}, "Unsupported"),
+          ("bad_off.safetensors", {"x": {"dtype": "U8", "shape": [2], "data_offsets": [2, 1]}}, "Out-of-bounds"),
+          ("bad_rank.safetensors", {"x": {"dtype": "U8", "shape": [1] * 65, "data_offsets": [0, 1]}}, "shape"),
+          ("big_dim.safetensors", {"x": {"dtype": "U8", "shape": [10**4000, 0], "data_offsets": [0, 0]}}, "shape"),
+      ]
+      for name, hdr_obj, pattern in cases:
+        bad_file = os.path.join(tmpdir, name)
+        hdr = json.dumps(hdr_obj).encode("utf-8")
+        with open(bad_file, "wb") as f:
+          f.write(struct.pack("<Q", len(hdr)) + hdr + b"\x00\x00")
+        with self.subTest(bad_file=name), self.assertRaisesRegex(ValueError, pattern) as cm:
+          conversion_utils.read_safetensor_slice(bad_file, "x")
+        self.assertLess(len(str(cm.exception)), 500)
+
+      if hasattr(os, "mkfifo"):
+        fifo_path = os.path.join(tmpdir, "pipe.safetensors")
+        os.mkfifo(fifo_path)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+          conversion_utils.read_safetensor_slice(fifo_path, "x")
 
 
 if __name__ == "__main__":

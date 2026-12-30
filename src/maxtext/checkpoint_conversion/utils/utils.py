@@ -15,11 +15,15 @@
 """Checkpoint conversion utility functions."""
 
 import contextlib
+import errno
 import functools
 import gc
 import io
 import logging
+import ntpath
 import os
+import re
+import stat
 import struct
 import tempfile
 import time
@@ -1342,19 +1346,237 @@ _RAW_SAFETENSORS_DTYPES = {
 }
 
 
-def read_safetensor_slice(ckpt_path: str | os.PathLike[str], key: str) -> np.ndarray:
+_MAX_SAFETENSORS_HEADER_BYTES = 100 << 20
+_MAX_SAFETENSORS_RANK = 64
+_MAX_SAFETENSORS_DIM = int(np.iinfo(np.intp).max)
+_HF_SHARED_BLOBS_MARKER = ".huggingface-shared-blobs"
+_HF_XET_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_real_dir(path: str) -> bool:
+  """Returns whether `path` is an existing non-symlink directory."""
+  try:
+    return stat.S_ISDIR(os.lstat(path).st_mode)
+  except OSError:
+    return False
+
+
+def _is_real_file(path: str) -> bool:
+  """Returns whether `path` is an existing non-symlink regular file."""
+  try:
+    return stat.S_ISREG(os.lstat(path).st_mode)
+  except OSError:
+    return False
+
+
+def validate_relative_shard_path(shard: Any, *, require_safetensors: bool = False) -> str:
+  """Validates that `shard` is a normalized relative path using `/` separators."""
+  if not isinstance(shard, str) or not shard or "\x00" in shard or shard.startswith("/") or "\\" in shard:
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: must be a non-empty relative path.")
+  parts = shard.split("/")
+  if any(part in ("", ".", "..") for part in parts):
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: '.', '..', and empty segments are not allowed.")
+  if any(ntpath.splitdrive(part)[0] for part in parts):
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: drive-prefix segments are not allowed.")
+  if require_safetensors and not shard.endswith(".safetensors"):
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: must end with '.safetensors'.")
+  return shard
+
+
+def _hf_hub_repo_dir(real_local_dir: str) -> str | None:
+  """Returns the innermost Hugging Face Hub `models--<repo>` dir for `real_local_dir`, if any."""
+  cur = real_local_dir
+  while True:
+    parent, name = os.path.split(cur)
+    if not name:
+      return None
+    grandparent, parent_name = os.path.split(parent)
+    repo_dir = os.path.basename(grandparent)
+    if parent_name == "snapshots" and repo_dir.startswith("models--"):
+      return grandparent if len(repo_dir) > len("models--") else None
+    cur = parent
+
+
+def _in_hf_hub_blobs(joined_path: str, real_shard: str, real_local_dir: str) -> bool:
+  """Checks whether `real_shard` sits in the repo's `blobs/` dir or a linked Hub shared blob store."""
+  repo_dir = _hf_hub_repo_dir(real_local_dir)
+  if repo_dir is None:
+    return False
+  blobs_dir = os.path.join(repo_dir, "blobs")
+  if not _is_real_dir(blobs_dir):
+    return False
+  shard_name = os.path.basename(real_shard)
+  if os.path.dirname(real_shard) == blobs_dir and not shard_name.endswith(".incomplete"):
+    return True
+  # Support two-hop huggingface_hub v1 shared blobs:
+  # snapshots/<rev>/<file> -> ../../blobs/<etag> -> ../../blobs/<2-hex>/<64-hex>.
+  if not os.path.islink(joined_path):
+    return False
+  parent_real = os.path.realpath(os.path.dirname(joined_path))
+  if os.path.commonpath([real_local_dir, parent_real]) != real_local_dir:
+    return False
+  try:
+    hop1 = os.path.normpath(os.path.join(parent_real, os.readlink(joined_path)))
+    if os.path.dirname(hop1) != blobs_dir or os.path.basename(hop1).endswith(".incomplete") or not os.path.islink(hop1):
+      return False
+    hop2 = os.path.normpath(os.path.join(blobs_dir, os.readlink(hop1)))
+  except OSError:
+    return False
+  if hop2 != real_shard or _HF_XET_HASH_RE.fullmatch(shard_name) is None:
+    return False
+  shared_dir = os.path.join(os.path.dirname(repo_dir), "blobs")
+  if not _is_real_dir(shared_dir) or not _is_real_file(os.path.join(shared_dir, _HF_SHARED_BLOBS_MARKER)):
+    return False
+  prefix_dir = os.path.dirname(real_shard)
+  return (
+      os.path.dirname(prefix_dir) == shared_dir
+      and os.path.basename(prefix_dir) == shard_name[:2]
+      and _is_real_dir(prefix_dir)
+  )
+
+
+def validate_local_shard_path(
+    shard: Any, local_dir: str, *, require_safetensors: bool = False, must_exist: bool = True
+) -> str:
+  """Validates that a local checkpoint file resolves inside `local_dir` (or HF Hub `blobs/` when present)."""
+  validate_relative_shard_path(shard, require_safetensors=require_safetensors)
+  real_local_dir = os.path.realpath(local_dir)
+  joined = os.path.join(local_dir, shard)
+  real_shard = os.path.realpath(joined)
+  in_local_dir = os.path.commonpath([real_local_dir, real_shard]) == real_local_dir and real_shard != real_local_dir
+  in_blobs_dir = not in_local_dir and must_exist and _in_hf_hub_blobs(joined, real_shard, real_local_dir)
+  if not (in_local_dir or in_blobs_dir):
+    raise ValueError(
+        f"Invalid checkpoint shard path {shard!r}: resolved path escapes {real_local_dir!r} "
+        "(pass a repo ID, a --local-dir download, or a standard Hugging Face Hub snapshot)."
+    )
+  if must_exist:
+    try:
+      st_mode = os.lstat(real_shard).st_mode
+    except FileNotFoundError:
+      raise ValueError(f"Invalid checkpoint shard path {shard!r}: target file does not exist.") from None
+    if not stat.S_ISREG(st_mode):
+      raise ValueError(f"Invalid checkpoint shard path {shard!r}: must be a regular file.")
+  return real_shard
+
+
+@contextlib.contextmanager
+def _open_regular_file_rb(path: str | os.PathLike[str], error_message: str, *, follow_symlinks: bool = True):
+  """Opens `path` non-blockingly and yields `(file_obj, size)` after confirming it is a regular file."""
+  flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+  if not follow_symlinks:
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+  try:
+    fd = os.open(path, flags)
+  except OSError as exc:
+    if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+      raise ValueError(error_message) from exc
+    raise
+  try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+      raise ValueError(error_message)
+    with os.fdopen(fd, "rb") as f:
+      fd = -1
+      yield f, st.st_size
+  finally:
+    if fd >= 0:
+      os.close(fd)
+
+
+def read_safetensors_index_weight_map(
+    index_path: str | os.PathLike[str], label: str, *, follow_symlinks: bool = True
+) -> dict[str, Any]:
+  """Reads a SafeTensors index JSON file with a size bound and returns its `weight_map` dict."""
+  not_reg_err = f"Invalid checkpoint shard path {label!r}: must be a regular file."
+  with _open_regular_file_rb(index_path, not_reg_err, follow_symlinks=follow_symlinks) as (f, file_len):
+    if file_len > _MAX_SAFETENSORS_HEADER_BYTES:
+      raise ValueError(f"Checkpoint index {label!r} exceeds maximum size of {_MAX_SAFETENSORS_HEADER_BYTES} bytes.")
+    raw = f.read(_MAX_SAFETENSORS_HEADER_BYTES + 1)
+  if len(raw) > _MAX_SAFETENSORS_HEADER_BYTES:
+    raise ValueError(f"Checkpoint index {label!r} exceeds maximum size of {_MAX_SAFETENSORS_HEADER_BYTES} bytes.")
+  try:
+    index_data = json.loads(raw.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    raise ValueError(f"Invalid checkpoint index JSON in {label!r}: {exc}") from exc
+  if not isinstance(index_data, dict):
+    raise ValueError(f"Invalid checkpoint index {label!r}: root must be a JSON object.")
+  weight_map = index_data.get("weight_map")
+  if not isinstance(weight_map, dict):
+    raise ValueError(f"Invalid checkpoint index {label!r}: 'weight_map' must be a JSON object.")
+  return weight_map
+
+
+def read_safetensor_slice(ckpt_path: str | os.PathLike[str], key: str, *, follow_symlinks: bool = True) -> np.ndarray:
   """Reads a single SafeTensors entry directly into a NumPy array without requiring PyTorch."""
-  with open(ckpt_path, "rb") as sf:
-    header_len = struct.unpack("<Q", sf.read(8))[0]
-    header = json.loads(sf.read(header_len))
+  if key == "__metadata__":
+    raise ValueError(f"Key {key!r} is metadata, not a tensor in {ckpt_path}")
+  not_reg_err = f"Checkpoint path {ckpt_path!r} must be a regular file."
+  with _open_regular_file_rb(ckpt_path, not_reg_err, follow_symlinks=follow_symlinks) as (sf, file_len):
+    header_len_bytes = sf.read(8)
+    if len(header_len_bytes) != 8:
+      raise ValueError(f"Truncated SafeTensors header length in {ckpt_path!r}.")
+    header_len = struct.unpack("<Q", header_len_bytes)[0]
+    max_header = min(file_len - 8, _MAX_SAFETENSORS_HEADER_BYTES)
+    if header_len == 0 or header_len > max_header:
+      raise ValueError(f"Invalid SafeTensors header length {header_len} in {ckpt_path!r}.")
+    header_bytes = sf.read(header_len)
+    if len(header_bytes) != header_len:
+      raise ValueError(f"Truncated SafeTensors header in {ckpt_path!r}.")
+    try:
+      header = json.loads(header_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+      raise ValueError(f"Invalid SafeTensors header JSON in {ckpt_path!r}: {exc}") from exc
+    if not isinstance(header, dict):
+      raise ValueError(f"Invalid SafeTensors header in {ckpt_path!r}: root must be an object.")
     if key not in header:
       raise KeyError(f"Key {key!r} not found in {ckpt_path}")
     entry = header[key]
-    np_dtype = np.dtype(_RAW_SAFETENSORS_DTYPES[entry["dtype"]])
-    begin, end = entry["data_offsets"]
+    if not isinstance(entry, dict):
+      raise ValueError(f"Invalid SafeTensors metadata entry for {key!r} in {ckpt_path!r}.")
+    dtype_code = entry.get("dtype")
+    if not isinstance(dtype_code, str) or dtype_code not in _RAW_SAFETENSORS_DTYPES:
+      raise ValueError(f"Unsupported SafeTensors dtype {dtype_code!r} for {key!r} in {ckpt_path!r}.")
+    np_dtype = np.dtype(_RAW_SAFETENSORS_DTYPES[dtype_code])
+    shape = entry.get("shape")
+    if (
+        not isinstance(shape, list)
+        or len(shape) > _MAX_SAFETENSORS_RANK
+        or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 or d > _MAX_SAFETENSORS_DIM for d in shape)
+    ):
+      shape_desc = f"len={len(shape)}" if isinstance(shape, list) else f"type={type(shape).__name__}"
+      raise ValueError(f"Invalid SafeTensors shape ({shape_desc}) for {key!r} in {ckpt_path!r}.")
+    offsets = entry.get("data_offsets")
+    if (
+        not isinstance(offsets, list)
+        or len(offsets) != 2
+        or any(isinstance(o, bool) or not isinstance(o, int) for o in offsets)
+    ):
+      off_desc = f"len={len(offsets)}" if isinstance(offsets, list) else f"type={type(offsets).__name__}"
+      raise ValueError(f"Invalid SafeTensors data_offsets ({off_desc}) for {key!r} in {ckpt_path!r}.")
+    begin, end = offsets
+    data_len = file_len - (8 + header_len)
+    if begin < 0 or end < begin or end > data_len:
+      raise ValueError(f"Out-of-bounds SafeTensors data_offsets for {key!r} in {ckpt_path!r}.")
+    byte_len = end - begin
+    if byte_len % np_dtype.itemsize != 0:
+      raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
+    expected_elems = byte_len // np_dtype.itemsize
+    if any(d == 0 for d in shape):
+      num_elems = 0
+    else:
+      num_elems = 1
+      for d in shape:
+        if d > expected_elems // num_elems:
+          raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
+        num_elems *= d
+    if num_elems != expected_elems:
+      raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
     sf.seek(8 + header_len + begin)
-    raw_bytes = sf.read(end - begin)
-  return np.frombuffer(raw_bytes, dtype=np_dtype).reshape(tuple(entry["shape"])).copy()
+    raw_bytes = sf.read(byte_len)
+    if len(raw_bytes) != byte_len:
+      raise ValueError(f"Truncated SafeTensors tensor payload for {key!r} in {ckpt_path!r}.")
+  return np.frombuffer(raw_bytes, dtype=np_dtype).reshape(tuple(shape)).copy()
 
 
 def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="pt"):
@@ -1365,7 +1587,8 @@ def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="
   then safetensor weight with prefix `model.layers.61` will be the extra keys.
   """
   # Determine if the path is local or remote
-  if os.path.isdir(model_id_or_path):
+  is_local = os.path.isdir(model_id_or_path)
+  if is_local:
     local_path = model_id_or_path
   else:
     # Download only the safetensors files to the local HF cache
@@ -1379,12 +1602,16 @@ def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="
   hf_state_dict = {}
   max_logging.log(f"Loading {len(ckpt_paths)} checkpoints")
   for ckpt_path in tqdm(ckpt_paths, total=len(ckpt_paths)):
-    with safe_open(ckpt_path, framework=framework, device="cpu") as f:
+    open_path = ckpt_path
+    if is_local:
+      rel_path = os.path.relpath(ckpt_path, local_path).replace(os.sep, "/")
+      open_path = validate_local_shard_path(rel_path, local_path, require_safetensors=True)
+    with safe_open(open_path, framework=framework, device="cpu") as f:
       for key in f.keys():
         try:
           hf_state_dict[key] = f.get_tensor(key)
         except (AttributeError, TypeError):
-          hf_state_dict[key] = read_safetensor_slice(ckpt_path, key)
+          hf_state_dict[key] = read_safetensor_slice(open_path, key, follow_symlinks=not is_local)
   return hf_state_dict
 
 
@@ -1406,7 +1633,8 @@ def load_passthrough_hf_weights_by_prefix(
         f"Skipping HF passthrough weight load from GCS path {model_id_or_path!r}; pass a local directory or HF repo ID."
     )
     return {}
-  if os.path.isdir(model_id_or_path):
+  is_local = os.path.isdir(model_id_or_path)
+  if is_local:
     ckpt_paths = sorted(pathlib.Path(model_id_or_path).rglob("[!.]*.safetensors"))
   else:
     try:
@@ -1421,23 +1649,30 @@ def load_passthrough_hf_weights_by_prefix(
       except (FileNotFoundError, OSError, EntryNotFoundError):
         ckpt_paths = []
     else:
-      with open(index_path, "r", encoding="utf-8") as f:
-        weight_map = json.load(f).get("weight_map", {})
+      weight_map = read_safetensors_index_weight_map(index_path, "model.safetensors.index.json")
       shard_files = sorted(
-          {shard for key, shard in weight_map.items() if key not in skip and any(key.startswith(p) for p in prefixes)}
+          {
+              validate_relative_shard_path(shard, require_safetensors=True)
+              for key, shard in weight_map.items()
+              if key not in skip and any(key.startswith(p) for p in prefixes)
+          }
       )
       ckpt_paths = [
           pathlib.Path(hf_hub_download(repo_id=model_id_or_path, filename=shard, token=token)) for shard in shard_files
       ]
   passthrough: dict[str, np.ndarray] = {}
   for ckpt_path in ckpt_paths:
-    with safe_open(ckpt_path, framework="flax", device="cpu") as f:
+    open_path = ckpt_path
+    if is_local:
+      rel_path = os.path.relpath(ckpt_path, model_id_or_path).replace(os.sep, "/")
+      open_path = validate_local_shard_path(rel_path, model_id_or_path, require_safetensors=True)
+    with safe_open(open_path, framework="flax", device="cpu") as f:
       for key in f.keys():
         if key not in skip and any(key.startswith(p) for p in prefixes):
           try:
             passthrough[key] = np.asarray(f.get_tensor(key))
           except (AttributeError, TypeError):
-            passthrough[key] = read_safetensor_slice(ckpt_path, key)
+            passthrough[key] = read_safetensor_slice(open_path, key, follow_symlinks=not is_local)
   if not passthrough:
     max_logging.warning(f"No passthrough HF tensors matched prefixes {prefixes} in {model_id_or_path!r}.")
   return passthrough
