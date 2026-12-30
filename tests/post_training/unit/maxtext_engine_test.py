@@ -3439,10 +3439,11 @@ for mod in (
   leaked = [m for m in sys.modules if _is_blocked(m)]
   assert not leaked, f"Blocked modules loaded when importing {pkg}.{mod}: {leaked}"
 
-blocked_segments[:] = ["tunix", "vllm", "tpu_raiden", "tpu_sync", "rl_engine", "grpo_engine_compile"]
+blocked_segments[:] = ["tunix", "vllm", "tpu_raiden", "tpu_sync", "rl_engine", "rl_engine_compile"]
 for mod in (
     "base_engine",
     "pretrain_engine",
+    "base_engine_compile",
     "maxtext_engine_compile",
 ):
   importlib.import_module(f"{pkg}.{mod}")
