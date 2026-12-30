@@ -488,8 +488,16 @@ while IFS= read -r file; do
     matched=true
   fi
 
+  # Shared training engine source changes (exercised by both pre-training and post-training suites)
+  if matches_pattern "$file" "src/maxtext/training_engine/"; then
+    echo "Training engine files changed, enabling pre-training and post-training tests."
+    enable_flags run_tests run_pretrain_tests run_posttrain_tests
+    DIRECT_POSTTRAIN_CHANGES="true"
+    matched=true
+  fi
+
   # Post-training source/test changes
-  if matches_pattern "$file" "src/maxtext/trainers/post_train/|src/maxtext/training_engine/|src/maxtext/experimental/maxtext_engine/|tests/post_training/"; then
+  if matches_pattern "$file" "src/maxtext/trainers/post_train/|src/maxtext/experimental/maxtext_engine/|tests/post_training/"; then
     echo "Post-training files changed, enabling TPU post-training tests."
     enable_flags run_tests run_posttrain_tests
     DIRECT_POSTTRAIN_CHANGES="true"

@@ -51,6 +51,7 @@ from maxtext.trainers.pre_train import train as legacy_train
 from maxtext.trainers.pre_train import train_compile
 from maxtext.training_engine import engine_kernels
 from maxtext.training_engine import memory_report as te_memory_report
+from maxtext.training_engine import pretrain_engine
 from maxtext.utils import accelerator_to_spec_map
 from maxtext.utils import max_logging
 from maxtext.utils import maxtext_utils
@@ -2291,13 +2292,7 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
       ("skip_nan", True),
   )
   def test_engine_explicit_sharding_zero1_selective_offload(self, skip_nan: bool):
-    """Verifies `MaxTextTrainingEngine` `shard_mode='explicit'` + ZeRO-1 loss parity under selective offload."""
-    import importlib.util  # pylint: disable=import-outside-toplevel
-
-    if importlib.util.find_spec("tunix") is None:
-      self.skipTest("tunix not installed in this environment")
-    from maxtext.training_engine import maxtext_engine  # pylint: disable=import-outside-toplevel
-
+    """Verifies `PreTrainingEngine` `shard_mode='explicit'` + ZeRO-1 loss parity under selective offload."""
     out_dir = self.create_tempdir().full_path
     dp = str(len(jax.devices()))
     tiny_kw = {
@@ -2321,35 +2316,37 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
           host_offload_param_patterns="['^token_embedder/embedding$']" if selective else "[]",
           **tiny_kw,
       )
-      eng = maxtext_engine.MaxTextTrainingEngine(cfg_e, mesh=mesh)
+      eng = pretrain_engine.PreTrainingEngine(cfg_e, mesh=mesh)
       bs = cfg_e.global_batch_size_to_train_on
       seq = cfg_e.max_target_length
       data_sh = NamedSharding(mesh, P("data", None))
       losses = []
-      for step in range(2):
-        toks = jax.device_put(
-            jax.random.randint(jax.random.key(10 + step), (bs, seq), 0, cfg_e.vocab_size, dtype=jnp.int32),
-            data_sh,
-        )
-        pos = jax.device_put(jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (bs, seq)), data_sh)
-        seg = jax.device_put(jnp.ones((bs, seq), dtype=jnp.int32), data_sh)
-        batch = {
-            "inputs": toks,
-            "targets": jnp.roll(toks, -1, axis=-1),
-            "inputs_position": pos,
-            "targets_position": pos,
-            "inputs_segmentation": seg,
-            "targets_segmentation": seg,
-        }
-        if step == 0:
-          eng.compile(batch)
-        eng.fwd_bwd(batch)
-        eng.update()
-        m_out = eng.get_metrics()
-        lk = next(iter(m_out.weighted_metrics))
-        losses.append(
-            float(jnp.sum(m_out.weighted_metrics[lk].unreduced_sum) / jnp.sum(m_out.weighted_metrics[lk].denominator))
-        )
+      with mock.patch.object(
+          eng,
+          "_on_step_result",
+          side_effect=lambda loss, _aux, **_kw: losses.append(
+              float(jnp.sum(loss.unreduced_sum) / jnp.sum(loss.denominator))
+          ),
+      ):
+        for step in range(2):
+          toks = jax.device_put(
+              jax.random.randint(jax.random.key(10 + step), (bs, seq), 0, cfg_e.vocab_size, dtype=jnp.int32),
+              data_sh,
+          )
+          pos = jax.device_put(jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (bs, seq)), data_sh)
+          seg = jax.device_put(jnp.ones((bs, seq), dtype=jnp.int32), data_sh)
+          batch = {
+              "inputs": toks,
+              "targets": jnp.roll(toks, -1, axis=-1),
+              "inputs_position": pos,
+              "targets_position": pos,
+              "inputs_segmentation": seg,
+              "targets_segmentation": seg,
+          }
+          if step == 0:
+            eng.compile(batch)
+          eng.fwd_bwd(batch)
+          eng.update()
       return losses
 
     np.testing.assert_allclose(_run_zero1_engine(True), _run_zero1_engine(False), rtol=1e-5, atol=1e-5)
@@ -2990,102 +2987,6 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
     grads = nnx.grad(lambda m: jnp.sum(m(ids)))(suffix_model)
     suffix_opt.update(suffix_model, grads)
 
-  @staticmethod
-  @contextlib.contextmanager
-  def _tunix_stub_or_real():
-    """Yields real `maxtext_engine` or a minimal `tunix` stub when `tunix` is absent."""
-    import flax  # pylint: disable=import-outside-toplevel
-    import importlib.util  # pylint: disable=import-outside-toplevel
-    import sys  # pylint: disable=import-outside-toplevel
-    import types as py_types  # pylint: disable=import-outside-toplevel
-
-    if importlib.util.find_spec("tunix") is not None:
-      from maxtext.training_engine import maxtext_engine as real_engine  # pylint: disable=import-outside-toplevel
-
-      yield real_engine
-      return
-
-    te_pkg_name = f"{pyconfig.__name__.rsplit(".configs.", 1)[0]}.training_engine"
-    tunix_mod = py_types.ModuleType("tunix")
-    rl = py_types.ModuleType("tunix.rl")
-    common = py_types.ModuleType("tunix.rl.common")
-    datatypes = py_types.ModuleType("tunix.rl.common.datatypes")
-    sft = py_types.ModuleType("tunix.sft")
-    sft_utils = py_types.ModuleType("tunix.sft.utils")
-
-    class _TrainerPayload:
-      """TrainerPayload stub."""
-
-    @flax.struct.dataclass
-    class _RLTrainerPayload(_TrainerPayload):
-      """RLTrainerPayload stub."""
-
-    @flax.struct.dataclass
-    class _LossOutput:
-      """LossOutput stub."""
-
-      primary_loss: object = None
-      aux_metrics: object = None
-
-    @flax.struct.dataclass
-    class _WeightedMetric:
-      """WeightedMetric stub."""
-
-      unreduced_sum: object
-      denominator: object
-      eps: float = flax.struct.field(pytree_node=False, default=1e-8)
-      min_denom: float = flax.struct.field(pytree_node=False, default=0.0)
-
-      @classmethod
-      def from_mean_and_weight(cls, mean, weight):
-        return cls(unreduced_sum=mean * weight, denominator=weight)
-
-      def compute(self):
-        return self.unreduced_sum / self.denominator
-
-      def compute_scale(self):
-        return self.denominator
-
-    datatypes.TrainerPayload = _TrainerPayload
-    datatypes.RLTrainerPayload = _RLTrainerPayload
-    sft_utils.LossOutput = _LossOutput
-    sft_utils.WeightedMetric = _WeightedMetric
-    stub_modules = {
-        "tunix": tunix_mod,
-        "tunix.rl": rl,
-        "tunix.rl.common": common,
-        "tunix.rl.common.datatypes": datatypes,
-        "tunix.sft": sft,
-        "tunix.sft.utils": sft_utils,
-    }
-    engine_submodules = ("maxtext_engine", "rl_engine", "metrics")
-    tracked_keys = (*stub_modules, *(f"{te_pkg_name}.{attr}" for attr in engine_submodules))
-    saved_sys = {key: sys.modules[key] for key in tracked_keys if key in sys.modules}
-    pkg = sys.modules.get(te_pkg_name)
-    saved_pkg_attrs = {attr: getattr(pkg, attr) for attr in engine_submodules if pkg is not None and hasattr(pkg, attr)}
-    try:
-      sys.modules.update(stub_modules)
-      for attr in engine_submodules:
-        sys.modules.pop(f"{te_pkg_name}.{attr}", None)
-        if pkg is not None and hasattr(pkg, attr):
-          delattr(pkg, attr)
-      from maxtext.training_engine import maxtext_engine as stubbed_engine  # pylint: disable=import-outside-toplevel
-
-      yield stubbed_engine
-    finally:
-      for key in tracked_keys:
-        if key in saved_sys:
-          sys.modules[key] = saved_sys[key]
-        else:
-          sys.modules.pop(key, None)
-      pkg_after = sys.modules.get(te_pkg_name)
-      if pkg_after is not None:
-        for attr in engine_submodules:
-          if attr in saved_pkg_attrs:
-            setattr(pkg_after, attr, saved_pkg_attrs[attr])
-          elif hasattr(pkg_after, attr):
-            delattr(pkg_after, attr)
-
   def test_three_way_zero1_optimizer_offload_and_selective_offload(self):
     """Verifies 3-way composition: selective_host_offload + optimizer_memory_host_offload + ZeRO-1."""
     if len(jax.devices()) < 4:
@@ -3165,7 +3066,7 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
       _, metrics = p_step(state, next(data_iter))
       self.assertTrue(np.isfinite(float(metrics["scalar"]["learning/loss"])))
 
-    # Also verify MaxTextTrainingEngine explicit-sharding ZeRO-1 + optimizer_memory_host_offload + selective_host_offload.
+    # Also verify PreTrainingEngine explicit-sharding ZeRO-1 + optimizer_memory_host_offload + selective_host_offload.
     dp = str(len(jax.devices()))
     cfg_e = _tiny_m3_config(
         out_dir,
@@ -3193,32 +3094,31 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
         "inputs_segmentation": seg,
         "targets_segmentation": seg,
     }
-    with self._tunix_stub_or_real() as maxtext_engine:
-      eng = maxtext_engine.MaxTextTrainingEngine(cfg_e, mesh=mesh_explicit)
-      eng.compile(batch)
-      opt_pure = eng._read_state_pure()["optimizer"]  # pylint: disable=protected-access
-      eng_mu = [
-          (tuple(getattr(k, "key", k) for k in p), leaf.sharding)
-          for p, leaf in jax.tree_util.tree_leaves_with_path(opt_pure)
-          if "mu" in tuple(getattr(k, "key", k) for k in p) and hasattr(leaf, "sharding")
-      ]
-      sel_eng_mu = [sh for p, sh in eng_mu if "token_embedder" in p]
-      unsel_eng_mu = [sh for p, sh in eng_mu if "token_embedder" not in p]
-      self.assertNotEmpty(sel_eng_mu)
-      self.assertNotEmpty(unsel_eng_mu)
-      for sh in sel_eng_mu:
-        self.assertEqual(sh.memory_kind, "pinned_host")
-        self.assertNotIn("data", jax.tree.leaves(tuple(sh.spec)))
-      for sh in unsel_eng_mu:
-        self.assertEqual(sh.memory_kind, "pinned_host")
-      self.assertTrue(any("data" in jax.tree.leaves(tuple(sh.spec)) for sh in unsel_eng_mu))
-      for _ in range(2):
-        loss = eng.fwd_bwd(batch)
-        eng.update()
-        self.assertTrue(np.isfinite(float(loss)))
+    eng = pretrain_engine.PreTrainingEngine(cfg_e, mesh=mesh_explicit)
+    eng.compile(batch)
+    opt_pure = eng._read_state_pure()["optimizer"]  # pylint: disable=protected-access
+    eng_mu = [
+        (tuple(getattr(k, "key", k) for k in p), leaf.sharding)
+        for p, leaf in jax.tree_util.tree_leaves_with_path(opt_pure)
+        if "mu" in tuple(getattr(k, "key", k) for k in p) and hasattr(leaf, "sharding")
+    ]
+    sel_eng_mu = [sh for p, sh in eng_mu if "token_embedder" in p]
+    unsel_eng_mu = [sh for p, sh in eng_mu if "token_embedder" not in p]
+    self.assertNotEmpty(sel_eng_mu)
+    self.assertNotEmpty(unsel_eng_mu)
+    for sh in sel_eng_mu:
+      self.assertEqual(sh.memory_kind, "pinned_host")
+      self.assertNotIn("data", jax.tree.leaves(tuple(sh.spec)))
+    for sh in unsel_eng_mu:
+      self.assertEqual(sh.memory_kind, "pinned_host")
+    self.assertTrue(any("data" in jax.tree.leaves(tuple(sh.spec)) for sh in unsel_eng_mu))
+    for _ in range(2):
+      loss = eng.fwd_bwd(batch)
+      eng.update()
+      self.assertTrue(np.isfinite(float(loss)))
 
   def test_engine_auto_sharding_eval_and_fwd_only_avoid_full_table_all_gather(self):
-    """Verifies MaxTextTrainingEngine eval_step, fwd_only, and freeze_mask under selective offload."""
+    """Verifies PreTrainingEngine eval_step, fwd_only, and freeze_mask under selective offload."""
     out_dir = self.create_tempdir().full_path
     cfg_on = _qwen38_mini_config(
         out_dir,
@@ -3258,184 +3158,190 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
         modeling_qwen3_8_flash_next as qwen38_mod,
     )
 
-    with self._tunix_stub_or_real() as maxtext_engine:
-      eng_on = maxtext_engine.MaxTextTrainingEngine(cfg_on, mesh=mesh)
-      ple_paths = m3_offload._match_param_paths(  # pylint: disable=protected-access
-          nnx.state(eng_on._live_model(), nnx.Param),  # pylint: disable=protected-access
-          cfg_on.host_offload_param_patterns,
-      )
-      self.assertLen(ple_paths, 1)
-      ple_path = next(iter(ple_paths))
-      ple_var = dict(nnx.to_flat_state(nnx.state(eng_on._live_model(), nnx.Param)))[ple_path]  # pylint: disable=protected-access
-      ple_rows, ple_dim = ple_var.get_raw_value().shape
-      ple_shape_token = f"[{ple_rows},{ple_dim}]"
+    eng_on = pretrain_engine.PreTrainingEngine(cfg_on, mesh=mesh)
+    ple_paths = m3_offload._match_param_paths(  # pylint: disable=protected-access
+        nnx.state(eng_on._live_model(), nnx.Param),  # pylint: disable=protected-access
+        cfg_on.host_offload_param_patterns,
+    )
+    self.assertLen(ple_paths, 1)
+    ple_path = next(iter(ple_paths))
+    ple_var = dict(nnx.to_flat_state(nnx.state(eng_on._live_model(), nnx.Param)))[ple_path]  # pylint: disable=protected-access
+    ple_rows, ple_dim = ple_var.get_raw_value().shape
+    ple_shape_token = f"[{ple_rows},{ple_dim}]"
 
-      def _count_full_table_ag(hlo_text: str) -> int:
-        # Count full [rows, dim] table all-gathers only, excluding small ngram_ids index gathers.
-        return sum(
-            1 for ln in hlo_text.splitlines() if re.search(r"\ball-gather(?:-start)?\(", ln) and ple_shape_token in ln
+    def _count_full_table_ag(hlo_text: str) -> int:
+      # Count full [rows, dim] table all-gathers only, excluding small ngram_ids index gathers.
+      return sum(
+          1 for ln in hlo_text.splitlines() if re.search(r"\ball-gather(?:-start)?\(", ln) and ple_shape_token in ln
+      )
+
+    def _fwd_cb(mdl, pld):
+      return mdl(pld["inputs"], pld["inputs_position"], pld["inputs_segmentation"]).logits
+
+    def _compile_eval_and_fwd_hlos(eng):
+      model_live = eng._live_model()  # pylint: disable=protected-access
+      params_pure, rest_pure = eng._read_model_pure(model_live)  # pylint: disable=protected-access
+      p_sh = jax.tree.map(eng._mesh_sharding, params_pure)  # pylint: disable=protected-access
+      r_sh = jax.tree.map(eng._mesh_sharding, rest_pure)  # pylint: disable=protected-access
+      dyn_b, stat_b = engine_kernels.split_static_and_dynamic(
+          eng._prepare_batch(batch)  # pylint: disable=protected-access
+      )
+      with eng._sharding_ctx():  # pylint: disable=protected-access
+        eng._compile_eval_for_batch(dyn_b, stat_b)  # pylint: disable=protected-access
+        unguarded_eval = (
+            jax.jit(
+                lambda p, r, d: eng._eval_kernel(p, r, {**d, **stat_b}),  # pylint: disable=protected-access
+                in_shardings=(p_sh, r_sh, eng._batch_data_shardings(dyn_b)),  # pylint: disable=protected-access
+            )
+            .lower(
+                eng._mesh_avals(params_pure),  # pylint: disable=protected-access
+                eng._mesh_avals(rest_pure),  # pylint: disable=protected-access
+                eng._batch_avals(dyn_b),  # pylint: disable=protected-access
+            )
+            .compile()
+            .as_text()
         )
+        guarded_eval = eng._compiled_eval.as_text()  # pylint: disable=protected-access
 
-      def _fwd_cb(mdl, pld):
-        return mdl(pld["inputs"], pld["inputs_position"], pld["inputs_segmentation"]).logits
+      eng.with_fwd_only_fn(_fwd_cb)
+      prepped = jax.device_put(batch, eng._fwd_only_data_shardings(batch))  # pylint: disable=protected-access
+      out = eng.fwd_only(prepped)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+      self.assertEqual(getattr(eng._compiled_fwd_only.__wrapped__, "__name__", ""), "fwd_only")  # pylint: disable=protected-access
 
-      def _compile_eval_and_fwd_hlos(eng):
-        model_live = eng._live_model()  # pylint: disable=protected-access
-        params_pure, rest_pure = eng._read_model_pure(model_live)  # pylint: disable=protected-access
-        p_sh = jax.tree.map(eng._mesh_sharding, params_pure)  # pylint: disable=protected-access
-        r_sh = jax.tree.map(eng._mesh_sharding, rest_pure)  # pylint: disable=protected-access
-        dyn_b, stat_b = engine_kernels.split_static_and_dynamic(
-            eng._prepare_batch(batch)  # pylint: disable=protected-access
+      with eng._sharding_ctx():  # pylint: disable=protected-access
+        unguarded_fwd = (
+            jax.jit(
+                eng._fwd_only_fn,  # pylint: disable=protected-access
+                in_shardings=(
+                    None,
+                    p_sh,
+                    r_sh,
+                    eng._fwd_only_data_shardings(prepped),  # pylint: disable=protected-access
+                ),
+            )
+            .lower(
+                eng._model_graphdef,  # pylint: disable=protected-access
+                eng._mesh_avals(params_pure),  # pylint: disable=protected-access
+                eng._mesh_avals(rest_pure),  # pylint: disable=protected-access
+                prepped,
+            )
+            .compile()
+            .as_text()
         )
-        with eng._sharding_ctx():  # pylint: disable=protected-access
-          eng._compile_eval_for_batch(dyn_b, stat_b)  # pylint: disable=protected-access
-          unguarded_eval = (
-              jax.jit(
-                  lambda p, r, d: eng._eval_kernel(p, r, {**d, **stat_b}),  # pylint: disable=protected-access
-                  in_shardings=(p_sh, r_sh, eng._batch_data_shardings(dyn_b)),  # pylint: disable=protected-access
-              )
-              .lower(
-                  eng._mesh_avals(params_pure),  # pylint: disable=protected-access
-                  eng._mesh_avals(rest_pure),  # pylint: disable=protected-access
-                  eng._batch_avals(dyn_b),  # pylint: disable=protected-access
-              )
-              .compile()
-              .as_text()
-          )
-          guarded_eval = eng._compiled_eval.as_text()  # pylint: disable=protected-access
+        guarded_fwd = (
+            eng._compiled_fwd_only.lower(  # pylint: disable=protected-access
+                eng._model_graphdef,  # pylint: disable=protected-access
+                eng._mesh_avals(params_pure),  # pylint: disable=protected-access
+                eng._mesh_avals(rest_pure),  # pylint: disable=protected-access
+                prepped,
+            )
+            .compile()
+            .as_text()
+        )
+      return guarded_eval, unguarded_eval, guarded_fwd, unguarded_fwd
 
-        eng.with_fwd_only_fn(_fwd_cb)
-        prepped = jax.device_put(batch, eng._fwd_only_data_shardings(batch))  # pylint: disable=protected-access
-        out = eng.fwd_only(prepped)
-        self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
-        self.assertEqual(getattr(eng._compiled_fwd_only.__wrapped__, "__name__", ""), "fwd_only")  # pylint: disable=protected-access
+    # Live annotated Qwen3.8 model (#6274 out_sharding present): guarded paths emit 0 full-table all-gathers.
+    eval_hlo, _, fwd_hlo, _ = _compile_eval_and_fwd_hlos(eng_on)
+    self.assertNotIn("MegaScaleCollective", eval_hlo)
+    self.assertNotIn("MegaScaleCollective", fwd_hlo)
+    self.assertEqual(_count_full_table_ag(eval_hlo), 0)
+    self.assertEqual(_count_full_table_ag(fwd_hlo), 0)
 
-        with eng._sharding_ctx():  # pylint: disable=protected-access
-          unguarded_fwd = (
-              jax.jit(
-                  eng._fwd_only_fn,  # pylint: disable=protected-access
-                  in_shardings=(
-                      None,
-                      p_sh,
-                      r_sh,
-                      eng._fwd_only_data_shardings(prepped),  # pylint: disable=protected-access
-                  ),
-              )
-              .lower(
-                  eng._model_graphdef,  # pylint: disable=protected-access
-                  eng._mesh_avals(params_pure),  # pylint: disable=protected-access
-                  eng._mesh_avals(rest_pure),  # pylint: disable=protected-access
-                  prepped,
-              )
-              .compile()
-              .as_text()
-          )
-          guarded_fwd = (
-              eng._compiled_fwd_only.lower(  # pylint: disable=protected-access
-                  eng._model_graphdef,  # pylint: disable=protected-access
-                  eng._mesh_avals(params_pure),  # pylint: disable=protected-access
-                  eng._mesh_avals(rest_pure),  # pylint: disable=protected-access
-                  prepped,
-              )
-              .compile()
-              .as_text()
-          )
-        return guarded_eval, unguarded_eval, guarded_fwd, unguarded_fwd
+    # Non-vacuous control: strip `out_sharding` on `ngram_embedding` at construction so only
+    # `active_param_shardings` supplies the physical mesh sharding; removing `active_param_shardings`
+    # from either `_compile_eval_for_batch` or `_compile_fwd_only_for_batch` fails RED.
+    orig_param_metadata = qwen38_mod.param_metadata
 
-      # Live annotated Qwen3.8 model (#6274 out_sharding present): guarded paths emit 0 full-table all-gathers.
-      eval_hlo, _, fwd_hlo, _ = _compile_eval_and_fwd_hlos(eng_on)
-      self.assertNotIn("MegaScaleCollective", eval_hlo)
-      self.assertNotIn("MegaScaleCollective", fwd_hlo)
-      self.assertEqual(_count_full_table_ag(eval_hlo), 0)
-      self.assertEqual(_count_full_table_ag(fwd_hlo), 0)
+    def _unannotated_ngram_metadata(sharding, tensor_name, axes):
+      meta = orig_param_metadata(sharding, tensor_name, axes)
+      if tensor_name == "ngram_embedding":
+        meta.pop("out_sharding", None)
+      return meta
 
-      # Non-vacuous control: strip `out_sharding` on `ngram_embedding` at construction so only
-      # `active_param_shardings` supplies the physical mesh sharding; removing `active_param_shardings`
-      # from either `_compile_eval_for_batch` or `_compile_fwd_only_for_batch` fails RED.
-      orig_param_metadata = qwen38_mod.param_metadata
+    with mock.patch.object(qwen38_mod, "param_metadata", side_effect=_unannotated_ngram_metadata):
+      eng_unannot = pretrain_engine.PreTrainingEngine(cfg_on, mesh=mesh)
+    unannot_var = dict(nnx.to_flat_state(nnx.state(eng_unannot._live_model(), nnx.Param)))[ple_path]  # pylint: disable=protected-access
+    self.assertIsNone(unannot_var.get_metadata("out_sharding", default=None))
 
-      def _unannotated_ngram_metadata(sharding, tensor_name, axes):
-        meta = orig_param_metadata(sharding, tensor_name, axes)
-        if tensor_name == "ngram_embedding":
-          meta.pop("out_sharding", None)
-        return meta
+    eval_hlo_u, unguarded_eval_hlo_u, fwd_hlo_u, unguarded_fwd_hlo_u = _compile_eval_and_fwd_hlos(eng_unannot)
+    self.assertNotIn("MegaScaleCollective", eval_hlo_u)
+    self.assertNotIn("MegaScaleCollective", fwd_hlo_u)
+    self.assertEqual(
+        _count_full_table_ag(eval_hlo_u),
+        0,
+        "Expected active_param_shardings in _compile_eval_for_batch to eliminate full-table PLE all-gather.",
+    )
+    self.assertGreaterEqual(
+        _count_full_table_ag(unguarded_eval_hlo_u),
+        1,
+        "Negative control: unguarded eval without out_sharding must emit a full-table PLE all-gather.",
+    )
+    self.assertEqual(
+        _count_full_table_ag(fwd_hlo_u),
+        0,
+        "Expected active_param_shardings in _compile_fwd_only_for_batch to eliminate full-table PLE all-gather.",
+    )
+    self.assertGreaterEqual(
+        _count_full_table_ag(unguarded_fwd_hlo_u),
+        1,
+        "Negative control: unguarded fwd_only without out_sharding must emit a full-table PLE all-gather.",
+    )
 
-      with mock.patch.object(qwen38_mod, "param_metadata", side_effect=_unannotated_ngram_metadata):
-        eng_unannot = maxtext_engine.MaxTextTrainingEngine(cfg_on, mesh=mesh)
-      unannot_var = dict(nnx.to_flat_state(nnx.state(eng_unannot._live_model(), nnx.Param)))[ple_path]  # pylint: disable=protected-access
-      self.assertIsNone(unannot_var.get_metadata("out_sharding", default=None))
-
-      eval_hlo_u, unguarded_eval_hlo_u, fwd_hlo_u, unguarded_fwd_hlo_u = _compile_eval_and_fwd_hlos(eng_unannot)
-      self.assertNotIn("MegaScaleCollective", eval_hlo_u)
-      self.assertNotIn("MegaScaleCollective", fwd_hlo_u)
-      self.assertEqual(
-          _count_full_table_ag(eval_hlo_u),
-          0,
-          "Expected active_param_shardings in _compile_eval_for_batch to eliminate full-table PLE all-gather.",
-      )
-      self.assertGreaterEqual(
-          _count_full_table_ag(unguarded_eval_hlo_u),
-          1,
-          "Negative control: unguarded eval without out_sharding must emit a full-table PLE all-gather.",
-      )
-      self.assertEqual(
-          _count_full_table_ag(fwd_hlo_u),
-          0,
-          "Expected active_param_shardings in _compile_fwd_only_for_batch to eliminate full-table PLE all-gather.",
-      )
-      self.assertGreaterEqual(
-          _count_full_table_ag(unguarded_fwd_hlo_u),
-          1,
-          "Negative control: unguarded fwd_only without out_sharding must emit a full-table PLE all-gather.",
-      )
-
-      # Frozen host embeddings via `MaxTextTrainingEngine(trainable_parameters_mask=...)` must emit exact
-      # zero host gradients while keeping non-frozen device gradients non-zero and leaving frozen weights unchanged.
-      cfg_frz_on = _tiny_m3_config(
-          out_dir,
-          **_COMPACT_TINY_1L_OVERRIDES,
-          per_device_batch_size="1",
-          max_target_length=str(seq),
-          ici_data_parallelism="1",
-          ici_fsdp_parallelism="2",
-          ici_tensor_parallelism="2",
-          shard_mode="auto",
-          selective_host_offload="true",
-          host_offload_param_patterns="['^token_embedder/embedding$']",
-          trainable_parameters_mask=["^(?!.*token_embedder).*"],
-      )
-      mesh_frz = mesh_from_config(cfg_frz_on)
-      toks_f = batch["inputs"] % cfg_frz_on.vocab_size
-      batch_f = {
-          "inputs": toks_f,
-          "targets": jnp.roll(toks_f, -1, axis=-1),
-          "inputs_position": pos,
-          "targets_position": pos,
-          "inputs_segmentation": seg,
-          "targets_segmentation": seg,
-      }
-      eng_frz_on = maxtext_engine.MaxTextTrainingEngine(cfg_frz_on, mesh=mesh_frz)
-      eng_frz_on.compile(batch_f)
-      flat_on_before = dict(nnx.to_flat_state(nnx.state(eng_frz_on.model, nnx.Param)))
-      host_frz_paths = [p for p, v in flat_on_before.items() if isinstance(v, m3_offload.HostOffloadedParam)]
-      self.assertNotEmpty(host_frz_paths)
-      ple_before = {p: np.asarray(flat_on_before[p].get_raw_value()).copy() for p in host_frz_paths}
-      eng_frz_on.fwd_bwd(batch_f)
-      flat_acc_grads = dict(nnx.to_flat_state(eng_frz_on._accumulated_grads))  # pylint: disable=protected-access
-      for p in host_frz_paths:
-        self.assertEqual(float(np.max(np.abs(np.asarray(flat_acc_grads[p].get_raw_value())))), 0.0)
-      dev_grad_max = max(
-          float(np.max(np.abs(np.asarray(g.get_raw_value()))))
-          for p, g in flat_acc_grads.items()
-          if p not in host_frz_paths
-      )
-      self.assertGreater(dev_grad_max, 0.0)
+    # Frozen host embeddings via `PreTrainingEngine(trainable_parameters_mask=...)` must emit exact
+    # zero host gradients while keeping non-frozen device gradients non-zero and leaving frozen weights unchanged.
+    cfg_frz_on = _tiny_m3_config(
+        out_dir,
+        **_COMPACT_TINY_1L_OVERRIDES,
+        per_device_batch_size="1",
+        max_target_length=str(seq),
+        ici_data_parallelism="1",
+        ici_fsdp_parallelism="2",
+        ici_tensor_parallelism="2",
+        shard_mode="auto",
+        selective_host_offload="true",
+        host_offload_param_patterns="['^token_embedder/embedding$']",
+        trainable_parameters_mask=["^(?!.*token_embedder).*"],
+    )
+    mesh_frz = mesh_from_config(cfg_frz_on)
+    toks_f = batch["inputs"] % cfg_frz_on.vocab_size
+    batch_f = {
+        "inputs": toks_f,
+        "targets": jnp.roll(toks_f, -1, axis=-1),
+        "inputs_position": pos,
+        "targets_position": pos,
+        "inputs_segmentation": seg,
+        "targets_segmentation": seg,
+    }
+    eng_frz_on = pretrain_engine.PreTrainingEngine(cfg_frz_on, mesh=mesh_frz)
+    eng_frz_on.compile(batch_f)
+    flat_on_before = dict(nnx.to_flat_state(nnx.state(eng_frz_on.model, nnx.Param)))
+    host_frz_paths = [p for p, v in flat_on_before.items() if isinstance(v, m3_offload.HostOffloadedParam)]
+    self.assertNotEmpty(host_frz_paths)
+    ple_before = {p: np.asarray(flat_on_before[p].get_raw_value()).copy() for p in host_frz_paths}
+    eng_frz_on.fwd_bwd(batch_f)
+    flat_acc_grads = dict(nnx.to_flat_state(eng_frz_on._accumulated_grads))  # pylint: disable=protected-access
+    for p in host_frz_paths:
+      self.assertEqual(float(np.max(np.abs(np.asarray(flat_acc_grads[p].get_raw_value())))), 0.0)
+    dev_grad_max = max(
+        float(np.max(np.abs(np.asarray(g.get_raw_value())))) for p, g in flat_acc_grads.items() if p not in host_frz_paths
+    )
+    self.assertGreater(dev_grad_max, 0.0)
+    grad_norms = []
+    with mock.patch.object(
+        eng_frz_on,
+        "_on_update_result",
+        side_effect=lambda _state, grad_norm, _is_skipped: grad_norms.append(
+            float(np.asarray(jax.device_get(grad_norm)).reshape(-1)[0])
+        ),
+    ):
       eng_frz_on.update()
-      gn_on = float(np.asarray(eng_frz_on.get_metrics().scalar_metrics["gradient_norm"]).reshape(-1)[0])
-      self.assertTrue(np.isfinite(gn_on) and gn_on > 0.0)
-      flat_on_after = dict(nnx.to_flat_state(nnx.state(eng_frz_on.model, nnx.Param)))
-      for p in host_frz_paths:
-        np.testing.assert_array_equal(np.asarray(flat_on_after[p].get_raw_value()), ple_before[p])
+    self.assertLen(grad_norms, 1)
+    gn_on = grad_norms[0]
+    self.assertTrue(np.isfinite(gn_on) and gn_on > 0.0)
+    flat_on_after = dict(nnx.to_flat_state(nnx.state(eng_frz_on.model, nnx.Param)))
+    for p in host_frz_paths:
+      np.testing.assert_array_equal(np.asarray(flat_on_after[p].get_raw_value()), ple_before[p])
 
   @staticmethod
   def _mini_embed_module(table: jax.Array) -> nnx.Module:

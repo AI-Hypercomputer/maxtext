@@ -31,31 +31,21 @@ failing. So the assertions are on the compiled HLO, where the collectives actual
 on where the arrays sit; and each one is mirrored by the same probe run with the feature
 off, so a probe that has stopped finding anything fails rather than passes.
 
-Everything runs in a subprocess. A data-parallel mesh needs more than one device, and the
-CPU backend reads `--xla_force_host_platform_device_count` only at backend initialization --
-which is already past by the time pytest imports this file, because sibling modules under
-`tests/post_training` touch JAX while being collected, and one of them *assigns*
-`XLA_FLAGS=--xla_force_host_platform_device_count=1`. Setting the flag at import time here
-is therefore a no-op that leaves `jax.device_count() == 1` and skips the whole file green.
-`test_engine_data_parallelism_on_a_four_device_cpu_mesh` re-execs the module with the flag
-appended instead, and refuses to pass unless the child reports tests actually run.
+Each phase runs on a 4-device CPU mesh via `tests/utils/cpu_mesh_child.py`: in-process when
+the test runner already provides 4 CPU devices (as `cpu-unit` under `pytest-xdist` does, so
+phases run in parallel across workers), and in a 4-device child process when invoked locally
+on a single CPU device.
 """
 
 import contextlib
 import dataclasses
 import functools
-import os
 import re
-import subprocess
-import sys
 import tempfile
-import unittest
-
 from typing import Any
+import unittest
 from unittest import mock
 
-from absl import app
-from absl.testing import absltest
 from absl.testing import parameterized
 from flax import nnx
 from flax import struct
@@ -63,61 +53,41 @@ import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
 from maxtext.training_engine import engine_sharding
-from maxtext.training_engine import maxtext_engine
+from maxtext.training_engine import pretrain_engine
 from maxtext.utils import maxtext_utils
-import numpy as np
-import pytest
-
+from tests.utils import cpu_mesh_child
 from tests.utils.test_helpers import get_test_config_path
-from tunix.rl.common import datatypes
-
-# training_engine imports tunix, so these tests need the post-training dependency bundle.
-pytestmark = [pytest.mark.post_training, pytest.mark.cpu_only]
+import numpy as np
 
 _REQUIRED_DEVICES = 4
 _DATA = engine_sharding.DATA_AXIS
-_SENTINEL = "MAXTEXT_ENGINE_DATA_PARALLEL_TESTS_PASSED"
-_RAN = re.compile(rf"{_SENTINEL} ran=(\d+)")
-_CHILD_ENV = "_MAXTEXT_DP_CHILD"
-_IN_CHILD = os.environ.get(_CHILD_ENV) == "1"
-if _IN_CHILD:
-  os.environ["XLA_FLAGS"] = (
-      f"{os.environ.get('XLA_FLAGS', '')} --xla_force_host_platform_device_count={_REQUIRED_DEVICES}"
-  ).strip()
-  os.environ["JAX_PLATFORMS"] = "cpu"
-_MULTI_DEVICE_BASE = parameterized.TestCase if _IN_CHILD else object
 
 
-class DataParallelSubprocessTest(absltest.TestCase):
-  """Runs the 4-device data-parallel test suites in a child process."""
+def _make_test_case(cls: type[Any]) -> type[parameterized.TestCase]:
+  """Materializes a plain test-method class as a `parameterized.TestCase` without module-level collection."""
+  namespace = {k: v for k, v in cls.__dict__.items() if k not in ("__dict__", "__weakref__")}
+  bases = tuple(b for b in cls.__bases__ if b is not object) + (parameterized.TestCase,)
+  return parameterized.TestGeneratorMetaclass(cls.__name__, bases, namespace)
 
-  @pytest.mark.post_training
-  @pytest.mark.cpu_only
-  def test_engine_data_parallelism_on_a_four_device_cpu_mesh(self):
-    """The only test collected in the parent process; the classes below run inside the child.
 
-    See the module docstring for why re-exec is the only option: the device count is fixed
-    when the CPU backend initializes, and something else has already initialized it. The flag
-    is *appended* rather than defaulted so it wins over whatever a sibling module set --
-    XLA takes the last occurrence of a repeated flag.
-    """
-    env = os.environ.copy()
-    env[_CHILD_ENV] = "1"
-    env["XLA_FLAGS"] = (f"{env.get('XLA_FLAGS', '')} --xla_force_host_platform_device_count={_REQUIRED_DEVICES}").strip()
-    env["JAX_PLATFORMS"] = "cpu"
-    # The child imports `tests.utils.test_helpers`, which pytest puts on the path for us and
-    # a bare interpreter does not.
-    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-    env["PYTHONPATH"] = os.pathsep.join([repo_root, env["PYTHONPATH"]]) if env.get("PYTHONPATH") else repo_root
-
-    cmd = [sys.executable, __file__] if sys.executable else [sys.argv[0]]
-    result = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-
-    report = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-    self.assertEqual(result.returncode, 0, report)
-    ran = _RAN.search(result.stdout)
-    self.assertIsNotNone(ran, f"the child did not report a completed run\n{report}")
-    self.assertGreater(int(ran.group(1)), 0, f"every test in the child skipped\n{report}")
+def _run_classes(*classes: type[Any]) -> None:
+  """Runs one or more test classes on the active 4-device CPU mesh, raising on any failure."""
+  if jax.device_count() < _REQUIRED_DEVICES:
+    raise AssertionError(
+        f"needs {_REQUIRED_DEVICES} devices, got {jax.device_count()}; run this through pytest or "
+        f"set XLA_FLAGS=--xla_force_host_platform_device_count={_REQUIRED_DEVICES}"
+    )
+  loader = unittest.defaultTestLoader
+  suite = unittest.TestSuite(loader.loadTestsFromTestCase(_make_test_case(cls)) for cls in classes)
+  result = unittest.TextTestRunner(verbosity=2).run(suite)
+  if not result.wasSuccessful():
+    raise AssertionError(
+        f"{len(result.failures)} failure(s), {len(result.errors)} error(s) in "
+        f"{', '.join(c.__name__ for c in classes)}"
+    )
+  ran = result.testsRun - len(result.skipped)
+  if ran <= 0:
+    raise AssertionError(f"every test skipped in {', '.join(c.__name__ for c in classes)}")
 
 
 # ---------------------------------------------------------------------------------------
@@ -137,7 +107,7 @@ def _config(**overrides) -> pyconfig.HyperParameters:
   configs many times over. `HyperParameters` refuses `__setattr__`, so sharing one is safe.
   """
   argv = [
-      "maxtext_engine_data_parallel_test.py",
+      "base_engine_data_parallel_test.py",
       get_test_config_path("base.yml"),
       "model_name=default",
       "run_name=engine_data_parallel_test",
@@ -355,17 +325,21 @@ class _Run:
       if not recipe.defer:
         stack.enter_context(_no_deferral())
       stack.enter_context(jax.set_mesh(self.mesh))
-      self.engine = maxtext_engine.MaxTextTrainingEngine(self.config, mesh=self.mesh)
+      self.engine = pretrain_engine.PreTrainingEngine(self.config, mesh=self.mesh)
       self.engine.compile(_batch(self.config, 0))
       self._probes = {name: _KernelHlo(self.engine, kernel, attr, self.mesh) for name, (kernel, attr) in _KERNELS.items()}
       norms = []
-      for step in range(recipe.steps):
-        for micro in range(recipe.micro_batches):
-          self.engine.fwd_bwd(_batch(self.config, step * recipe.micro_batches + micro))
-        self.engine.update()
-        # One norm per update, recorded as a length-1 array rather than a scalar.
-        recorded = self.engine.get_metrics(clear_cache=True).scalar_metrics["gradient_norm"]
-        norms.append(float(np.asarray(recorded).reshape(-1)[0]))
+      with mock.patch.object(
+          self.engine,
+          "_on_update_result",
+          side_effect=lambda _state, grad_norm, _is_skipped: norms.append(
+              float(np.asarray(jax.device_get(grad_norm)).reshape(-1)[0])
+          ),
+      ):
+        for step in range(recipe.steps):
+          for micro in range(recipe.micro_batches):
+            self.engine.fwd_bwd(_batch(self.config, step * recipe.micro_batches + micro))
+          self.engine.update()
       self.grad_norms = tuple(norms)
 
   def hlo(self, kernel: str) -> str:
@@ -503,7 +477,7 @@ _SITUATIONS = (
 )
 
 
-class GateTest(_MULTI_DEVICE_BASE):
+class GateTest:
   """Both gates must decline widely: a tag or a reshard in the wrong place is a hard error."""
 
   def _situation(self, overrides, auto_axis_mesh, **extra):
@@ -568,7 +542,7 @@ class GateTest(_MULTI_DEVICE_BASE):
     self.assertEmpty(unreduced["w"].spec.unreduced)
 
 
-class LeafPlacementTest(_MULTI_DEVICE_BASE):
+class LeafPlacementTest:
   """`_zero1_sharding` places one leaf. Everything Zero-1 moves goes through it."""
 
   def _place(self, shape, spec=None):
@@ -600,7 +574,7 @@ class LeafPlacementTest(_MULTI_DEVICE_BASE):
 # ---------------------------------------------------------------------------------------
 
 
-class EngagementTest(_MULTI_DEVICE_BASE):
+class EngagementTest:
   """Which features actually turned on in each shared run.
 
   This is the vacuity guard for everything below it: the whole file compares a run with a
@@ -624,7 +598,7 @@ class EngagementTest(_MULTI_DEVICE_BASE):
     self.assertEqual(run.zero1_engaged, zero1, "Zero-1 is not in the state it should be")
 
 
-class CollectivePlacementTest(_MULTI_DEVICE_BASE):
+class CollectivePlacementTest:
   """Where the collectives land. The performance claim of both features, in one place."""
 
   def test_micro_batch_kernels_move_only_scalars_across_replicas(self):
@@ -686,7 +660,7 @@ class CollectivePlacementTest(_MULTI_DEVICE_BASE):
     self.assertNotEmpty(_array_all_reduces(run.hlo("update")), "the gradients are never reduced at all")
 
 
-class StatePlacementTest(_MULTI_DEVICE_BASE):
+class StatePlacementTest:
   """Where the arrays sit once the run is over. Zero-1's saving, measured directly."""
 
   def test_the_optimizer_moments_are_sharded_over_the_data_axis(self):
@@ -729,7 +703,7 @@ class StatePlacementTest(_MULTI_DEVICE_BASE):
       self.assertIn(_DATA, _axes(leaf.sharding.spec), f"{path} is not sharded over {_DATA!r}")
 
 
-class EquivalenceTest(_MULTI_DEVICE_BASE):
+class EquivalenceTest:
   """Neither feature is allowed to change a number, only where the arithmetic happens."""
 
   def test_deferring_does_not_change_the_weights(self):
@@ -774,9 +748,12 @@ class EquivalenceTest(_MULTI_DEVICE_BASE):
     np.testing.assert_allclose(zero1, baseline, rtol=1e-6, err_msg="the norm under Zero-1 is not the global one")
 
 
-class LifecycleTest(_MULTI_DEVICE_BASE):
+class LifecycleTest:
   """The two events that outlive a compilation: a checkpoint restore between steps, and a recompile."""
 
+  # `tests/integration/check_vma_test.py` sets `ENABLE_PATHWAYS_PERSISTENCE=1` at import time
+  # during pytest collection; clear it here so local OCDBT/Zarr3 checkpointing runs cleanly.
+  @mock.patch.dict("os.environ", {"ENABLE_PATHWAYS_PERSISTENCE": ""})
   def test_a_step_boundary_checkpoint_round_trip_keeps_the_moments_sharded(self):
     """A checkpoint restored between steps puts the Zero-1 moments back sharded over the data axis.
 
@@ -796,7 +773,7 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
         checkpoint_period=1,
     )
     with jax.set_mesh(mesh):
-      engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
+      engine = pretrain_engine.PreTrainingEngine(cfg, mesh=mesh)
       engine.compile(_batch(cfg, 0))
       # One whole step first, so the moments are non-zero and actually carry information.
       for micro in range(3):
@@ -833,7 +810,7 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
     """
     cfg, mesh = _rig(shard_optimizer_over_data=True)
     with jax.set_mesh(mesh):
-      engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
+      engine = pretrain_engine.PreTrainingEngine(cfg, mesh=mesh)
       engine.compile(_batch(cfg, 0))
       engine.fwd_bwd(_batch(cfg, 0))
       # A shorter sequence: a different dynamic batch shape, so `fwd_bwd` recompiles -- with
@@ -851,7 +828,7 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
     """`fwd_only` settles Zero-1 moments before `compile()` and preserves them across training steps."""
 
     @struct.dataclass(frozen=True, kw_only=True)
-    class ScorePayload(datatypes.TrainerPayload):
+    class ScorePayload:
       inputs: jax.Array | np.ndarray
       inputs_position: jax.Array | np.ndarray
       inputs_segmentation: jax.Array | np.ndarray
@@ -874,7 +851,7 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
       return jnp.sum(logits.astype(jnp.float32))
 
     with jax.set_mesh(mesh), _no_deferral():
-      engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
+      engine = pretrain_engine.PreTrainingEngine(cfg, mesh=mesh)
       engine.with_fwd_only_fn(score_fn)
 
       # Pre-compile `fwd_only` settles optimizer moments onto Zero-1 sharding over `data`.
@@ -909,7 +886,7 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
       self.assertIn(_DATA, _axes(leaf.sharding.spec), f"{path} lost Zero-1 sharding after fwd_only()")
 
 
-class DeclinedGracefullyTest(_MULTI_DEVICE_BASE):
+class DeclinedGracefullyTest:
   """A gate that closes has to leave a working engine behind, and say so."""
 
   def test_a_tensor_parallel_mesh_still_trains(self):
@@ -924,7 +901,7 @@ class DeclinedGracefullyTest(_MULTI_DEVICE_BASE):
     overrides = {"ici_data_parallelism": 2, "ici_tensor_parallelism": 2}
     cfg, mesh = _rig(**overrides)
     with jax.set_mesh(mesh):
-      engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
+      engine = pretrain_engine.PreTrainingEngine(cfg, mesh=mesh)
       engine.compile(_batch(cfg, 0))
       before = [np.asarray(leaf) for leaf in _params(engine).values()]
       engine.fwd_bwd(_batch(cfg, 0))
@@ -946,7 +923,7 @@ class DeclinedGracefullyTest(_MULTI_DEVICE_BASE):
     overrides = {"shard_optimizer_over_data": True, "shard_mode": "auto"}
     cfg, mesh = _rig(**overrides)
     with jax.set_mesh(mesh):
-      engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
+      engine = pretrain_engine.PreTrainingEngine(cfg, mesh=mesh)
       with self.assertLogs(level="WARNING") as logs:
         engine.compile(_batch(cfg, 0))
         engine.fwd_bwd(_batch(cfg, 0))
@@ -981,10 +958,10 @@ _GC_CONTEXT = {
 }
 
 
-def _gc_engine(**overrides) -> tuple[maxtext_engine.MaxTextTrainingEngine, pyconfig.HyperParameters]:
-  """An engine compiled against a first batch, built the way Tunix builds it: no outer context."""
+def _gc_engine(**overrides) -> tuple[pretrain_engine.PreTrainingEngine, pyconfig.HyperParameters]:
+  """An engine compiled against a first batch, with no outer mesh or axis-rules context."""
   cfg, mesh = _rig(**{**_GC_DEFAULTS, **overrides})
-  engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
+  engine = pretrain_engine.PreTrainingEngine(cfg, mesh=mesh)
   engine.compile(_batch(cfg, 0))
   return engine, cfg
 
@@ -1004,7 +981,7 @@ def _gc_bits(tree) -> dict[str, np.ndarray]:
   return out
 
 
-class GradCastTest(_MULTI_DEVICE_BASE):
+class GradCastTest:
   """`cast_grads_after_all_reduce` on the tiny decoder, against the same decoder with the flag off."""
 
   def _assert_bitwise_equal(self, got: dict, want: dict, what: str):
@@ -1131,37 +1108,24 @@ class GradCastTest(_MULTI_DEVICE_BASE):
       off_engine.close()
 
 
-_SUITE = (
-    GateTest,
-    LeafPlacementTest,
-    EngagementTest,
-    CollectivePlacementTest,
-    StatePlacementTest,
-    EquivalenceTest,
-    LifecycleTest,
-    DeclinedGracefullyTest,
-    GradCastTest,
-)
+_PHASES = {
+    "gates": functools.partial(_run_classes, GateTest, LeafPlacementTest),
+    "recipes": functools.partial(
+        _run_classes, EngagementTest, CollectivePlacementTest, StatePlacementTest, EquivalenceTest
+    ),
+    "lifecycle": functools.partial(_run_classes, LifecycleTest, DeclinedGracefullyTest),
+    "grad_cast": functools.partial(_run_classes, GradCastTest),
+}
 
 
-def _main(_argv):
-  """Runs the four-device data-parallel test suites inside the child subprocess."""
-  if jax.device_count() < _REQUIRED_DEVICES:
-    raise SystemExit(
-        f"needs {_REQUIRED_DEVICES} devices, got {jax.device_count()}; run this through pytest, which sets "
-        f"XLA_FLAGS=--xla_force_host_platform_device_count={_REQUIRED_DEVICES}"
-    )
-  _loader = unittest.defaultTestLoader
-  _result = unittest.TextTestRunner(verbosity=2).run(
-      unittest.TestSuite(_loader.loadTestsFromTestCase(cls) for cls in _SUITE)
-  )
-  if not _result.wasSuccessful():
-    sys.exit(1)
-  print(f"{_SENTINEL} ran={_result.testsRun - len(_result.skipped)}")
+class DataParallelCpuMeshTest(parameterized.TestCase):
+  """Runs the 4-device data-parallel suites in-process when 4 CPU devices exist, else in a child per phase."""
+
+  @parameterized.named_parameters(*((phase, phase) for phase in _PHASES))
+  def test_phase(self, phase: str):
+    """Runs one independent phase of the 4-device data-parallel test suite."""
+    cpu_mesh_child.run_phase(__file__, phase, _PHASES, num_devices=_REQUIRED_DEVICES)
 
 
 if __name__ == "__main__":
-  if _IN_CHILD:
-    app.run(_main, argv=[sys.argv[0]])
-  else:
-    absltest.main()
+  cpu_mesh_child.main(_PHASES)

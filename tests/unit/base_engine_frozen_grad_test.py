@@ -27,27 +27,23 @@ On a tiny real decoder with one MLP kernel frozen, trained by AdamW:
 - every other gradient, the running sums, each update's gradient norm and the trained weights are
   bitwise equal under fsdp and under the deferred data-parallel all-reduce;
 - control: a stop that also hits one trainable kernel is caught, and the comparison names that kernel.
-These run in a subprocess with four CPU devices, for the reason given in
-`maxtext_engine_data_parallel_test.py`: a sharded mesh needs more than one device, and the device count is
-fixed before this file is imported.
+These run on a four-device CPU mesh via `tests/utils/cpu_mesh_child.py` (in-process when the
+runner already provides four CPU devices, as `cpu-unit` does, or in a child process locally).
 
 On a one-layer Qwen3.5 MoE, with the MLPerf RL recipes' own mask, which freezes the router: the same
-comparison through `train.loss_fn`. It runs on one device, in the pytest process.
+comparison through `train.loss_fn`, run directly in the pytest process.
 """
 
 import collections
 import contextlib
 import functools
-import os
 import re
-import subprocess
 import sys
 import tempfile
 from typing import Any
 import unittest
 from unittest import mock
 
-from absl import app
 from absl.testing import absltest
 from absl.testing import parameterized
 from flax import nnx
@@ -55,27 +51,15 @@ import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
 from maxtext.models import models
-from maxtext.training_engine import maxtext_engine
+from maxtext.training_engine import base_engine
+from maxtext.training_engine import pretrain_engine
 from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
+from tests.utils import cpu_mesh_child
 from tests.utils.test_helpers import get_test_config_path
 import numpy as np
-import pytest
-
-# training_engine imports tunix, so these tests need the post-training dependency bundle.
-pytestmark = [pytest.mark.post_training, pytest.mark.cpu_only]
 
 _REQUIRED_DEVICES = 4
-_SENTINEL = "MAXTEXT_ENGINE_FROZEN_GRAD_TESTS_PASSED"
-_RAN = re.compile(rf"{_SENTINEL} ran=(\d+)")
-_CHILD_ENV = "_MAXTEXT_FROZEN_GRAD_CHILD"
-_IN_CHILD = os.environ.get(_CHILD_ENV) == "1"
-if _IN_CHILD:
-  os.environ["XLA_FLAGS"] = (
-      f"{os.environ.get('XLA_FLAGS', '')} --xla_force_host_platform_device_count={_REQUIRED_DEVICES}"
-  ).strip()
-  os.environ["JAX_PLATFORMS"] = "cpu"
-_MULTI_DEVICE_BASE = parameterized.TestCase if _IN_CHILD else object
 
 # The kernel the mask freezes, and the trainable kernel the control stops by mistake. Paths are written
 # the way `trainable_parameters_mask` matches them (`optimizers.get_path_mask_fn`).
@@ -100,7 +84,7 @@ _OUTPUT_DIR = tempfile.TemporaryDirectory(prefix="engine_frozen_grad_")  # pylin
 
 
 def _moe_rig_cfg(**kwargs) -> pyconfig.HyperParameters:
-  """A one-layer Qwen3.5 MoE with four experts, small enough to train on one CPU device."""
+  """A one-layer Qwen3.5 MoE with four experts, small enough to train on CPU."""
   return pyconfig.initialize(
       [sys.argv[0], get_test_config_path(), "attention=dot_product"],
       enable_checkpointing=False,
@@ -108,6 +92,7 @@ def _moe_rig_cfg(**kwargs) -> pyconfig.HyperParameters:
       skip_jax_distributed_system=True,
       override_model_config=True,
       model_name="qwen3.5-35b-a3b",
+      megablox=False,
       num_experts=4,
       num_experts_per_tok=2,
       base_emb_dim=64,
@@ -132,41 +117,43 @@ def _moe_rig_cfg(**kwargs) -> pyconfig.HyperParameters:
   )
 
 
-def _moe_rig_batch(first_token: int = 10) -> dict[str, jax.Array]:
-  """One 8-token row shaped for `maxtext.trainers.pre_train.train.loss_fn`."""
-  token_ids = jnp.arange(8, dtype=jnp.int32)[None, :] + first_token
+def _moe_rig_batch(cfg: pyconfig.HyperParameters, first_token: int = 10) -> dict[str, jax.Array]:
+  """A batch of 8-token rows shaped for `maxtext.trainers.pre_train.train.loss_fn`."""
+  rows, seq = int(cfg.micro_batch_size_to_train_on), cfg.max_target_length
+  row_offsets = jnp.arange(rows, dtype=jnp.int32)[:, None]
+  token_ids = (jnp.arange(seq, dtype=jnp.int32)[None, :] + first_token + row_offsets) % (cfg.vocab_size - 1) + 1
   ones = jnp.ones_like(token_ids)
   return {
       "inputs": token_ids,
-      "inputs_position": jnp.arange(8, dtype=jnp.int32)[None, :],
+      "inputs_position": jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None, :], (rows, seq)),
       "inputs_segmentation": ones,
       "targets": jnp.roll(token_ids, -1, axis=-1),
       "targets_segmentation": ones.at[:, -1].set(0),
   }
 
 
-class FrozenGradSubprocessTest(absltest.TestCase):
-  """Runs `FrozenGradientTest` in a child process with four CPU devices."""
+def _make_test_case(cls: type[Any]) -> type[parameterized.TestCase]:
+  """Materializes a plain test-method class as a `parameterized.TestCase` without module-level collection."""
+  namespace = {k: v for k, v in cls.__dict__.items() if k not in ("__dict__", "__weakref__")}
+  bases = tuple(b for b in cls.__bases__ if b is not object) + (parameterized.TestCase,)
+  return parameterized.TestGeneratorMetaclass(cls.__name__, bases, namespace)
 
-  @pytest.mark.post_training
-  @pytest.mark.cpu_only
-  def test_frozen_gradients_on_a_four_device_cpu_mesh(self):
-    """Runs `FrozenGradientTest` in a child process with four CPU devices."""
-    env = os.environ.copy()
-    env[_CHILD_ENV] = "1"
-    env["XLA_FLAGS"] = (f"{env.get('XLA_FLAGS', '')} --xla_force_host_platform_device_count={_REQUIRED_DEVICES}").strip()
-    env["JAX_PLATFORMS"] = "cpu"
-    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-    env["PYTHONPATH"] = os.pathsep.join([repo_root, env["PYTHONPATH"]]) if env.get("PYTHONPATH") else repo_root
 
-    cmd = [sys.executable, __file__] if sys.executable else [sys.argv[0]]
-    result = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-
-    report = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-    self.assertEqual(result.returncode, 0, report)
-    ran = _RAN.search(result.stdout)
-    self.assertIsNotNone(ran, f"the child did not report a completed run\n{report}")
-    self.assertGreater(int(ran.group(1)), 0, f"every test in the child skipped\n{report}")
+def _run_frozen_grad_suite() -> None:
+  """Runs `FrozenGradientTest` on the active 4-device CPU mesh, raising on any failure."""
+  if jax.device_count() < _REQUIRED_DEVICES:
+    raise AssertionError(
+        f"needs {_REQUIRED_DEVICES} devices, got {jax.device_count()}; run this through pytest or "
+        f"set XLA_FLAGS=--xla_force_host_platform_device_count={_REQUIRED_DEVICES}"
+    )
+  loader = unittest.defaultTestLoader
+  suite = loader.loadTestsFromTestCase(_make_test_case(FrozenGradientTest))
+  result = unittest.TextTestRunner(verbosity=2).run(suite)
+  if not result.wasSuccessful():
+    raise AssertionError(f"{len(result.failures)} failure(s), {len(result.errors)} error(s) in FrozenGradientTest")
+  ran = result.testsRun - len(result.skipped)
+  if ran <= 0:
+    raise AssertionError("every test skipped in FrozenGradientTest")
 
 
 def _config(**overrides) -> pyconfig.HyperParameters:
@@ -209,7 +196,7 @@ def _config(**overrides) -> pyconfig.HyperParameters:
       **_FSDP,
   }
   fields.update(overrides)
-  argv = ["maxtext_engine_frozen_grad_test.py", get_test_config_path("base.yml")]
+  argv = ["base_engine_frozen_grad_test.py", get_test_config_path("base.yml")]
   return pyconfig.initialize(argv + [f"{k}={v}" for k, v in fields.items()])
 
 
@@ -247,7 +234,7 @@ def _no_stop(engine, params):
   return params
 
 
-_REAL_STOP = maxtext_engine.MaxTextTrainingEngine._stop_frozen_gradients  # pylint: disable=protected-access
+_REAL_STOP = base_engine.BaseTrainingEngine._stop_frozen_gradients  # pylint: disable=protected-access
 
 
 def _also_stopping(pattern: str):
@@ -262,13 +249,13 @@ def _also_stopping(pattern: str):
 
 
 def _with_stop(stop):
-  """Replaces `MaxTextTrainingEngine._stop_frozen_gradients` by `stop` while active; None leaves the engine as it is."""
+  """Replaces `BaseTrainingEngine._stop_frozen_gradients` by `stop` while active; None leaves the engine as it is."""
   if stop is None:
     return contextlib.nullcontext()
-  return mock.patch.object(maxtext_engine.MaxTextTrainingEngine, "_stop_frozen_gradients", stop)
+  return mock.patch.object(base_engine.BaseTrainingEngine, "_stop_frozen_gradients", stop)
 
 
-def _summed_grads(engine: maxtext_engine.MaxTextTrainingEngine) -> Any:
+def _summed_grads(engine: base_engine.BaseTrainingEngine) -> Any:
   """The accumulated gradients, summed across data replicas if deferred so host can read them."""
   grads = engine._accumulated_grads  # pylint: disable=protected-access
   plain_shardings = engine._plain_grad_shardings  # pylint: disable=protected-access
@@ -278,7 +265,7 @@ def _summed_grads(engine: maxtext_engine.MaxTextTrainingEngine) -> Any:
   return grads
 
 
-def _zero_frozen_grads(engine: maxtext_engine.MaxTextTrainingEngine, mask: Any) -> None:
+def _zero_frozen_grads(engine: base_engine.BaseTrainingEngine, mask: Any) -> None:
   """Zeroes frozen leaves of `engine._accumulated_grads` for the unstopped reference."""
   grads = engine._accumulated_grads  # pylint: disable=protected-access
   if grads is None or mask is None:
@@ -292,7 +279,7 @@ def _zero_frozen_grads(engine: maxtext_engine.MaxTextTrainingEngine, mask: Any) 
 
 
 def _run(
-    engine: maxtext_engine.MaxTextTrainingEngine,
+    engine: base_engine.BaseTrainingEngine,
     steps: list[list[Any]],
     *,
     zero_frozen_before_update: bool = False,
@@ -310,16 +297,20 @@ def _run(
   mask = engine._freeze_mask_for(params)  # pylint: disable=protected-access
   frozen = sorted(_path(path) for path, is_frozen in jax.tree_util.tree_leaves_with_path(mask) if is_frozen)
   first, sums, norms = None, [], []
-  for micro_batches in steps:
-    for micro_batch in micro_batches:
-      engine.fwd_bwd(micro_batch)
-      if first is None:
-        first = _bits(_summed_grads(engine))
-    sums.append(_bits(_summed_grads(engine)))
-    if zero_frozen_before_update:
-      _zero_frozen_grads(engine, mask)
-    engine.update()
-    norms.append(np.asarray(engine.get_metrics(clear_cache=True).scalar_metrics["gradient_norm"]).reshape(-1))
+  with mock.patch.object(
+      engine,
+      "_on_update_result",
+      side_effect=lambda _state, grad_norm, _is_skipped: norms.append(np.asarray(jax.device_get(grad_norm)).reshape(-1)),
+  ):
+    for micro_batches in steps:
+      for micro_batch in micro_batches:
+        engine.fwd_bwd(micro_batch)
+        if first is None:
+          first = _bits(_summed_grads(engine))
+      sums.append(_bits(_summed_grads(engine)))
+      if zero_frozen_before_update:
+        _zero_frozen_grads(engine, mask)
+      engine.update()
   run = {
       "first": first,
       "sums": sums,
@@ -339,7 +330,7 @@ def _train(stop=None, *, steps: int = 2, micro_batches: int = 2, **overrides) ->
   """`_run` on the tiny decoder, with `_stop_frozen_gradients` replaced by `stop` for the whole run, tracing included."""
   with _with_stop(stop):
     cfg = _config(**overrides)
-    engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=maxtext_utils.get_mesh_from_config(cfg))
+    engine = pretrain_engine.PreTrainingEngine(cfg, mesh=maxtext_utils.get_mesh_from_config(cfg))
     engine.compile(_batch(cfg, 0))
     seeds = np.arange(steps * micro_batches).reshape(steps, micro_batches) + 1
     return _run(
@@ -359,7 +350,7 @@ def _fwd_bwd_dots(stop=None) -> collections.Counter[str]:
   """The `dot_general` ops in `fwd_bwd` as lowered, before XLA could remove any, counted by result type."""
   with _with_stop(stop):
     cfg = _config()
-    engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=maxtext_utils.get_mesh_from_config(cfg))
+    engine = pretrain_engine.PreTrainingEngine(cfg, mesh=maxtext_utils.get_mesh_from_config(cfg))
     text = engine._lower_kernels(_batch(cfg, 0))["fwd_bwd"].as_text()  # pylint: disable=protected-access
     engine.close()
   dots = [line for line in text.splitlines() if "stablehlo.dot_general" in line]
@@ -383,11 +374,14 @@ def _train_moe_rig(stop=None) -> dict[str, Any]:
     mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
     model = models.Transformer(config=cfg, mesh=mesh, quant=None, model_mode="train", rngs=nnx.Rngs(0))
     with mock.patch.object(model_creation_utils, "from_pretrained", return_value=model):
-      engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
+      engine = pretrain_engine.PreTrainingEngine(cfg, mesh=mesh)
     engine.compile(None)
     return _run(
         engine,
-        [[_moe_rig_batch(10), _moe_rig_batch(20)], [_moe_rig_batch(30), _moe_rig_batch(40)]],
+        [
+            [_moe_rig_batch(cfg, 10), _moe_rig_batch(cfg, 20)],
+            [_moe_rig_batch(cfg, 30), _moe_rig_batch(cfg, 40)],
+        ],
         zero_frozen_before_update=stop is _no_stop,
     )
 
@@ -426,7 +420,7 @@ class _FrozenGradientChecks:
     np.testing.assert_array_equal(run["weights"][frozen], run["initial"][frozen], err_msg="the frozen leaf moved")
 
 
-class FrozenGradientTest(_FrozenGradientChecks, _MULTI_DEVICE_BASE):
+class FrozenGradientTest(_FrozenGradientChecks):
   """The tiny decoder with one kernel frozen, against the same engine computing its gradient."""
 
   def test_fwd_bwd_drops_the_frozen_kernels_weight_gradient(self):
@@ -475,27 +469,18 @@ class FrozenRouterTest(_FrozenGradientChecks, absltest.TestCase):
     self._assert_frozen_gradient_skipped_and_nothing_else_changed(run, reference, _ROUTER)
 
 
-def _main(argv):
-  """Runs `FrozenGradientTest` inside the child subprocess."""
-  if jax.device_count() < _REQUIRED_DEVICES:
-    raise SystemExit(
-        f"needs {_REQUIRED_DEVICES} devices, got {jax.device_count()}; run this through pytest, which sets "
-        f"XLA_FLAGS=--xla_force_host_platform_device_count={_REQUIRED_DEVICES}"
-    )
-  _loader = unittest.defaultTestLoader
-  _suite = (
-      _loader.loadTestsFromNames(argv[1:], sys.modules[__name__])
-      if len(argv) > 1
-      else _loader.loadTestsFromTestCase(FrozenGradientTest)
-  )
-  _result = unittest.TextTestRunner(verbosity=2).run(_suite)
-  if not _result.wasSuccessful():
-    sys.exit(1)
-  print(f"{_SENTINEL} ran={_result.testsRun - len(_result.skipped)}")
+_PHASES = {
+    "frozen_grad": _run_frozen_grad_suite,
+}
+
+
+class FrozenGradCpuMeshTest(absltest.TestCase):
+  """Runs `FrozenGradientTest` in-process when 4 CPU devices exist, else in a 4-device child."""
+
+  def test_frozen_gradients_on_a_four_device_cpu_mesh(self):
+    """Runs `FrozenGradientTest` on four CPU devices."""
+    cpu_mesh_child.run_phase(__file__, "frozen_grad", _PHASES, num_devices=_REQUIRED_DEVICES)
 
 
 if __name__ == "__main__":
-  if _IN_CHILD:
-    app.run(_main, argv=[sys.argv[0]])
-  else:
-    absltest.main()
+  cpu_mesh_child.main(_PHASES)

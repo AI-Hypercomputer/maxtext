@@ -23,14 +23,11 @@ the placement. Multi-device cases size themselves from `jax.device_count()`
 """
 
 import math
-import sys
-import types
 from types import SimpleNamespace
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
-import flax
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -763,287 +760,230 @@ class ShardedLoopTest(parameterized.TestCase):
     self.assertEqual(shards, len(self.devices) // 2)
 
   def test_maxtext_training_engine_runs_explicit_zero1_step(self):
-    """Verifies `MaxTextTrainingEngine` ZeRO-1 + `ShardMode.EXPLICIT` + `sequence_parallel` on `m3`."""
+    """Verifies `PreTrainingEngine` ZeRO-1 + `ShardMode.EXPLICIT` + `sequence_parallel` on `m3`."""
     from maxtext.configs import pyconfig  # pylint: disable=import-outside-toplevel
+    from maxtext.training_engine import engine_sharding  # pylint: disable=import-outside-toplevel
+    from maxtext.training_engine import pretrain_engine  # pylint: disable=import-outside-toplevel
     from tests.utils.test_helpers import get_test_config_path  # pylint: disable=import-outside-toplevel
 
-    stub_modules = {}
-    try:
-      import tunix  # noqa: F401  # pylint: disable=import-outside-toplevel,unused-import
-    except ImportError:
-      tunix_mod = types.ModuleType("tunix")
-      rl = types.ModuleType("tunix.rl")
-      common = types.ModuleType("tunix.rl.common")
-      datatypes = types.ModuleType("tunix.rl.common.datatypes")
-      sft = types.ModuleType("tunix.sft")
-      sft_utils = types.ModuleType("tunix.sft.utils")
-
-      class _TrainerPayload:
-        pass
-
-      @flax.struct.dataclass
-      class _RLTrainerPayload(_TrainerPayload):
-        pass
-
-      @flax.struct.dataclass
-      class _LossOutput:
-        primary_loss: object = None
-        aux_metrics: object = None
-
-      @flax.struct.dataclass
-      class _WeightedMetric:
-        """Minimal WeightedMetric stub for torch-free MaxTextTrainingEngine tests."""
-
-        unreduced_sum: object
-        denominator: object
-        eps: float = flax.struct.field(pytree_node=False, default=1e-8)
-        min_denom: float = flax.struct.field(pytree_node=False, default=0.0)
-
-        @classmethod
-        def from_mean_and_weight(cls, mean, weight):
-          return cls(unreduced_sum=mean * weight, denominator=weight)
-
-        def compute(self):
-          return self.unreduced_sum / self.denominator
-
-        def compute_scale(self):
-          return self.denominator
-
-      datatypes.TrainerPayload = _TrainerPayload
-      datatypes.RLTrainerPayload = _RLTrainerPayload
-      sft_utils.LossOutput = _LossOutput
-      sft_utils.WeightedMetric = _WeightedMetric
-      stub_modules = {
-          "tunix": tunix_mod,
-          "tunix.rl": rl,
-          "tunix.rl.common": common,
-          "tunix.rl.common.datatypes": datatypes,
-          "tunix.sft": sft,
-          "tunix.sft.utils": sft_utils,
-      }
-
     n = len(self.devices)
-    with mock.patch.dict(sys.modules, stub_modules):
-      from maxtext.training_engine import engine_sharding  # pylint: disable=import-outside-toplevel
-      from maxtext.training_engine import maxtext_engine  # pylint: disable=import-outside-toplevel
-
-      eng_cfg = pyconfig.initialize(
-          [
-              "",
-              get_test_config_path("base.yml"),
-              "model_name=qwen3-0.6b",
-              "run_name=m3_engine_explicit_zero1",
-              f"base_output_directory={self.create_tempdir().full_path}",
-              "use_m3_model=true",
-              "shard_mode=explicit",
-              "shard_optimizer_over_data=true",
-              "ici_tensor_sequence_parallelism=2",
-              "scan_layers=true",
-              "dtype=float32",
-              "weight_dtype=float32",
-              "grad_dtype=float32",
-              "warmup_steps_fraction=0.0",
-              "learning_rate=1e-2",
-              "gradient_accumulation_steps=1",
-              f"ici_data_parallelism={n // 2}",
-              "ici_fsdp_parallelism=1",
-              "ici_tensor_parallelism=1",
-              "per_device_batch_size=1",
-              "max_target_length=16",
-              "max_prefill_predict_length=8",
-              "override_model_config=true",
-              "base_emb_dim=64",
-              "base_mlp_dim=128",
-              "base_num_query_heads=4",
-              "base_num_kv_heads=2",
-              "base_num_decoder_layers=2",
-              "head_dim=16",
-              "vocab_size=256",
-              "enable_checkpointing=false",
-              "convert_checkpoint_if_possible=false",
-              "enable_tensorboard=false",
-              "record_internal_nn_metrics=false",
-              "use_weight_converter=false",
-              "skip_jax_distributed_system=true",
-          ]
-      )
-      eng_mesh = mesh_from_config(eng_cfg, devices=self.devices)
-      with jax.set_mesh(eng_mesh):
-        engine = maxtext_engine.MaxTextTrainingEngine(eng_cfg, mesh=eng_mesh)
-        self.assertIsNone(engine_sharding.zero1_active(eng_cfg, eng_mesh))
-        before = [np.asarray(p) for p in jax.tree.leaves(nnx.to_pure_dict(nnx.state(engine.model, nnx.Param)))]
-        bsz, seq = int(eng_cfg.micro_batch_size_to_train_on), eng_cfg.max_target_length
-        rng = np.random.default_rng(0)
-        toks = rng.integers(1, eng_cfg.vocab_size, size=(bsz, seq)).astype(np.int32)
-        eng_batch = {
-            "inputs": toks,
-            "targets": np.roll(toks, -1, axis=-1),
-            "inputs_position": np.tile(np.arange(seq, dtype=np.int32), (bsz, 1)),
-            "inputs_segmentation": np.ones((bsz, seq), dtype=np.int32),
-            "targets_segmentation": np.ones((bsz, seq), dtype=np.int32),
-        }
-        engine.compile(eng_batch)
-        engine.fwd_bwd(eng_batch)
-        engine.update()
-        after = [np.asarray(p) for p in jax.tree.leaves(nnx.to_pure_dict(nnx.state(engine.model, nnx.Param)))]
-        opt_leaves = [
-            x
-            for x in jax.tree.leaves(nnx.state(engine.optimizer, nnx.optimizer.OptState))
-            if hasattr(x, "sharding") and getattr(x, "ndim", 0) >= 1
+    eng_cfg = pyconfig.initialize(
+        [
+            "",
+            get_test_config_path("base.yml"),
+            "model_name=qwen3-0.6b",
+            "run_name=m3_engine_explicit_zero1",
+            f"base_output_directory={self.create_tempdir().full_path}",
+            "use_m3_model=true",
+            "shard_mode=explicit",
+            "shard_optimizer_over_data=true",
+            "ici_tensor_sequence_parallelism=2",
+            "scan_layers=true",
+            "dtype=float32",
+            "weight_dtype=float32",
+            "grad_dtype=float32",
+            "warmup_steps_fraction=0.0",
+            "learning_rate=1e-2",
+            "gradient_accumulation_steps=1",
+            f"ici_data_parallelism={n // 2}",
+            "ici_fsdp_parallelism=1",
+            "ici_tensor_parallelism=1",
+            "per_device_batch_size=1",
+            "max_target_length=16",
+            "max_prefill_predict_length=8",
+            "override_model_config=true",
+            "base_emb_dim=64",
+            "base_mlp_dim=128",
+            "base_num_query_heads=4",
+            "base_num_kv_heads=2",
+            "base_num_decoder_layers=2",
+            "head_dim=16",
+            "vocab_size=256",
+            "enable_checkpointing=false",
+            "convert_checkpoint_if_possible=false",
+            "enable_tensorboard=false",
+            "record_internal_nn_metrics=false",
+            "use_weight_converter=false",
+            "skip_jax_distributed_system=true",
         ]
-        sharded_over_data = [
-            x for x in opt_leaves if any(a == "data" or (isinstance(a, tuple) and "data" in a) for a in x.sharding.spec)
-        ]
-        self.assertNotEmpty(sharded_over_data)
-        delta = max(float(np.max(np.abs(a - b))) for a, b in zip(after, before))
-        self.assertGreater(delta, 0.0)
-        self.assertEqual(engine.train_step, 1)
-        from flax.linen import partitioning as nn_partitioning  # pylint: disable=import-outside-toplevel
-        from maxtext.trainers.pre_train import train as maxtext_train  # pylint: disable=import-outside-toplevel
-        from maxtext.utils import sharding as mt_sharding  # pylint: disable=import-outside-toplevel
+    )
+    eng_mesh = mesh_from_config(eng_cfg, devices=self.devices)
+    with jax.set_mesh(eng_mesh):
+      engine = pretrain_engine.PreTrainingEngine(eng_cfg, mesh=eng_mesh)
+      self.assertIsNone(engine_sharding.zero1_active(eng_cfg, eng_mesh))
+      before = [np.asarray(p) for p in jax.tree.leaves(nnx.to_pure_dict(nnx.state(engine.model, nnx.Param)))]
+      bsz, seq = int(eng_cfg.micro_batch_size_to_train_on), eng_cfg.max_target_length
+      rng = np.random.default_rng(0)
+      toks = rng.integers(1, eng_cfg.vocab_size, size=(bsz, seq)).astype(np.int32)
+      eng_batch = {
+          "inputs": toks,
+          "targets": np.roll(toks, -1, axis=-1),
+          "inputs_position": np.tile(np.arange(seq, dtype=np.int32), (bsz, 1)),
+          "inputs_segmentation": np.ones((bsz, seq), dtype=np.int32),
+          "targets_segmentation": np.ones((bsz, seq), dtype=np.int32),
+      }
+      engine.compile(eng_batch)
+      engine.fwd_bwd(eng_batch)
+      engine.update()
+      after = [np.asarray(p) for p in jax.tree.leaves(nnx.to_pure_dict(nnx.state(engine.model, nnx.Param)))]
+      opt_leaves = [
+          x
+          for x in jax.tree.leaves(nnx.state(engine.optimizer, nnx.optimizer.OptState))
+          if hasattr(x, "sharding") and getattr(x, "ndim", 0) >= 1
+      ]
+      sharded_over_data = [
+          x for x in opt_leaves if any(a == "data" or (isinstance(a, tuple) and "data" in a) for a in x.sharding.spec)
+      ]
+      self.assertNotEmpty(sharded_over_data)
+      delta = max(float(np.max(np.abs(a - b))) for a, b in zip(after, before))
+      self.assertGreater(delta, 0.0)
+      self.assertEqual(engine.train_step, 1)
+      from flax.linen import partitioning as nn_partitioning  # pylint: disable=import-outside-toplevel
+      from maxtext.trainers.pre_train import train as maxtext_train  # pylint: disable=import-outside-toplevel
+      from maxtext.utils import sharding as mt_sharding  # pylint: disable=import-outside-toplevel
 
-        with nn_partitioning.axis_rules(eng_cfg.logical_axis_rules):
-          ds = mt_sharding.get_input_data_sharding(eng_cfg, eng_mesh)
-          traced_batch = jax.tree.map(lambda a: jax.device_put(jnp.asarray(a), ds), eng_batch)
-          explicit_loss, _ = nnx.jit(lambda m, b: maxtext_train.loss_fn(m, eng_cfg, b, None, None))(
-              engine.model, traced_batch
-          )
-          self.assertTrue(np.isfinite(float(explicit_loss)))
-
-      # Compound CP=2 + SP=2 + explicit forward+backward train step through `train.loss_fn`:
-      # `data["targets_segmentation"]` arrives sharded on `("tensor_sequence", "context")` while
-      # `xent`/`z_loss` are sharded on `"context"`, requiring explicit resharding before masking.
-      cp_sp_cfg = pyconfig.initialize(
-          [
-              "",
-              get_test_config_path("base.yml"),
-              "model_name=qwen3-0.6b",
-              "run_name=m3_train_loss_explicit_cp_sp",
-              f"base_output_directory={self.create_tempdir().full_path}",
-              "use_m3_model=true",
-              "shard_mode=explicit",
-              "ici_data_parallelism=1",
-              f"ici_fsdp_parallelism={n // 4}",
-              "ici_context_parallelism=2",
-              "ici_tensor_parallelism=1",
-              "ici_tensor_sequence_parallelism=2",
-              "context_parallel_load_balance=false",
-              "z_loss_multiplier=1e-4",
-              "scan_layers=true",
-              "dtype=float32",
-              "weight_dtype=float32",
-              "grad_dtype=float32",
-              "per_device_batch_size=1",
-              "max_target_length=16",
-              "max_prefill_predict_length=8",
-              "override_model_config=true",
-              "base_emb_dim=64",
-              "base_mlp_dim=128",
-              "base_num_query_heads=4",
-              "base_num_kv_heads=2",
-              "base_num_decoder_layers=2",
-              "head_dim=16",
-              "vocab_size=256",
-              "enable_checkpointing=false",
-              "convert_checkpoint_if_possible=false",
-              "enable_tensorboard=false",
-              "record_internal_nn_metrics=false",
-              "skip_jax_distributed_system=true",
-          ]
-      )
-      cp_sp_mesh = mesh_from_config(cp_sp_cfg, devices=self.devices)
-      with jax.set_mesh(cp_sp_mesh), nn_partitioning.axis_rules(cp_sp_cfg.logical_axis_rules):
-        from maxtext.utils import model_creation_utils  # pylint: disable=import-outside-toplevel
-
-        cp_sp_model = model_creation_utils.create_model(cp_sp_cfg, cp_sp_mesh, rngs=nnx.Rngs(0))
-        cp_sp_opt = nnx.Optimizer(cp_sp_model, optax.adamw(1e-2), wrt=nnx.Param)
-        cp_sp_ds = mt_sharding.get_input_data_sharding(cp_sp_cfg, cp_sp_mesh)
-        cp_bsz = int(cp_sp_cfg.micro_batch_size_to_train_on)
-        cp_toks = np.arange(cp_bsz * 16, dtype=np.int32).reshape(cp_bsz, 16) % 256
-        cp_seg = np.ones((cp_bsz, 16), dtype=np.int32)
-        cp_seg[:, 12:] = 0  # Exercise padded target masking on sharded sequence axis.
-        cp_batch = jax.tree.map(
-            lambda a: jax.device_put(jnp.asarray(a), cp_sp_ds),
-            {
-                "inputs": cp_toks,
-                "targets": cp_toks,
-                "inputs_position": np.tile(np.arange(16, dtype=np.int32), (cp_bsz, 1)),
-                "inputs_segmentation": cp_seg,
-                "targets_segmentation": cp_seg,
-            },
+      with nn_partitioning.axis_rules(eng_cfg.logical_axis_rules):
+        ds = mt_sharding.get_input_data_sharding(eng_cfg, eng_mesh)
+        traced_batch = jax.tree.map(lambda a: jax.device_put(jnp.asarray(a), ds), eng_batch)
+        explicit_loss, _ = nnx.jit(lambda m, b: maxtext_train.loss_fn(m, eng_cfg, b, None, None))(
+            engine.model, traced_batch
         )
-        cp_before = [np.asarray(p) for p in jax.tree.leaves(nnx.to_pure_dict(nnx.state(cp_sp_model, nnx.Param)))]
+        self.assertTrue(np.isfinite(float(explicit_loss)))
 
-        @nnx.jit
-        def _cp_sp_train_step(m, opt, b):
-          (loss_val, aux_val), grads = nnx.value_and_grad(
-              lambda mdl, batch_in: maxtext_train.loss_fn(mdl, cp_sp_cfg, batch_in, None, None),
-              has_aux=True,
-          )(m, b)
-          opt.update(m, grads)
-          return loss_val, aux_val
+    # Compound CP=2 + SP=2 + explicit forward+backward train step through `train.loss_fn`:
+    # `data["targets_segmentation"]` arrives sharded on `("tensor_sequence", "context")` while
+    # `xent`/`z_loss` are sharded on `"context"`, requiring explicit resharding before masking.
+    cp_sp_cfg = pyconfig.initialize(
+        [
+            "",
+            get_test_config_path("base.yml"),
+            "model_name=qwen3-0.6b",
+            "run_name=m3_train_loss_explicit_cp_sp",
+            f"base_output_directory={self.create_tempdir().full_path}",
+            "use_m3_model=true",
+            "shard_mode=explicit",
+            "ici_data_parallelism=1",
+            f"ici_fsdp_parallelism={n // 4}",
+            "ici_context_parallelism=2",
+            "ici_tensor_parallelism=1",
+            "ici_tensor_sequence_parallelism=2",
+            "context_parallel_load_balance=false",
+            "z_loss_multiplier=1e-4",
+            "scan_layers=true",
+            "dtype=float32",
+            "weight_dtype=float32",
+            "grad_dtype=float32",
+            "per_device_batch_size=1",
+            "max_target_length=16",
+            "max_prefill_predict_length=8",
+            "override_model_config=true",
+            "base_emb_dim=64",
+            "base_mlp_dim=128",
+            "base_num_query_heads=4",
+            "base_num_kv_heads=2",
+            "base_num_decoder_layers=2",
+            "head_dim=16",
+            "vocab_size=256",
+            "enable_checkpointing=false",
+            "convert_checkpoint_if_possible=false",
+            "enable_tensorboard=false",
+            "record_internal_nn_metrics=false",
+            "skip_jax_distributed_system=true",
+        ]
+    )
+    cp_sp_mesh = mesh_from_config(cp_sp_cfg, devices=self.devices)
+    with jax.set_mesh(cp_sp_mesh), nn_partitioning.axis_rules(cp_sp_cfg.logical_axis_rules):
+      from maxtext.utils import model_creation_utils  # pylint: disable=import-outside-toplevel
 
-        cp_loss, _ = _cp_sp_train_step(cp_sp_model, cp_sp_opt, cp_batch)
-        self.assertTrue(np.isfinite(float(cp_loss)))
-        cp_after = [np.asarray(p) for p in jax.tree.leaves(nnx.to_pure_dict(nnx.state(cp_sp_model, nnx.Param)))]
-        self.assertGreater(max(float(np.max(np.abs(a - b))) for a, b in zip(cp_after, cp_before)), 0.0)
-
-      # Pure-DP explicit mesh (`data=n`, all other axes 1): verifies engine ZeRO-1 compiles cleanly on m3.
-      dp_cfg = pyconfig.initialize(
-          [
-              "",
-              get_test_config_path("base.yml"),
-              "model_name=qwen3-0.6b",
-              "run_name=m3_engine_explicit_pure_dp_zero1",
-              f"base_output_directory={self.create_tempdir().full_path}",
-              "use_m3_model=true",
-              "shard_mode=explicit",
-              "shard_optimizer_over_data=true",
-              "scan_layers=true",
-              "dtype=float32",
-              "weight_dtype=float32",
-              "grad_dtype=float32",
-              "warmup_steps_fraction=0.0",
-              "learning_rate=1e-2",
-              "gradient_accumulation_steps=1",
-              f"ici_data_parallelism={n}",
-              "ici_fsdp_parallelism=1",
-              "ici_tensor_parallelism=1",
-              "per_device_batch_size=1",
-              "max_target_length=16",
-              "max_prefill_predict_length=8",
-              "override_model_config=true",
-              "base_emb_dim=64",
-              "base_mlp_dim=128",
-              "base_num_query_heads=4",
-              "base_num_kv_heads=2",
-              "base_num_decoder_layers=2",
-              "head_dim=16",
-              "vocab_size=256",
-              "enable_checkpointing=false",
-              "convert_checkpoint_if_possible=false",
-              "enable_tensorboard=false",
-              "record_internal_nn_metrics=false",
-              "use_weight_converter=false",
-              "skip_jax_distributed_system=true",
-          ]
+      cp_sp_model = model_creation_utils.create_model(cp_sp_cfg, cp_sp_mesh, rngs=nnx.Rngs(0))
+      cp_sp_opt = nnx.Optimizer(cp_sp_model, optax.adamw(1e-2), wrt=nnx.Param)
+      cp_sp_ds = mt_sharding.get_input_data_sharding(cp_sp_cfg, cp_sp_mesh)
+      cp_bsz = int(cp_sp_cfg.micro_batch_size_to_train_on)
+      cp_toks = np.arange(cp_bsz * 16, dtype=np.int32).reshape(cp_bsz, 16) % 256
+      cp_seg = np.ones((cp_bsz, 16), dtype=np.int32)
+      cp_seg[:, 12:] = 0  # Exercise padded target masking on sharded sequence axis.
+      cp_batch = jax.tree.map(
+          lambda a: jax.device_put(jnp.asarray(a), cp_sp_ds),
+          {
+              "inputs": cp_toks,
+              "targets": cp_toks,
+              "inputs_position": np.tile(np.arange(16, dtype=np.int32), (cp_bsz, 1)),
+              "inputs_segmentation": cp_seg,
+              "targets_segmentation": cp_seg,
+          },
       )
-      dp_mesh = mesh_from_config(dp_cfg, devices=self.devices)
-      with jax.set_mesh(dp_mesh):
-        dp_engine = maxtext_engine.MaxTextTrainingEngine(dp_cfg, mesh=dp_mesh)
-        dp_bsz = int(dp_cfg.micro_batch_size_to_train_on)
-        dp_toks = np.ones((dp_bsz, 16), dtype=np.int32)
-        dp_batch = {
-            "inputs": dp_toks,
-            "targets": dp_toks,
-            "inputs_position": np.tile(np.arange(16, dtype=np.int32), (dp_bsz, 1)),
-            "inputs_segmentation": np.ones((dp_bsz, 16), dtype=np.int32),
-            "targets_segmentation": np.ones((dp_bsz, 16), dtype=np.int32),
-        }
-        dp_engine.compile(dp_batch)
-        dp_engine.fwd_bwd(dp_batch)
-        dp_engine.update()
-        self.assertEqual(dp_engine.train_step, 1)
+      cp_before = [np.asarray(p) for p in jax.tree.leaves(nnx.to_pure_dict(nnx.state(cp_sp_model, nnx.Param)))]
+
+      @nnx.jit
+      def _cp_sp_train_step(m, opt, b):
+        (loss_val, aux_val), grads = nnx.value_and_grad(
+            lambda mdl, batch_in: maxtext_train.loss_fn(mdl, cp_sp_cfg, batch_in, None, None),
+            has_aux=True,
+        )(m, b)
+        opt.update(m, grads)
+        return loss_val, aux_val
+
+      cp_loss, _ = _cp_sp_train_step(cp_sp_model, cp_sp_opt, cp_batch)
+      self.assertTrue(np.isfinite(float(cp_loss)))
+      cp_after = [np.asarray(p) for p in jax.tree.leaves(nnx.to_pure_dict(nnx.state(cp_sp_model, nnx.Param)))]
+      self.assertGreater(max(float(np.max(np.abs(a - b))) for a, b in zip(cp_after, cp_before)), 0.0)
+
+    # Pure-DP explicit mesh (`data=n`, all other axes 1): verifies engine ZeRO-1 compiles cleanly on m3.
+    dp_cfg = pyconfig.initialize(
+        [
+            "",
+            get_test_config_path("base.yml"),
+            "model_name=qwen3-0.6b",
+            "run_name=m3_engine_explicit_pure_dp_zero1",
+            f"base_output_directory={self.create_tempdir().full_path}",
+            "use_m3_model=true",
+            "shard_mode=explicit",
+            "shard_optimizer_over_data=true",
+            "scan_layers=true",
+            "dtype=float32",
+            "weight_dtype=float32",
+            "grad_dtype=float32",
+            "warmup_steps_fraction=0.0",
+            "learning_rate=1e-2",
+            "gradient_accumulation_steps=1",
+            f"ici_data_parallelism={n}",
+            "ici_fsdp_parallelism=1",
+            "ici_tensor_parallelism=1",
+            "per_device_batch_size=1",
+            "max_target_length=16",
+            "max_prefill_predict_length=8",
+            "override_model_config=true",
+            "base_emb_dim=64",
+            "base_mlp_dim=128",
+            "base_num_query_heads=4",
+            "base_num_kv_heads=2",
+            "base_num_decoder_layers=2",
+            "head_dim=16",
+            "vocab_size=256",
+            "enable_checkpointing=false",
+            "convert_checkpoint_if_possible=false",
+            "enable_tensorboard=false",
+            "record_internal_nn_metrics=false",
+            "use_weight_converter=false",
+            "skip_jax_distributed_system=true",
+        ]
+    )
+    dp_mesh = mesh_from_config(dp_cfg, devices=self.devices)
+    with jax.set_mesh(dp_mesh):
+      dp_engine = pretrain_engine.PreTrainingEngine(dp_cfg, mesh=dp_mesh)
+      dp_bsz = int(dp_cfg.micro_batch_size_to_train_on)
+      dp_toks = np.ones((dp_bsz, 16), dtype=np.int32)
+      dp_batch = {
+          "inputs": dp_toks,
+          "targets": dp_toks,
+          "inputs_position": np.tile(np.arange(16, dtype=np.int32), (dp_bsz, 1)),
+          "inputs_segmentation": np.ones((dp_bsz, 16), dtype=np.int32),
+          "targets_segmentation": np.ones((dp_bsz, 16), dtype=np.int32),
+      }
+      dp_engine.compile(dp_batch)
+      dp_engine.fwd_bwd(dp_batch)
+      dp_engine.update()
+      self.assertEqual(dp_engine.train_step, 1)
 
 
 class SequenceParallelismTest(parameterized.TestCase):

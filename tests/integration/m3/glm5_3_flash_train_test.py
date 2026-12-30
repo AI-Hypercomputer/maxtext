@@ -24,7 +24,6 @@ import os
 import sys
 import types
 from typing import Any
-import unittest
 
 from absl import flags
 from absl.testing import absltest
@@ -38,20 +37,12 @@ from maxtext.m3.models.glm5_3_flash import glm5_flops
 from maxtext.m3.models.glm5_3_flash import glm5_train
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from maxtext.training_engine import engine_kernels
+from maxtext.training_engine import pretrain_engine
 from maxtext.utils import maxtext_utils
 from tests.utils import glm5_test_utils
 import numpy as np
 import optax
 import pytest
-
-try:
-  from maxtext.training_engine import maxtext_engine
-
-  HAS_TUNIX = True
-except ImportError:
-  if "TEST_SRCDIR" in os.environ:
-    raise
-  HAS_TUNIX = False
 
 try:
   HAS_TOKAMAX_KDA = "TEST_SRCDIR" in os.environ or importlib.util.find_spec("tokamax._src.ops.kda") is not None
@@ -1030,12 +1021,10 @@ class Glm5TrainTest(absltest.TestCase):
     with self.assertRaises(TypeError):
       glm5_train.create_glm5_optimizer(1e-2, 0.1)  # pylint: disable=missing-kwoa,too-many-function-args
 
-  @pytest.mark.post_training
-  @unittest.skipUnless(HAS_TUNIX, "tunix not available")
   def test_maxtext_training_engine_real_construction_freezes_indexer_and_router_bias(
       self,
   ):
-    """P2b-18: Verifies MaxTextTrainingEngine constructs with glm5.3-flash and freezes indexer and router bias."""
+    """P2b-18: Verifies PreTrainingEngine constructs with glm5.3-flash and freezes indexer and router bias."""
     devices = np.array(jax.devices()[:1]).reshape((1, 1, 1, 1))
     mesh = jax.sharding.Mesh(devices, ("data", "fsdp", "tensor", "expert"))
 
@@ -1082,7 +1071,7 @@ class Glm5TrainTest(absltest.TestCase):
         linear_value_head_dim=16,
     )
 
-    engine = maxtext_engine.MaxTextTrainingEngine(py_cfg, mesh=mesh)
+    engine = pretrain_engine.PreTrainingEngine(py_cfg, mesh=mesh)
 
     self.assertIs(engine._loss_fn, glm5_train.glm5_engine_loss_fn)  # pylint: disable=protected-access
     self.assertIsNotNone(engine._tx)

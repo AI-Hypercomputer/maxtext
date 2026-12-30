@@ -435,7 +435,7 @@ class DenseGeneralTest(unittest.TestCase):
     That is what the training engine's deferred data-parallel all-reduce does to
     every parameter it differentiates, and with the region left in place the
     four-device engine tests segfault inside XLA's compiler
-    (tests/post_training/unit/maxtext_engine_data_parallel_test.py). One device
+    (tests/unit/base_engine_data_parallel_test.py). One device
     compiles either way, so the check is on whether the region was entered, with
     the untagged run as the control that it is entered at all.
     """

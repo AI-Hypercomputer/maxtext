@@ -1,9 +1,21 @@
-# MaxTextTrainingEngine
+# Training Engine
 
-`MaxTextTrainingEngine` (`maxtext_engine.py`) is a trainer that its caller drives one micro-batch at
-a time. Tunix's RL trainer uses it to train MaxText models. This page shows how to run it, how an
-optimizer step flows through the engine, which config keys it supports, how to read its
-ahead-of-time memory report, and how it is tested.
+The `training_engine` package provides a compiled micro-batch training engine shared by pre-training
+and post-training (RL):
+
+- `BaseTrainingEngine` (`base_engine.py`): core compiled step execution (`fwd_bwd`, `accumulate`,
+  `update`, `eval_step`, `fwd_only`), gradient accumulation, sharding/Zero-1, optimizer host offload,
+  and checkpointing.
+- `PreTrainingEngine` (`pretrain_engine.py`): pre-training subclass of `BaseTrainingEngine` with no
+  `tunix`, `vllm`, or Raiden dependencies.
+- `RLTrainingEngine` (`rl_engine.py`, aliased as `MaxTextTrainingEngine` in `maxtext_engine.py`):
+  RL subclass of `BaseTrainingEngine` conforming to Tunix's `AbstractTrainer`, owning
+  `TunixMaxTextAdapter`, buffered metrics, micro-step profiling, and rollout weight sync.
+- `AbstractMaxTextEngine` (`maxtext_engine_compile.py`): ahead-of-time (XAOT) compilation from
+  shapes without allocating arrays.
+
+This page shows how to run the engine, how an optimizer step flows through it, which config keys it
+supports, how to read its ahead-of-time memory report, and how it is tested.
 
 ## How to run
 
@@ -69,17 +81,27 @@ python3 -m maxtext.training_engine.maxtext_engine_compile src/maxtext/configs/ba
 
 ### Running the tests
 
+Core engine tests run on CPU without Tunix:
+
 ```bash
-JAX_PLATFORMS=cpu python3 -m pytest tests/post_training/unit/maxtext_engine_*test.py \
+JAX_PLATFORMS=cpu python3 -m pytest \
+  tests/unit/pretrain_engine_test.py \
+  tests/unit/base_engine_frozen_grad_test.py \
+  tests/unit/base_engine_data_parallel_test.py
+```
+
+RL and full post-training engine tests also run on CPU and need Tunix importable (installed or on
+`PYTHONPATH`). Some start a child process with 4 or 8 CPU devices:
+
+```bash
+JAX_PLATFORMS=cpu python3 -m pytest \
+  tests/post_training/unit/maxtext_engine_*test.py \
   tests/post_training/unit/rl_engine_*test.py \
   tests/post_training/integration/maxtext_engine_parity_test.py \
   tests/post_training/integration/rl_engine_e2e_test.py \
   tests/post_training/unit/prepare_weight_sync_test.py \
   tests/post_training/unit/router_replay_engine_test.py
 ```
-
-The tests run on CPU and need Tunix importable (installed or on `PYTHONPATH`). Some start a child
-process with 4 or 8 CPU devices.
 
 ## Running fast on TPU
 
@@ -147,7 +169,8 @@ collectives themselves are on the `Async XLA Ops` line.
 
 | caller | class | notes |
 |---|---|---|
-| Tunix RL trainer | `MaxTextTrainingEngine` | `create_maxtext_engine` binds `logical_axis_rules`; `TrainerWorker` runs steps under `with mesh:` only |
+| Pre-training / `m3` callers | `PreTrainingEngine` | `BaseTrainingEngine` subclass with no `tunix`/`vllm`/Raiden dependencies |
+| Tunix RL trainer | `RLTrainingEngine` (`MaxTextTrainingEngine`) | `create_maxtext_engine` binds `logical_axis_rules`; `TrainerWorker` runs steps under `with mesh:` only |
 | `experimental/maxtext_engine/train.py` | `MaxTextTrainingEngine` | standalone script; constructs the engine with no outer `logical_axis_rules` |
 | `maxtext_engine_compile.py` | `AbstractMaxTextEngine` | ahead-of-time compilation from shapes; allocates no arrays |
 
@@ -232,13 +255,16 @@ an estimate, and compare configurations with each other.
 
 ## Tests
 
-The engine's unit tests are in `tests/post_training/unit/` and run on CPU (integration tests live in
-`tests/post_training/integration/`); they require Tunix.
+Core engine tests live in `tests/unit/` and run on CPU without Tunix. RL and post-training engine
+tests live in `tests/post_training/unit/` (and integration tests in
+`tests/post_training/integration/`) and require Tunix.
 
 | test | covers |
 |---|---|
-| `maxtext_engine_test.py` | optimizer offload placement, numerics and restore; gradient dtypes; sharding rules during model build and eval; step guards; Zero-1 |
+| `tests/unit/pretrain_engine_test.py` | `PreTrainingEngine` / `BaseTrainingEngine.from_configs` construction, step execution, and isolation from RL imports |
+| `tests/unit/base_engine_frozen_grad_test.py` | `trainable_parameters_mask`: `fwd_bwd` has no weight-gradient matmul for a frozen kernel and returns zero for it, while the other gradients, the gradient norms and the trained weights stay bitwise those of computing it, under fsdp and under the deferred all-reduce; a stop on a trainable kernel is caught |
+| `tests/unit/base_engine_data_parallel_test.py` | data parallelism, Zero-1, `fwd_only`, and `cast_grads_after_all_reduce` (deferred cast leaving all-reduced gradients uncast until accumulation) |
+| `tests/post_training/unit/maxtext_engine_test.py` | optimizer offload placement, numerics and restore; gradient dtypes; sharding rules during model build and eval; step guards; Zero-1; Tunix `AbstractTrainer` contract |
 | `tests/post_training/integration/maxtext_engine_parity_test.py` | numeric parity between `MaxTextTrainingEngine` and `pre_train/train.py`, including MoE load-balancing loss under gradient accumulation; the standalone script end to end; the Tunix path through Tunix's own builders and `TrainerWorker.per_token_logps` |
-| `maxtext_engine_frozen_grad_test.py` | `trainable_parameters_mask`: `fwd_bwd` has no weight-gradient matmul for a frozen kernel and returns zero for it, while the other gradients, the gradient norms and the trained weights stay bitwise those of computing it, under fsdp and under the deferred all-reduce; a stop on a trainable kernel is caught |
-| `prepare_weight_sync_test.py` | Raiden weight sync buffer purging and step metadata |
-| `maxtext_engine_{data_parallel,xaot}_test.py`, `rl_engine_{packing,profiling}_test.py`, `router_replay_engine_test.py` | data parallelism and `cast_grads_after_all_reduce` (deferred cast leaving all-reduced gradients uncast until accumulation), ahead-of-time compilation (including Qwen3.5 compile parity with the live engine), memory report against real XLA compiles (including optimizer offload), sequence packing, profiling, router replay |
+| `tests/post_training/unit/prepare_weight_sync_test.py` | Raiden weight sync buffer purging and step metadata |
+| `tests/post_training/unit/maxtext_engine_xaot_test.py`, `rl_engine_{packing,profiling}_test.py`, `router_replay_engine_test.py` | ahead-of-time compilation (including Qwen3.5 compile parity with the live engine and GRPO XAOT), memory report against real XLA compiles (including optimizer offload), sequence packing, profiling, router replay |

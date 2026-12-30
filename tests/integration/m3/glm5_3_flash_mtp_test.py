@@ -21,7 +21,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 import contextlib
 import gc
-import importlib.util
 import json
 import math
 import os
@@ -57,11 +56,6 @@ except ImportError:
   if "TEST_SRCDIR" in os.environ:
     raise
   HAS_TORCH = False
-
-try:
-  HAS_TUNIX = "TEST_SRCDIR" in os.environ or importlib.util.find_spec("tunix") is not None
-except (ImportError, ValueError):
-  HAS_TUNIX = False
 
 pytestmark = [
     pytest.mark.integration_test,
@@ -907,41 +901,40 @@ class Glm5MtpTest(parameterized.TestCase):
       np.testing.assert_allclose(np.asarray(g1), np.asarray(g2), rtol=1e-4, atol=1e-4)
 
     # 3. Engine integration with glm5_engine_loss_fn
-    if HAS_TUNIX:
-      batch = {
-          "inputs": tokens,
-          "targets": target_tokens,
-          "targets_segmentation": target_mask,
-      }
-      metric_train, aux_train = glm5_train.glm5_engine_loss_fn(model, cfg, batch, None, None, is_train=True)
-      expected_total_train, _ = modeling_glm5_3_flash.glm5_loss_fn(
-          model,
-          inputs=tokens,
-          targets=target_tokens,
-          targets_segmentation=target_mask,
-          is_train=True,
-      )
-      metric_eval, aux_eval = glm5_train.glm5_engine_loss_fn(model, cfg, batch, None, None, is_train=False)
-      train_loss_val = float(metric_train.unreduced_sum / metric_train.denominator)
-      eval_loss_val = float(metric_eval.unreduced_sum / metric_eval.denominator)
-      np.testing.assert_allclose(
-          train_loss_val,
-          float(expected_total_train),
-          rtol=1e-6,
-          atol=1e-6,
-      )
-      np.testing.assert_allclose(
-          eval_loss_val,
-          float(aux_eval["ce_loss"] + cfg.router_aux_loss_coef * aux_eval["moe_lb_loss"]),
-          rtol=1e-6,
-          atol=1e-6,
-      )
-      self.assertGreater(float(aux_train["mtp_loss"]), 0.0)
-      self.assertGreater(float(aux_train["moe_lb_loss"]), 0.0)
+    batch = {
+        "inputs": tokens,
+        "targets": target_tokens,
+        "targets_segmentation": target_mask,
+    }
+    metric_train, aux_train = glm5_train.glm5_engine_loss_fn(model, cfg, batch, None, None, is_train=True)
+    expected_total_train, _ = modeling_glm5_3_flash.glm5_loss_fn(
+        model,
+        inputs=tokens,
+        targets=target_tokens,
+        targets_segmentation=target_mask,
+        is_train=True,
+    )
+    metric_eval, aux_eval = glm5_train.glm5_engine_loss_fn(model, cfg, batch, None, None, is_train=False)
+    train_loss_val = float(metric_train.unreduced_sum / metric_train.denominator)
+    eval_loss_val = float(metric_eval.unreduced_sum / metric_eval.denominator)
+    np.testing.assert_allclose(
+        train_loss_val,
+        float(expected_total_train),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        eval_loss_val,
+        float(aux_eval["ce_loss"] + cfg.router_aux_loss_coef * aux_eval["moe_lb_loss"]),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    self.assertGreater(float(aux_train["mtp_loss"]), 0.0)
+    self.assertGreater(float(aux_train["moe_lb_loss"]), 0.0)
 
-      # is_train=False gates out MTP loss (mtp_loss == 0.0)
-      self.assertEqual(float(aux_eval["mtp_loss"]), 0.0)
-      self.assertEqual(float(aux_eval["mtp_moe_lb_loss"]), 0.0)
+    # is_train=False gates out MTP loss (mtp_loss == 0.0)
+    self.assertEqual(float(aux_eval["mtp_loss"]), 0.0)
+    self.assertEqual(float(aux_eval["mtp_moe_lb_loss"]), 0.0)
 
   def test_real_weight_layer_45_mtp(self):
     """Test 7: Loads real Layer-45 weights and verifies next-next-token prediction accuracy."""
