@@ -664,6 +664,263 @@ class RoutingTokenMaskTest(unittest.TestCase):
     self.assertIn("no decoder_segment_ids", warning.call_args.args[0])
 
 
+class ContextParallelLoadBalanceLossTest(parameterized.TestCase):
+  """Verifies sparse-path Switch load-balance loss & router gradient invariance under CP / TSP / cp-as-ep / tp-as-ep."""
+
+  def _extract_gate_grad(self, grads):
+    gate = [v for k, v in jax.tree_util.tree_leaves_with_path(grads) if "gate" in jax.tree_util.keystr(k)][0]
+    return np.asarray(getattr(gate, "value", gate))
+
+  def test_seq_axis_names_extracts_sequence_dim_only(self):
+    # pylint: disable=protected-access
+    self.assertIsNone(moe._seq_axis_names(None))
+    self.assertIsNone(moe._seq_axis_names(P("fsdp", None, None)))
+    self.assertEqual(moe._seq_axis_names(P("fsdp", "context", None)), ("context",))
+    self.assertEqual(moe._seq_axis_names(P("expert", "tensor", None)), ("tensor",))
+    self.assertEqual(
+        moe._seq_axis_names(P(("data", "fsdp"), ("tensor_sequence", "context", "tensor"), None)),
+        ("tensor_sequence", "context", "tensor"),
+    )
+
+  def _run_case(self, x, token_mask, params, rng_model, tag, **overrides):
+    """Runs one RoutedMoE configuration and returns (params, lb_loss, gate_grad)."""
+    kw = {
+        "skip_jax_distributed_system": True,
+        "load_balance_loss_weight": 0.1,
+        "ici_fsdp_parallelism": 1,
+    }
+    kw.update(overrides)
+    cfg = _mixtral_config(tag, **kw)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    model = linen_wrappers.to_linen(
+        moe.RoutedMoE,
+        name="MoeBlock",
+        config=cfg,
+        num_experts=cfg.num_experts,
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        mesh=mesh,
+        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        kernel_axes=("embed", "mlp"),
+        intermediate_dim=cfg.moe_mlp_dim,
+        dtype=cfg.dtype,
+    )
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      if params is None:
+        params = linen_wrappers.init_variables(model, {"params": rng_model, "dropout": rng_model})["params"]
+        params = jax.tree_util.tree_map(np.asarray, params)
+      case_params = jax.tree_util.tree_map(jnp.asarray, params)
+
+      def _loss_fn(pp):
+        out, lb, _ = model.apply({"params": pp}, x, token_mask=token_mask)
+        return lb, out
+
+      (lb, _), grads = jax.jit(jax.value_and_grad(_loss_fn, has_aux=True))(case_params)
+    return params, float(lb), self._extract_gate_grad(grads)
+
+  @parameterized.named_parameters(
+      {"testcase_name": "unmasked", "use_mask": False},
+      {"testcase_name": "masked_partial_and_empty_seqs", "use_mask": True},
+  )
+  def test_sparse_load_balance_loss_matches_dense_under_sequence_parallelism(self, use_mask):
+    n_dev = jax.device_count()
+    if n_dev < 2:
+      self.skipTest("Requires at least 2 devices for context/tensor_sequence parallelism.")
+
+    rng_model, rng_in = jax.random.split(jax.random.PRNGKey(11))
+    batch = 2 * n_dev
+    x = jax.random.normal(rng_in, (batch, _SEQ_LEN, 32), jnp.float32)
+
+    token_mask = None
+    if use_mask:
+      mask_np = np.ones((batch, _SEQ_LEN), dtype=bool)
+      mask_np[0, 3:] = False  # valid tokens only in first sequence shard
+      mask_np[1, 10:] = False  # spans multiple sequence shards
+      mask_np[-2:, :] = False  # fully padded sequences at tail
+      token_mask = jnp.asarray(mask_np)
+
+    params, ref_lb, ref_grad = self._run_case(
+        x, token_mask, None, rng_model, f"cp_lb_ref_m{int(use_mask)}", ici_fsdp_parallelism=n_dev, sparse_matmul=False
+    )
+    cases = [
+        ("cp_sparse", {"ici_context_parallelism": n_dev, "sparse_matmul": True}, True),
+        ("tsp_sparse", {"ici_tensor_sequence_parallelism": n_dev, "sparse_matmul": True}, True),
+    ]
+    if n_dev >= 4 and n_dev % 2 == 0:
+      cases.append(
+          (
+              "fsdp_cp_sparse",
+              {"ici_fsdp_parallelism": 2, "ici_context_parallelism": n_dev // 2, "sparse_matmul": True},
+              use_mask,
+          )
+      )
+
+    for label, overrides, check_fwd_lb in cases:
+      with self.subTest(label):
+        _, lb, grad = self._run_case(x, token_mask, params, rng_model, f"{label}_m{int(use_mask)}", **overrides)
+        if check_fwd_lb:
+          self.assertAlmostEqual(lb, ref_lb, places=5)
+        np.testing.assert_allclose(grad, ref_grad, rtol=1e-4, atol=1e-5)
+
+  @parameterized.named_parameters(
+      {"testcase_name": "unmasked", "use_mask": False},
+      {"testcase_name": "masked", "use_mask": True},
+  )
+  def test_cp_as_ep_and_tp_as_ep_roe_match_dense_whole_sequence_loss(self, use_mask):
+    """Under cp-as-ep and tp-as-ep (RA2A & RoE branches), LB loss and router gradient match dense reference."""
+    n_dev = jax.device_count()
+    if n_dev < 4 or n_dev % 2 != 0:
+      self.skipTest("Requires at least 4 (even) devices for 2x2 cp-as-ep / tp-as-ep meshes.")
+
+    rng_model, rng_in = jax.random.split(jax.random.PRNGKey(13))
+    batch = 2 * n_dev
+    x = jax.random.normal(rng_in, (batch, _SEQ_LEN, 32), jnp.float32)
+
+    token_mask = None
+    if use_mask:
+      mask_np = np.ones((batch, _SEQ_LEN), dtype=bool)
+      mask_np[0, 3:] = False  # valid tokens only in first sequence shard
+      mask_np[1, 10:] = False  # spans both sequence shards
+      mask_np[-2:, :] = False  # fully padded sequences at tail
+      token_mask = jnp.asarray(mask_np)
+
+    params, ref_lb, ref_grad = self._run_case(
+        x, token_mask, None, rng_model, f"ep_seq_ref_m{int(use_mask)}", ici_fsdp_parallelism=n_dev, sparse_matmul=False
+    )
+    ep_half = n_dev // 2
+    cases = [
+        (
+            "cp_as_ep_roe_default",
+            {
+                "custom_mesh_and_rule": "cp-as-ep",
+                "ici_context_parallelism": 2,
+                "ici_expert_parallelism": ep_half,
+                "sparse_matmul": True,
+                "use_ring_of_experts": True,
+                "moe_topk_before_ep_all_gather": False,
+            },
+        ),
+        (
+            "cp_as_ep_roe_topk_before_ag",
+            {
+                "custom_mesh_and_rule": "cp-as-ep",
+                "ici_context_parallelism": 2,
+                "ici_expert_parallelism": ep_half,
+                "sparse_matmul": True,
+                "use_ring_of_experts": True,
+                "moe_topk_before_ep_all_gather": True,
+                "moe_roe_packed_routing_gather": False,
+            },
+        ),
+        (
+            "cp_as_ep_roe_packed_gather",
+            {
+                "custom_mesh_and_rule": "cp-as-ep",
+                "ici_context_parallelism": 2,
+                "ici_expert_parallelism": ep_half,
+                "sparse_matmul": True,
+                "use_ring_of_experts": True,
+                "moe_topk_before_ep_all_gather": True,
+                "moe_roe_packed_routing_gather": True,
+            },
+        ),
+        (
+            "tp_as_ep_roe_default",
+            {
+                "custom_mesh_and_rule": "tp-as-ep",
+                "ici_tensor_parallelism": 2,
+                "ici_expert_parallelism": ep_half,
+                "sparse_matmul": True,
+                "use_ring_of_experts": True,
+                "moe_topk_before_ep_all_gather": False,
+            },
+        ),
+        (
+            "tp_as_ep_roe_topk_before_ag",
+            {
+                "custom_mesh_and_rule": "tp-as-ep",
+                "ici_tensor_parallelism": 2,
+                "ici_expert_parallelism": ep_half,
+                "sparse_matmul": True,
+                "use_ring_of_experts": True,
+                "moe_topk_before_ep_all_gather": True,
+                "moe_roe_packed_routing_gather": False,
+            },
+        ),
+        (
+            "tp_as_ep_roe_packed_gather",
+            {
+                "custom_mesh_and_rule": "tp-as-ep",
+                "ici_tensor_parallelism": 2,
+                "ici_expert_parallelism": ep_half,
+                "sparse_matmul": True,
+                "use_ring_of_experts": True,
+                "moe_topk_before_ep_all_gather": True,
+                "moe_roe_packed_routing_gather": True,
+            },
+        ),
+    ]
+
+    for label, overrides in cases:
+      with self.subTest(label):
+        _, lb, grad = self._run_case(x, token_mask, params, rng_model, f"{label}_m{int(use_mask)}", **overrides)
+        self.assertAlmostEqual(lb, ref_lb, places=5)
+        np.testing.assert_allclose(grad, ref_grad, rtol=1e-4, atol=1e-5)
+
+  def test_tp_as_ep_ra2a_seq_axis_shard_map_parity(self):
+    """Exercises the RA2A tp-as-ep `seq_axis_names=('tensor',)` path directly inside shard_map."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires at least 4 devices for (expert=2, tensor=2) mesh.")
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("expert", "tensor"))
+    router = _router_stub(num_experts=4, num_experts_per_tok=2)
+    logits = jax.random.normal(jax.random.PRNGKey(19), (4, _SEQ_LEN, 4), jnp.float32)
+    probs = jax.nn.softmax(logits, axis=-1)
+    _, top_k = jax.lax.top_k(logits, 2)
+    mask = jnp.array(
+        [
+            [True] * 3 + [False] * (_SEQ_LEN - 3),
+            [True] * 10 + [False] * (_SEQ_LEN - 10),
+            [True] * _SEQ_LEN,
+            [False] * _SEQ_LEN,
+        ]
+    )
+    pspec = P("expert", "tensor", None)
+    seq_axes = moe._seq_axis_names(pspec)  # pylint: disable=protected-access
+    self.assertEqual(seq_axes, ("tensor",))
+    batch_axes = moe._filter_axis_names(moe._batch_axis_names(pspec), seq_axes)  # pylint: disable=protected-access
+    self.assertEqual(batch_axes, ("expert",))
+
+    def _check_case(tm):
+      ref_loss, ref_grad = jax.value_and_grad(lambda p: moe.RoutedMoE.load_balance_loss(router, top_k, p, token_mask=tm))(
+          probs
+      )
+
+      @functools.partial(
+          jax.shard_map,
+          mesh=mesh,
+          in_specs=(pspec, pspec, None if tm is None else P("expert", "tensor")),
+          out_specs=P(),
+          check_vma=False,
+      )
+      def _sharded(tk_loc, p_loc, m_loc):
+        return moe.RoutedMoE.load_balance_loss(
+            router,
+            tk_loc,
+            p_loc,
+            token_mask=m_loc,
+            reduce_axis_names=batch_axes if m_loc is not None else None,
+            seq_axis_names=seq_axes,
+        )
+
+      got_loss, got_grad = jax.jit(jax.value_and_grad(lambda p: _sharded(top_k, p, tm)))(probs)
+      if tm is not None:
+        self.assertAlmostEqual(float(got_loss), float(ref_loss), places=6)
+      np.testing.assert_allclose(np.asarray(got_grad), np.asarray(ref_grad), rtol=1e-5, atol=1e-6)
+
+    for tm in (None, mask):
+      with self.subTest(masked=tm is not None):
+        _check_case(tm)
+
+
 if __name__ == "__main__":
   # `python moe_padding_test.py [TestClass[.test_name] ...]`: TailPaddingCpuMeshTest reruns TailPaddingTest's cases
   # this way with several forced CPU devices and looks for the marker.

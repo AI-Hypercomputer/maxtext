@@ -1184,23 +1184,35 @@ def unpack_routing(packed: jax.Array, weights_dtype, ids_dtype) -> tuple[jax.Arr
   return packed[..., :k].astype(weights_dtype), packed[..., k:].astype(ids_dtype)
 
 
-def masked_sequence_mean(values: jax.Array, token_mask: jax.Array | None = None) -> jax.Array:
+def masked_sequence_mean(
+    values: jax.Array,
+    token_mask: jax.Array | None = None,
+    seq_axis_names: str | Sequence[str] | None = None,
+) -> jax.Array:
   """Mean of `values` (batch, sequence, ...) over the sequence axis, restricted to the tokens `token_mask` keeps.
 
-  With `token_mask=None` this is `jnp.mean(values, axis=1)`. Otherwise `token_mask` is (batch, sequence) bool and
-  the mean of each sequence is taken over its True tokens only; a sequence with no True token yields 0 (not NaN).
-  Used for the per-sequence statistics of the load-balance loss when the batch holds padding rows.
+  With `token_mask=None` and `seq_axis_names=None` this is `jnp.mean(values, axis=1)`. Otherwise `token_mask` is
+  (batch, sequence) bool and the mean of each sequence is taken over its True tokens only; a sequence with no True
+  token yields 0 (not NaN). When `seq_axis_names` is given (inside a `shard_map` whose sequence dim is sharded over
+  context or tensor_sequence axes), the per-sequence sums and token counts are reduced across `seq_axis_names`
+  before dividing so every sequence shard holds the whole-sequence mean.
   """
   if token_mask is None:
-    return jnp.mean(values, axis=1)
+    if not seq_axis_names:
+      return jnp.mean(values, axis=1)
+    out_dtype = values.dtype if jnp.issubdtype(values.dtype, jnp.floating) else jnp.float32
+    local_mean = jnp.mean(values, axis=1, dtype=jnp.float32)
+    return jax.lax.pmean(local_mean, seq_axis_names).astype(out_dtype)
   # Same numerics as jnp.mean: accumulate and divide in float32, then return jnp.mean's dtype (float32 for integer
   # inputs, else the input dtype), so an all-True mask reproduces jnp.mean bit for bit.
   out_dtype = values.dtype if jnp.issubdtype(values.dtype, jnp.floating) else jnp.float32
   trailing_axes = (1,) * (values.ndim - 2)
   keep = token_mask.reshape(token_mask.shape + trailing_axes)
   valid_tokens = jnp.sum(token_mask, axis=1, dtype=jnp.float32)
-  denominator = jnp.maximum(valid_tokens, 1.0).reshape(valid_tokens.shape + trailing_axes)
   total = jnp.sum(jnp.where(keep, values, 0).astype(jnp.float32), axis=1)
+  if seq_axis_names:
+    total, valid_tokens = jax.lax.psum((total, valid_tokens), seq_axis_names)
+  denominator = jnp.maximum(valid_tokens, 1.0).reshape(valid_tokens.shape + trailing_axes)
   return (total / denominator).astype(out_dtype)
 
 
@@ -1243,32 +1255,122 @@ def max_expert_shard_load_ratio(group_sizes, num_expert_shards, balanced_load):
   return jnp.max(shard_loads).astype(jnp.float32) / balanced_load
 
 
-def _batch_axis_names(pspec) -> tuple[str, ...] | None:
-  """Returns the mesh axes the (batch, sequence) dims are partitioned over."""
+_ALLOWED_BATCH_AXES = frozenset(
+    {
+        "data",
+        "stage",
+        "fsdp",
+        "fsdp_transpose",
+        "expert",
+        "context",
+        "context_usp_ulysses",
+        "context_autoregressive",
+        "tensor_sequence",
+    }
+)
+
+# Under tp-as-ep, `activation_norm_length_routed` also shards the sequence dim over `tensor`.
+_ALLOWED_SEQ_AXES = _ALLOWED_BATCH_AXES | {"tensor"}
+
+
+def _pspec_axis_names(pspec, dims: tuple[int, ...], allowed_axes: frozenset[str]) -> tuple[str, ...] | None:
+  """Returns the allowed mesh axes the requested dims of `pspec` are partitioned over."""
   if not pspec:
     return None
   # 'stage' shards the batch only where it acts as data parallelism (the layers outside the pipeline); inside
   # the pipeline it is the vmapped stage axis and never appears in these per-stage partition specs.
-  allowed_batch_axes = frozenset(
-      {
-          "data",
-          "stage",
-          "fsdp",
-          "fsdp_transpose",
-          "expert",
-          "context",
-          "context_usp_ulysses",
-          "context_autoregressive",
-          "tensor_sequence",
-      }
-  )
   axes = []
-  for dim in pspec[:2]:
+  for idx in dims:
+    if idx >= len(pspec):
+      continue
+    dim = pspec[idx]
     items = (dim,) if isinstance(dim, str) else (dim or ())
     for ax in items:
-      if ax in allowed_batch_axes and ax not in axes:
+      if ax in allowed_axes and ax not in axes:
         axes.append(ax)
   return tuple(axes) or None
+
+
+def _batch_axis_names(pspec) -> tuple[str, ...] | None:
+  """Returns the mesh axes the (batch, sequence) dims are partitioned over."""
+  return _pspec_axis_names(pspec, dims=(0, 1), allowed_axes=_ALLOWED_BATCH_AXES)
+
+
+def _seq_axis_names(pspec) -> tuple[str, ...] | None:
+  """Returns the mesh axes the sequence dim (axis 1) is partitioned over."""
+  return _pspec_axis_names(pspec, dims=(1,), allowed_axes=_ALLOWED_SEQ_AXES)
+
+
+def _unflatten_ep_seq_axes(
+    arr: jax.Array,
+    ep_axis_layout: tuple[tuple[int, bool], ...],
+) -> jax.Array:
+  """Moves sequence axes gathered onto axis 0 by `_ep_all_gather(..., tiled=True)` back onto axis 1.
+
+  Under rules where an EP axis also shards the sequence dim (e.g. `cp-as-ep` with `context`, or
+  `tp-as-ep` with `tensor`), `_ep_all_gather` tiles `ep_axes` major-to-minor onto axis 0 as
+  `(d_0 * d_1 * ... * B_local, S_local, ...)`. Unflattening axis 0 and moving the sequence EP axes
+  before `S_local` reconstructs `(ep_batch * B_local, ep_seq * S_local, ...)` with zero communication.
+  """
+  ep_sizes = tuple(size for size, _ in ep_axis_layout)
+  num_ep = math.prod(ep_sizes)
+  b_local = arr.shape[0] // num_ep
+  s_local = arr.shape[1]
+  trailing = arr.shape[2:]
+  n_ep_dims = len(ep_sizes)
+  reshaped = arr.reshape(*ep_sizes, b_local, s_local, *trailing)
+  batch_dims = [i for i, (_, is_seq) in enumerate(ep_axis_layout) if not is_seq] + [n_ep_dims]
+  seq_dims = [i for i, (_, is_seq) in enumerate(ep_axis_layout) if is_seq] + [n_ep_dims + 1]
+  trailing_dims = list(range(n_ep_dims + 2, reshaped.ndim))
+  transposed = jnp.transpose(reshaped, tuple(batch_dims + seq_dims + trailing_dims))
+  new_batch = math.prod(ep_sizes[i] for i, (_, is_seq) in enumerate(ep_axis_layout) if not is_seq) * b_local
+  new_seq = math.prod(ep_sizes[i] for i, (_, is_seq) in enumerate(ep_axis_layout) if is_seq) * s_local
+  return transposed.reshape(new_batch, new_seq, *trailing)
+
+
+def _combine_ep_seq_density_prob(
+    density_prob: jax.Array,
+    ep_axis_layout: tuple[tuple[int, bool], ...],
+    token_mask: jax.Array | None = None,
+    seq_axis_names: str | Sequence[str] | None = None,
+) -> jax.Array:
+  """Combines per-EP-sequence-chunk `density_prob` into whole-sequence means.
+
+  `density_prob` arrives with shape `(num_ep * B_local, E)` after `_ep_all_gather`, where each
+  `ep_seq` slice holds that chunk's mean router probabilities (masked by `token_mask` if present).
+  Combines the `ep_seq` slices locally (weighted by each chunk's valid token count when masked)
+  and reduces over any remaining non-EP `seq_axis_names`.
+  """
+  ep_sizes = tuple(size for size, _ in ep_axis_layout)
+  num_ep = math.prod(ep_sizes)
+  b_local = density_prob.shape[0] // num_ep
+  num_experts = density_prob.shape[1]
+  n_ep_dims = len(ep_sizes)
+  batch_dims = [i for i, (_, is_seq) in enumerate(ep_axis_layout) if not is_seq] + [n_ep_dims]
+  seq_dims = [i for i, (_, is_seq) in enumerate(ep_axis_layout) if is_seq]
+  new_batch = math.prod(ep_sizes[i] for i, (_, is_seq) in enumerate(ep_axis_layout) if not is_seq) * b_local
+  ep_seq_size = math.prod(ep_sizes[i] for i in seq_dims)
+
+  out_dtype = density_prob.dtype
+  dp = density_prob.reshape(*ep_sizes, b_local, num_experts)
+  dp = jnp.transpose(dp, tuple(batch_dims + seq_dims + [n_ep_dims + 1]))
+  dp = dp.reshape(new_batch, ep_seq_size, num_experts).astype(jnp.float32)
+
+  if token_mask is None:
+    combined = jnp.mean(dp, axis=1)
+    if seq_axis_names:
+      combined = jax.lax.pmean(combined, seq_axis_names)
+    return combined.astype(out_dtype)
+
+  tm = token_mask.reshape(*ep_sizes, b_local, token_mask.shape[1])
+  tm = jnp.transpose(tm, tuple(batch_dims + seq_dims + [n_ep_dims + 1]))
+  tm = tm.reshape(new_batch, ep_seq_size, token_mask.shape[1])
+  chunk_valid = jnp.sum(tm, axis=2, dtype=jnp.float32)  # (new_batch, ep_seq_size)
+  total = jnp.sum(dp * chunk_valid[..., None], axis=1)  # (new_batch, num_experts)
+  valid_tokens = jnp.sum(chunk_valid, axis=1)  # (new_batch,)
+  if seq_axis_names:
+    total, valid_tokens = jax.lax.psum((total, valid_tokens), seq_axis_names)
+  return (total / jnp.maximum(valid_tokens, 1.0)[..., None]).astype(out_dtype)
 
 
 def _filter_axis_names(
@@ -4738,6 +4840,8 @@ class RoutedMoE(nnx.Module):
       pre_bias_logits: jax.Array | None = None,
       *,
       mesh_axis_names: tuple[str, ...] | None = None,
+      seq_axis_names: tuple[str, ...] | None = None,
+      ep_seq_axis_layout: tuple[tuple[int, bool], ...] | None = None,
       compute_lb_loss: bool = True,
       return_expert_counts: bool = False,
       defer_reductions: bool = False,
@@ -4748,40 +4852,63 @@ class RoutedMoE(nnx.Module):
     """Computes Switch load-balance loss and routed-bias updates/counts from local routing assignments."""
     lb_loss = None
     if compute_lb_loss and self.config.load_balance_loss_weight > 0.0 and not self.is_hash_routing:
-      # Inside shard_map, when a token_mask is present, the masked loss reduces its sum and valid-sequence count
-      # over the batch mesh axes (`mesh_axis_names`) to form a global mean. Without a mask the loss stays local
-      # unless `check_vma=True`, which averages across `mesh_axis_names` so it matches `out_specs[1] = P()`.
-      lb_reduce_axis_names = mesh_axis_names if token_mask is not None else None
-      if precomputed_density_prob is not None:
+      # Sequence axes are reduced inside `load_balance_loss` (or locally reassembled from axis 0 when EP
+      # all-gather tiled a sequence axis such as `cp-as-ep` or `tp-as-ep`) to form whole-sequence density
+      # and probability means before multiplying. Batch-level reductions only span the remaining batch mesh
+      # axes (`lb_batch_axis_names`), counting each nonempty sequence once.
+      lb_batch_axis_names = _filter_axis_names(mesh_axis_names, seq_axis_names)
+      lb_reduce_axis_names = lb_batch_axis_names if token_mask is not None else None
+      lb_selected = selected_experts
+      lb_token_mask = token_mask
+      lb_summed_mask = summed_expert_mask
+      lb_density_prob = precomputed_density_prob
+      if ep_seq_axis_layout is not None:
+        lb_selected = _unflatten_ep_seq_axes(selected_experts, ep_seq_axis_layout)
+        lb_token_mask = None if token_mask is None else _unflatten_ep_seq_axes(token_mask, ep_seq_axis_layout)
+        lb_summed_mask = (
+            None if summed_expert_mask is None else _unflatten_ep_seq_axes(summed_expert_mask, ep_seq_axis_layout)
+        )
+        if precomputed_density_prob is not None:
+          lb_density_prob = _combine_ep_seq_density_prob(
+              precomputed_density_prob,
+              ep_seq_axis_layout,
+              token_mask=token_mask,
+              seq_axis_names=seq_axis_names,
+          )
+      if lb_density_prob is not None:
         lb_loss = self.load_balance_loss(
-            selected_experts,
+            lb_selected,
             None,
-            density_prob=precomputed_density_prob,
-            token_mask=token_mask,
+            density_prob=lb_density_prob,
+            token_mask=lb_token_mask,
             reduce_axis_names=lb_reduce_axis_names,
-            summed_expert_mask=summed_expert_mask,
+            summed_expert_mask=lb_summed_mask,
+            seq_axis_names=seq_axis_names,
         )
       else:
         # Using pre_bias_logits ensures the router bias does not leak into the auxiliary loss gradient.
         probs_logits = pre_bias_logits if pre_bias_logits is not None else gate_logits
         if probs_logits is None:
           raise ValueError("Expected precomputed_density_prob or router logits when computing load-balance loss.")
+        if ep_seq_axis_layout is not None:
+          probs_logits = _unflatten_ep_seq_axes(probs_logits, ep_seq_axis_layout)
         softmax_probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
         lb_loss = self.load_balance_loss(
-            selected_experts,
+            lb_selected,
             softmax_probs,
-            token_mask=token_mask,
+            token_mask=lb_token_mask,
             reduce_axis_names=lb_reduce_axis_names,
-            summed_expert_mask=summed_expert_mask,
+            summed_expert_mask=lb_summed_mask,
+            seq_axis_names=seq_axis_names,
         )
       if (
           lb_loss is not None
           and getattr(self.config, "check_vma", False)
           and not getattr(self.config, "use_ring_of_experts", False)
           and token_mask is None
-          and mesh_axis_names
+          and lb_batch_axis_names
       ):
-        lb_loss = jax.lax.pmean(lb_loss, mesh_axis_names)
+        lb_loss = jax.lax.pmean(lb_loss, lb_batch_axis_names)
 
     if self.should_update_load_balance():
       if defer_reductions:
@@ -4815,6 +4942,8 @@ class RoutedMoE(nnx.Module):
       forced_routed_experts=None,
       force_dropless=False,
       mesh_axis_names=None,
+      seq_axis_names=None,
+      ep_seq_axis_layout=None,
       compute_lb_loss=True,
       return_expert_counts=False,
       defer_reductions=False,
@@ -4913,6 +5042,8 @@ class RoutedMoE(nnx.Module):
         gate_logits,
         pre_bias_logits,
         mesh_axis_names=mesh_axis_names,
+        seq_axis_names=seq_axis_names,
+        ep_seq_axis_layout=ep_seq_axis_layout,
         compute_lb_loss=compute_lb_loss,
         return_expert_counts=return_expert_counts,
         defer_reductions=defer_reductions,
@@ -6638,11 +6769,25 @@ class RoutedMoE(nnx.Module):
             if self.mesh.shape.get(ax, 1) > 1:
               varying_route_axes.add(ax)
     bias_update_axis_names = _batch_axis_names(gate_logits_pspec)
+    seq_axis_names = _seq_axis_names(gate_logits_pspec)
     # In RoE, logits are already all-gathered across self._expert_parallelism_name before
     # routing, so each shard evaluates the full batch and computes identical token counts.
     # Exclude the EP axis so psum doesn't redundantly reduce and scale counts by num_ep
     # for calculate_load_balance_updates().
     roe_bias_axis_names = _filter_axis_names(bias_update_axis_names, self._expert_parallelism_name)
+    roe_seq_axis_names = _filter_axis_names(seq_axis_names, self._expert_parallelism_name)
+    ep_axes_tuple = (
+        (self._expert_parallelism_name,)
+        if isinstance(self._expert_parallelism_name, str)
+        else tuple(self._expert_parallelism_name)
+    )
+    seq_axes_set = set(seq_axis_names or ())
+    if any(ax in seq_axes_set and self.mesh.shape.get(ax, 1) > 1 for ax in ep_axes_tuple):
+      # Sequence axis gathered onto axis 0 by `_ep_all_gather` (e.g. `cp-as-ep`, `tp-as-ep`):
+      # record the EP axis order/sizes so LB loss can unflatten them back onto the sequence dim.
+      roe_ep_seq_layout = tuple((self.mesh.shape.get(ax, 1), ax in seq_axes_set) for ax in ep_axes_tuple)
+    else:
+      roe_ep_seq_layout = None
     # Sigmoid and Sqrt(Softplus) routers use Megatron-LM's seq_aux_loss, computed once on the full sequences after the
     # shard_map (below), so the per-chunk loss inside the ring-of-experts loop is skipped.
     use_megatron_seq_aux_loss = (
@@ -7018,7 +7163,12 @@ class RoutedMoE(nnx.Module):
         if self.config.load_balance_loss_weight > 0.0 and not use_megatron_seq_aux_loss:
           probs_logits = pre_bias_logits if pre_bias_logits is not None else logits
           softmax_probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
-          precomputed_density_prob = _ep_all_gather(masked_sequence_mean(softmax_probs, token_mask))
+          local_density_prob = (
+              masked_sequence_mean(softmax_probs, token_mask, seq_axis_names=roe_seq_axis_names)
+              if roe_seq_axis_names and roe_ep_seq_layout is None
+              else masked_sequence_mean(softmax_probs, token_mask)
+          )
+          precomputed_density_prob = _ep_all_gather(local_density_prob)
         logits, pre_bias_logits, forced_routed_experts = None, None, None
         token_mask = gathered_token_mask
       elif topk_before_all_gather:
@@ -7043,7 +7193,12 @@ class RoutedMoE(nnx.Module):
           # Per-sequence statistic, so gathering it over EP gives the same loss as the full batch.
           probs_logits = pre_bias_logits if pre_bias_logits is not None else logits
           softmax_probs = jax.nn.softmax(probs_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
-          precomputed_density_prob = _ep_all_gather(masked_sequence_mean(softmax_probs, token_mask))
+          local_density_prob = (
+              masked_sequence_mean(softmax_probs, token_mask, seq_axis_names=roe_seq_axis_names)
+              if roe_seq_axis_names and roe_ep_seq_layout is None
+              else masked_sequence_mean(softmax_probs, token_mask)
+          )
+          precomputed_density_prob = _ep_all_gather(local_density_prob)
           if token_mask is not None:
             token_mask = _ep_all_gather(token_mask)
         else:
@@ -7085,6 +7240,8 @@ class RoutedMoE(nnx.Module):
           forced_routed_experts=forced_routed_experts,
           force_dropless=force_dropless,
           mesh_axis_names=roe_bias_axis_names,
+          seq_axis_names=roe_seq_axis_names,
+          ep_seq_axis_layout=roe_ep_seq_layout,
           compute_lb_loss=not use_megatron_seq_aux_loss,
           return_expert_counts=True,
           defer_reductions=defer_small_ars,
@@ -7242,6 +7399,7 @@ class RoutedMoE(nnx.Module):
           forced_routed_experts=forced_routed_experts,
           force_dropless=force_dropless,
           mesh_axis_names=bias_update_axis_names,
+          seq_axis_names=seq_axis_names,
           compute_lb_loss=not use_megatron_seq_aux_loss,
           return_expert_counts=True,
           per_expert_scale=per_expert_scale,
@@ -9900,6 +10058,7 @@ class RoutedMoE(nnx.Module):
           lb_loss, expert_counts = self._compute_lb_loss_and_bias_updates(
               sel_local,
               mesh_axis_names=bias_update_axis_names,
+              seq_axis_names=seq_axis_names,
               compute_lb_loss=not use_megatron_seq_aux_loss,
               return_expert_counts=True,
               defer_reductions=False,
@@ -9967,6 +10126,8 @@ class RoutedMoE(nnx.Module):
               forced_routed_experts=None,
               force_dropless=getattr(self, "force_dropless", False),
               mesh_axis_names=roe_bias_axis_names,
+              seq_axis_names=roe_seq_axis_names,
+              ep_seq_axis_layout=roe_ep_seq_layout,
               compute_lb_loss=not use_megatron_seq_aux_loss,
               return_expert_counts=True,
               defer_reductions=defer_small_ars,
@@ -10493,6 +10654,7 @@ class RoutedMoE(nnx.Module):
       token_mask: jax.Array | None = None,
       reduce_axis_names: str | Sequence[str] | None = None,
       summed_expert_mask: jax.Array | None = None,
+      seq_axis_names: str | Sequence[str] | None = None,
   ) -> jax.Array:
     """Compute the sequence-wise load balance loss.
 
@@ -10526,6 +10688,11 @@ class RoutedMoE(nnx.Module):
         dilute the loss and its gradient. The unmasked branch is unchanged (no reduction, as before).
       summed_expert_mask: Optional precomputed `one_hot(top_k_indices).sum(axis=2)`, (batch, sequence, num_experts),
         so a caller that already has it skips the one_hot here. Computed from `top_k_indices` if None.
+      seq_axis_names: Optional mesh axis name(s) the sequence dim is sharded over inside a `shard_map` (e.g.
+        context, tensor_sequence, or tensor under tp-as-ep). Per-sequence assignment densities, probability
+        means, and masked sequence-validity flags are reduced across `seq_axis_names` before multiplying
+        `density * density_prob` so the sequence-wise loss and its router gradient are invariant to sequence
+        parallelism.
 
     Returns:
       Scalar loss averaged over the (valid) sequences of the batch, already scaled by load_balance_loss_weight.
@@ -10536,19 +10703,31 @@ class RoutedMoE(nnx.Module):
     # Get fraction of tokens dispatched to each expert
     # jnp.mean over axis=1 (sequence length) isolates the token density per sequence.
     # divide by top_k so that sum(density) == 1 across experts (Switch Transformer topk=1)
-    density = jax.lax.stop_gradient(masked_sequence_mean(summed_expert_mask, token_mask) / self.num_experts_per_tok)
+    density_mean = (
+        masked_sequence_mean(summed_expert_mask, token_mask, seq_axis_names=seq_axis_names)
+        if seq_axis_names
+        else masked_sequence_mean(summed_expert_mask, token_mask)
+    )
+    density = jax.lax.stop_gradient(density_mean / self.num_experts_per_tok)
     if _save_packed_routing_maps(self.config):
       density = adc.checkpoint_name(density, MOE_PACKED_ROUTING_MAPS)
     # get fraction of probability allocated to each expert
     # jnp.mean over axis=1 isolates the routing probability per sequence.
     if density_prob is None:
-      density_prob = masked_sequence_mean(logits, token_mask)
+      density_prob = (
+          masked_sequence_mean(logits, token_mask, seq_axis_names=seq_axis_names)
+          if seq_axis_names
+          else masked_sequence_mean(logits, token_mask)
+      )
     # The sequence-wise densities and probabilities are multiplied and then averaged
     # over the batch dimension, scaled by the required constant.
     if token_mask is None:
       batch_mean = jnp.mean(density * density_prob)
     else:
       valid_sequence = jnp.any(token_mask, axis=1)  # (batch,)
+      if seq_axis_names:
+        # A sequence is nonempty if any of its sequence shards holds a real token.
+        valid_sequence = jax.lax.psum(valid_sequence.astype(jnp.int32), seq_axis_names) > 0
       per_sequence = jnp.where(valid_sequence[:, None], density * density_prob, 0)
       loss_sum = jnp.sum(per_sequence)
       num_valid_sequences = jnp.sum(valid_sequence, dtype=jnp.int32)
