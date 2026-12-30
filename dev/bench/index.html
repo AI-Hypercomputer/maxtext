@@ -1494,18 +1494,22 @@
           if (alertRef != null && alertRef > maxV) maxV = alertRef;
           if (medianRef != null && medianRef < minV) minV = medianRef;
 
-          let yMin = yScaleMode === 'zero' ? 0 : Math.max(0, minV - (maxV - minV || maxV * 0.1 || 1) * 0.18);
-          let yMax = maxV + (maxV - yMin || maxV * 0.1 || 1) * 0.12;
-          if (yMax <= yMin) yMax = yMin + 1;
+          const padFloor = unit === 'sec' && maxV < 1 ? 0.01 : 1;
+          let yMin = yScaleMode === 'zero' ? 0 : Math.max(0, minV - (maxV - minV || maxV * 0.1 || padFloor) * 0.18);
+          let yMax = maxV + (maxV - yMin || maxV * 0.1 || padFloor) * 0.12;
+          if (yMax <= yMin) yMax = yMin + padFloor;
 
-          // Pick clean, unit-consistent Y-axis ticks (all minutes when >= 10m, else clean seconds or integer counts)
+          // Pick clean, unit-consistent Y-axis ticks (minutes when >= 10m, sub-second steps when < 5s, else seconds/counts)
           const useMinUnit = unit === 'sec' && yMax >= 600;
+          const useSubSec = unit === 'sec' && yMax < 5;
           const tickScale = useMinUnit ? 60 : 1;
           const rawSpan = (yMax - yMin) / tickScale;
-          const niceSteps = [1, 2, 5, 10, 15, 20, 25, 30, 50, 60, 100, 150, 200, 250, 500, 1000];
+          const niceSteps = useSubSec
+            ? [0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5, 1, 2]
+            : [1, 2, 5, 10, 15, 20, 25, 30, 50, 60, 100, 150, 200, 250, 500, 1000];
           const targetStep = rawSpan / 4;
           let stepUnits = niceSteps.find(s => s >= targetStep) || Math.ceil(targetStep / 100) * 100;
-          if (stepUnits <= 0) stepUnits = 1;
+          if (stepUnits <= 0) stepUnits = useSubSec ? 0.01 : 1;
           const stepVal = stepUnits * tickScale;
           yMin = yScaleMode === 'zero' ? 0 : Math.floor(yMin / stepVal) * stepVal;
           yMax = Math.ceil(yMax / stepVal) * stepVal;
@@ -1523,13 +1527,16 @@
 
           // Y gridlines with consistent units
           let gridHtml = '';
+          const subSecDecimals = stepVal < 0.1 ? 2 : 1;
           for (let tv = yMin; tv <= yMax + stepVal * 0.01; tv += stepVal) {
             const ty = yAt(tv);
             const label =
               unit === 'sec'
                 ? useMinUnit
                   ? Math.round(tv / 60) + 'm'
-                  : Math.round(tv) + 's'
+                  : stepVal < 1
+                    ? tv.toFixed(subSecDecimals) + 's'
+                    : Math.round(tv) + 's'
                 : Math.round(tv).toString();
             gridHtml +=
               '<line x1="' +

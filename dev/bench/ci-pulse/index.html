@@ -3528,10 +3528,14 @@ function syncUrlState(){
 async function setRange(){
   TL_ZOOM=null;DEV_ZOOM=null;syncUrlState();
   if(!window.__CI_PULSE_MOCK__&&VIEW_CACHE.meta){
-    const loadedMore=await ensureMonthsForActiveRange(VIEWS_BASE);
-    if(loadedMore){
-      applyModel(adaptViews(VIEW_CACHE.merged),VIEW_CACHE.meta&&VIEW_CACHE.meta.generated_at);
-      showFreshness(VIEW_CACHE.meta);
+    try{
+      const loadedMore=await ensureMonthsForActiveRange(VIEWS_BASE);
+      if(loadedMore){
+        applyModel(adaptViews(VIEW_CACHE.merged),VIEW_CACHE.meta&&VIEW_CACHE.meta.generated_at);
+        showFreshness(VIEW_CACHE.meta);
+      }
+    }catch(err){
+      console.warn('Failed to load additional months for range:',err);
     }
   }
   renderAll();
@@ -3624,17 +3628,20 @@ async function ensureMonthsForActiveRange(base){
   const fEl=document.getElementById('freshness');
   const prevTxt=fEl?fEl.innerHTML:'';
   if(fEl)fEl.textContent=`Loading ${needed.length} month${needed.length===1?'':'s'} of CI data (${needed.join(', ')})…`;
-  await Promise.all(VIEW_GROUPS.map(async group=>{
-    const avail=new Set((meta.groups&&meta.groups[group]&&meta.groups[group].months)||[]);
-    const toFetch=needed.filter(m=>avail.has(m)&&!VIEW_CACHE.byGroupMonth[`${group}|${m}`]);
-    await Promise.all(toFetch.map(async m=>{
-      VIEW_CACHE.byGroupMonth[`${group}|${m}`]=await getJSON(`${base}${group}-${m}.json`);
+  try{
+    await Promise.all(VIEW_GROUPS.map(async group=>{
+      const avail=new Set((meta.groups&&meta.groups[group]&&meta.groups[group].months)||[]);
+      const toFetch=needed.filter(m=>avail.has(m)&&!VIEW_CACHE.byGroupMonth[`${group}|${m}`]);
+      await Promise.all(toFetch.map(async m=>{
+        VIEW_CACHE.byGroupMonth[`${group}|${m}`]=await getJSON(`${base}${group}-${m}.json`);
+      }));
     }));
-  }));
-  needed.forEach(m=>VIEW_CACHE.loadedMonths.add(m));
-  rebuildMergedViews();
-  if(fEl&&prevTxt)fEl.innerHTML=prevTxt;
-  return true;
+    needed.forEach(m=>VIEW_CACHE.loadedMonths.add(m));
+    rebuildMergedViews();
+    return true;
+  }finally{
+    if(fEl&&prevTxt)fEl.innerHTML=prevTxt;
+  }
 }
 
 // meta.json is the index: it says which month files exist for each group, so
@@ -3645,7 +3652,7 @@ async function loadViews(base){
   const meta=await getJSON(base+'meta.json');
   VIEW_CACHE.meta=meta;
   await ensureMonthsForActiveRange(base);
-  const out=VIEW_CACHE.merged;
+  const out=VIEW_CACHE.merged||rebuildMergedViews();
   const insRefMs=Date.parse((meta&&meta.generated_at)||'')||Date.now();
   const insCutoff=insRefMs-14*24*3600*1000;
   const hasRecentJunit=((out.suites&&out.suites.suites)||[]).some(s=>{
@@ -4124,7 +4131,9 @@ function adaptViews(v){
     });
     const uncollectedRuns=Number((v.meta&&v.meta.uncollected_runs)||0);
     if(uncollectedRuns>0||(recentTotal>0&&recentNoToken/recentTotal>=0.5)){
-      junitOutage={recentNoToken,recentTotal,lastCollectedAt,uncollectedRuns};
+      const lastMs=lastCollectedAt?Date.parse(lastCollectedAt):NaN;
+      const recovered=!isNaN(lastMs)&&(refMs-lastMs)<=24*3600*1000;
+      junitOutage={recentNoToken,recentTotal,lastCollectedAt,uncollectedRuns,recovered};
     }
   }
 
@@ -4194,7 +4203,11 @@ function showFreshness(meta){
       parts.push(`${JUNIT_OUTAGE.uncollectedRuns} run(s) uncollected`);
     }
     const since=JUNIT_OUTAGE.lastCollectedAt?` Last successful JUnit collection: <strong>${esc(stamp(JUNIT_OUTAGE.lastCollectedAt))} UTC</strong>.`:'';
-    banner.innerHTML=`<strong>Per-test JUnit collection outage:</strong> ${parts.join(' · ')}.${since} Per-test counts, flaky test rescues, and PR test tables are unavailable until the collector GitHub token is restored.`;
+    if(JUNIT_OUTAGE.recovered){
+      banner.innerHTML=`<strong>Per-test JUnit history partially missing:</strong> ${parts.join(' · ')}.${since} Collection has resumed for recent runs, but older runs in this 14-day window have incomplete per-test data.`;
+    }else{
+      banner.innerHTML=`<strong>Per-test JUnit collection outage:</strong> ${parts.join(' · ')}.${since} Per-test counts, flaky test rescues, and PR test tables are unavailable until the collector GitHub token is restored.`;
+    }
     banner.style.display='block';
   }else{
     banner.style.display='none';
