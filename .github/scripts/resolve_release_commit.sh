@@ -16,6 +16,11 @@
 
 # Resolves RELEASE_SHA, RC_SHA (parent 7-char SHA), and PACKAGE_VERSION for a
 # release tag, validating tag naming, and PyPI availability.
+#
+# publish and force-publish runs must build exactly the maxtext-v* tag that the
+# workflow runs from (GITHUB_REF_TYPE, GITHUB_REF_NAME, and GITHUB_SHA, which
+# the runner sets and workflow env cannot override), because the "release"
+# environment approves deployments by that ref.
 
 set -euo pipefail
 
@@ -25,6 +30,30 @@ case "${MODE}" in
   dry-run|publish|force-publish) ;;
   *) echo "Error: Invalid MODE '${MODE}' (expected dry-run, publish, or force-publish)."; exit 1 ;;
 esac
+# The force-publish reason is free text that release approvers read in the job summary, where it is shown as one line
+# in a double-backtick code span, which GitHub renders literally (no HTML, links, or emphasis). Control characters
+# become spaces, and backtick runs are collapsed so that the reason cannot close the code span.
+FORCE_PUBLISH_REASON="${FORCE_PUBLISH_REASON:-}"
+FORCE_PUBLISH_REASON=$(sed -E 's/`+/`/g' <<< "${FORCE_PUBLISH_REASON//[[:cntrl:]]/ }")
+
+if [[ "${MODE}" != "dry-run" ]]; then
+  if [[ "${GITHUB_REF_TYPE:-}" != "tag" || "${GITHUB_REF_NAME:-}" != maxtext-v* ]]; then
+    echo "Error: ${MODE} must run from a maxtext-v* tag (select it under 'Use workflow from'), not ${GITHUB_REF_TYPE:-ref} '${GITHUB_REF_NAME:-}'."
+    exit 1
+  fi
+  if [[ "${RELEASE_TAG}" != "${GITHUB_REF_NAME}" ]]; then
+    echo "Error: Release tag '${RELEASE_TAG}' does not match the tag this run started from ('${GITHUB_REF_NAME}')."
+    exit 1
+  fi
+  if [[ ! "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Error: GITHUB_SHA '${GITHUB_SHA:-}' is not a 40-character commit SHA."
+    exit 1
+  fi
+fi
+if [[ "${MODE}" == "force-publish" && -z "${FORCE_PUBLISH_REASON//[[:space:]]/}" ]]; then
+  echo "Error: force-publish requires force_publish_reason, which is shown to release approvers."
+  exit 1
+fi
 
 # On real publishes, fetch explicitly from refs/tags/ so branches cannot shadow tags.
 if [[ "${MODE}" != "dry-run" ]]; then
@@ -34,6 +63,14 @@ else
 fi
 
 RELEASE_SHA=$(git rev-parse "FETCH_HEAD^{commit}")
+# Fail if the tag no longer points to the commit this run started from (e.g., it was moved after the run started).
+if [[ "${MODE}" != "dry-run" ]]; then
+  RUN_COMMIT=$(git rev-parse --verify --quiet "${GITHUB_SHA}^{commit}" || true)
+  if [[ "${RELEASE_SHA}" != "${RUN_COMMIT}" ]]; then
+    echo "Error: Tag '${RELEASE_TAG}' points to ${RELEASE_SHA}, but this run started from ${GITHUB_SHA}."
+    exit 1
+  fi
+fi
 RC_FULL_SHA=$(git rev-parse "${RELEASE_SHA}~1")
 RC_SHA="${RC_FULL_SHA:0:7}"
 
@@ -76,3 +113,15 @@ fi
   echo "rc_sha=${RC_SHA}"
   echo "package_version=${PACKAGE_VERSION}"
 } >> "${GITHUB_OUTPUT:-/dev/null}"
+
+# Show release approvers what they are approving before the "release" environment deployment.
+{
+  printf '### MaxText release (%s)\n\n' "${MODE}"
+  printf -- '- Release tag: `%s`\n' "${RELEASE_TAG}"
+  printf -- '- Release commit: `%s`\n' "${RELEASE_SHA}"
+  printf -- '- PyPI version: `%s`\n' "${PACKAGE_VERSION}"
+  printf -- '- RC image tag: `%s`\n' "${RC_SHA}"
+  if [[ "${MODE}" == "force-publish" ]]; then
+    printf -- '- Force-publish reason: `` %s ``\n' "${FORCE_PUBLISH_REASON}"
+  fi
+} >> "${GITHUB_STEP_SUMMARY:-/dev/null}"

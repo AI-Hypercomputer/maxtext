@@ -20,17 +20,20 @@
 name: MaxText Release Pipeline
 
 # Triggers when a new "release" is published in the GitHub UI or when manually triggered via workflow_dispatch.
+# Manual publish and force-publish runs must be started from the maxtext-v* tag being released ("Use workflow from"
+# in the GitHub UI): the "release" environment only accepts deployments from protected maxtext-v* tags.
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'MaxText release tag (e.g., maxtext-v0.2.6), or a release-prep branch/40-char SHA for dry-run.'
-        required: true
+        description: 'MaxText release tag (e.g., maxtext-v0.2.6). Defaults to the ref the workflow runs from; publish and force-publish require it to match that tag, while dry-run also accepts a release-prep branch or 40-char SHA.'
+        required: false
+        default: ''
         type: string
       mode:
-        description: 'Execution mode: dry-run (verify without publishing), publish (certified release), or force-publish (bypass RC verification and skip Docker promotion; publishes PyPI and RTD only).'
+        description: 'Execution mode: dry-run (verify without publishing), publish (certified release), or force-publish (bypass RC verification and skip Docker promotion; publishes PyPI and RTD only). publish and force-publish must run from the maxtext-v* tag.'
         required: false
         default: 'dry-run'
         type: choice
@@ -38,6 +41,11 @@ on:
           - dry-run
           - publish
           - force-publish
+      force_publish_reason:
+        description: 'Required for force-publish: why RC verification is bypassed. It is shown to release approvers in the run summary.'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -63,8 +71,9 @@ jobs:
         id: vars
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name || github.ref_name }}
           MODE: ${{ inputs.mode || 'publish' }}
+          FORCE_PUBLISH_REASON: ${{ inputs.force_publish_reason }}
         run: bash .github/scripts/resolve_release_commit.sh
 
   build_maxtext_package:
