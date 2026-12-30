@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798620380796,
+  "lastUpdate": 1798634721881,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -101595,6 +101595,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.105622,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Thomas Tang",
+            "username": "zhengtang-google",
+            "email": "zhengtang@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "40a6f06ba7c7a9c8c70364ce37dd6a83b3c30278",
+          "message": "Validate shard paths and SafeTensors reads in checkpoint utils.\n\nCheckpoint loaders (`LazyHFLoader`, `load_hf_dict_from_safetensors`, `load_passthrough_hf_weights_by_prefix`, and the vLLM MTP loader) previously applied inconsistent shard-path and SafeTensors header checks, and `mtp.py` carried its own duplicate `_validate_shard_path` helper. Local shard lookups also lacked checks for Hugging Face Hub `blobs/` and v1 shared blob-store layouts, non-regular entries, and bounded index or slice metadata parsing.\n\nAdd shared validation helpers (`validate_relative_shard_path`, `validate_local_shard_path`, and `read_safetensors_index_weight_map`) in checkpoint conversion utils and validate metadata in `read_safetensor_slice`. Shard names must be non-empty relative paths without NUL bytes, backslashes, drive-prefix segments, or `.`, `..`, or empty segments (and must end in `.safetensors` when required). Local checkpoint files must resolve via `os.lstat` to regular files inside the checkpoint directory, directly inside a non-symlink sibling `blobs/` directory of the innermost `models--<repo>/snapshots/<rev>` layout (excluding `.incomplete` entries), or via a two-hop symlink from that `blobs/` directory into a marked `<cache_dir>/blobs/<2-hex>/<64-hex>` Hugging Face Hub v1 shared blob store. File opens use `O_NONBLOCK` (and `O_NOFOLLOW` for resolved local paths), enforce a 100 MiB header/index bound with UTF-8 decoding and `RecursionError` handling, cap tensor rank and dimension size with bounded element-count checks instead of `math.prod`, and omit raw shape and offset lists from `ValueError` messages.\n\nRoute `LazyHFLoader` (caching remote downloads only and resolving local paths inside `_ram_lock` right before opening), `load_hf_dict_from_safetensors`, `load_passthrough_hf_weights_by_prefix`, and `mtp.py` through these helpers, removing `mtp.py`'s duplicate helper and its unused local-path cache write. Note that missing local shards in `LazyHFLoader` now raise `ValueError` rather than `FileNotFoundError`, and non-Hub symlinked shard directories are rejected.\n\nPiperOrigin-RevId: 1054967856",
+          "timestamp": "2026-12-30T04:02:51Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/40a6f06ba7c7a9c8c70364ce37dd6a83b3c30278"
+        },
+        "date": 1798634720802,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 232.17699999999988,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 265.41299999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1696.1670000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 172.09599999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 284.36699999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 190,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2240.4269999999988,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 749,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1477.077,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 405.2520000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 190,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2347.0859999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 798,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.19913,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.20382865791907534,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.105851,
             "unit": "sec"
           }
         ]
