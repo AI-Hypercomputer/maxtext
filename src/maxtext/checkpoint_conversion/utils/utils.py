@@ -29,7 +29,7 @@ import tempfile
 import time
 import json
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, Callable
 from tqdm import tqdm
 import resource
 import numpy as np
@@ -1349,6 +1349,8 @@ _RAW_SAFETENSORS_DTYPES = {
 _MAX_SAFETENSORS_HEADER_BYTES = 100 << 20
 _MAX_SAFETENSORS_RANK = 64
 _MAX_SAFETENSORS_DIM = int(np.iinfo(np.intp).max)
+_SAFETENSORS_NP_FALLBACK_DTYPES = frozenset({"F8_E4M3", "F8_E5M2", "F8_E8M0"})
+_SAFETENSORS_DTYPE_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
 _HF_SHARED_BLOBS_MARKER = ".huggingface-shared-blobs"
 _HF_XET_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -1507,76 +1509,152 @@ def read_safetensors_index_weight_map(
   return weight_map
 
 
+def _short_repr(value: Any, limit: int = 120) -> str:
+  """Returns a bounded representation for header keys or dtype codes in error messages."""
+  if not isinstance(value, str):
+    return f"type={type(value).__name__}"
+  if len(value) <= limit:
+    return repr(value)
+  return f"{value[:limit]!r}...(len={len(value)})"
+
+
+def safetensors_raw_fallback_dtypes(framework: str) -> frozenset[str]:
+  """Returns SafeTensors dtype codes that should use direct reads instead of `safe_open.get_tensor`."""
+  return _SAFETENSORS_NP_FALLBACK_DTYPES if framework in ("np", "flax") else frozenset()
+
+
+def _parse_safetensors_header(sf, file_len: int, ckpt_path: str | os.PathLike[str]) -> tuple[int, dict[str, Any]]:
+  """Reads and validates the bounded JSON header from an open SafeTensors file object."""
+  header_len_bytes = sf.read(8)
+  if len(header_len_bytes) != 8:
+    raise ValueError(f"Truncated SafeTensors header length in {ckpt_path!r}.")
+  header_len = struct.unpack("<Q", header_len_bytes)[0]
+  max_header = min(file_len - 8, _MAX_SAFETENSORS_HEADER_BYTES)
+  if header_len == 0 or header_len > max_header:
+    raise ValueError(f"Invalid SafeTensors header length {header_len} in {ckpt_path!r}.")
+  header_bytes = sf.read(header_len)
+  if len(header_bytes) != header_len:
+    raise ValueError(f"Truncated SafeTensors header in {ckpt_path!r}.")
+  try:
+    header = json.loads(header_bytes.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    raise ValueError(f"Invalid SafeTensors header JSON in {ckpt_path!r}: {exc}") from exc
+  if not isinstance(header, dict):
+    raise ValueError(f"Invalid SafeTensors header in {ckpt_path!r}: root must be an object.")
+  return header_len, header
+
+
+@contextlib.contextmanager
+def _open_safetensors_header(ckpt_path: str | os.PathLike[str], *, follow_symlinks: bool = True):
+  """Opens a regular SafeTensors file non-blockingly and yields `(file_obj, file_len, header_len, header)`."""
+  not_reg_err = f"Checkpoint path {ckpt_path!r} must be a regular file."
+  with _open_regular_file_rb(ckpt_path, not_reg_err, follow_symlinks=follow_symlinks) as (sf, file_len):
+    header_len, header = _parse_safetensors_header(sf, file_len, ckpt_path)
+    yield sf, file_len, header_len, header
+
+
+def _validate_safetensors_shape(shape: Any, key: str, ckpt_path: str | os.PathLike[str]) -> tuple[int, ...]:
+  """Validates a SafeTensors shape list against rank and dimension bounds."""
+  if (
+      not isinstance(shape, list)
+      or len(shape) > _MAX_SAFETENSORS_RANK
+      or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 or d > _MAX_SAFETENSORS_DIM for d in shape)
+  ):
+    shape_desc = f"len={len(shape)}" if isinstance(shape, list) else f"type={type(shape).__name__}"
+    raise ValueError(f"Invalid SafeTensors shape ({shape_desc}) for {key!r} in {ckpt_path!r}.")
+  return tuple(shape)
+
+
+def _read_safetensor_entry(
+    raw_state: tuple[Any, int, int, dict[str, Any]], key: str, ckpt_path: str | os.PathLike[str]
+) -> np.ndarray:
+  """Reads one validated tensor entry from an already-opened SafeTensors header state."""
+  if key == "__metadata__":
+    raise ValueError(f"Key {key!r} is metadata, not a tensor in {ckpt_path}")
+  sf, file_len, header_len, header = raw_state
+  if key not in header:
+    raise KeyError(f"Key {key!r} not found in {ckpt_path}")
+  entry = header[key]
+  if not isinstance(entry, dict):
+    raise ValueError(f"Invalid SafeTensors metadata entry for {_short_repr(key)} in {ckpt_path!r}.")
+  dtype_code = entry.get("dtype")
+  if not isinstance(dtype_code, str) or dtype_code not in _RAW_SAFETENSORS_DTYPES:
+    raise ValueError(f"Unsupported SafeTensors dtype {_short_repr(dtype_code)} for {_short_repr(key)} in {ckpt_path!r}.")
+  np_dtype = np.dtype(_RAW_SAFETENSORS_DTYPES[dtype_code])
+  shape = _validate_safetensors_shape(entry.get("shape"), key, ckpt_path)
+  offsets = entry.get("data_offsets")
+  if (
+      not isinstance(offsets, list)
+      or len(offsets) != 2
+      or any(isinstance(o, bool) or not isinstance(o, int) for o in offsets)
+  ):
+    off_desc = f"len={len(offsets)}" if isinstance(offsets, list) else f"type={type(offsets).__name__}"
+    raise ValueError(f"Invalid SafeTensors data_offsets ({off_desc}) for {key!r} in {ckpt_path!r}.")
+  begin, end = offsets
+  data_len = file_len - (8 + header_len)
+  if begin < 0 or end < begin or end > data_len:
+    raise ValueError(f"Out-of-bounds SafeTensors data_offsets for {key!r} in {ckpt_path!r}.")
+  byte_len = end - begin
+  if byte_len % np_dtype.itemsize != 0:
+    raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
+  expected_elems = byte_len // np_dtype.itemsize
+  if any(d == 0 for d in shape):
+    num_elems = 0
+  else:
+    num_elems = 1
+    for d in shape:
+      if d > expected_elems // num_elems:
+        raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
+      num_elems *= d
+  if num_elems != expected_elems:
+    raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
+  sf.seek(8 + header_len + begin)
+  raw_bytes = sf.read(byte_len)
+  if len(raw_bytes) != byte_len:
+    raise ValueError(f"Truncated SafeTensors tensor payload for {key!r} in {ckpt_path!r}.")
+  return np.frombuffer(raw_bytes, dtype=np_dtype).reshape(shape).copy()
+
+
+def read_safetensors_header_specs(
+    ckpt_path: str | os.PathLike[str],
+    *,
+    follow_symlinks: bool = True,
+    lookup_cached: Callable[[tuple[int, int, int, int, int]], Any] | None = None,
+    allowed_keys: Any = None,
+) -> tuple[Any, tuple[int, int, int, int, int]]:
+  """Reads `{key: (shape, dtype)}` metadata and `(dev, ino, size, mtime_ns, ctime_ns)` without `mmap`."""
+  not_reg_err = f"Checkpoint path {ckpt_path!r} must be a regular file."
+  with _open_regular_file_rb(ckpt_path, not_reg_err, follow_symlinks=follow_symlinks) as (sf, file_len):
+    st = os.fstat(sf.fileno())
+    file_id = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    if lookup_cached is not None:
+      cached = lookup_cached(file_id)
+      if cached is not None:
+        return cached, file_id
+    _, header = _parse_safetensors_header(sf, file_len, ckpt_path)
+  specs: dict[str, tuple[tuple[int, ...], np.dtype | str]] = {}
+  for key, entry in header.items():
+    if key == "__metadata__" or (allowed_keys is not None and key not in allowed_keys):
+      continue
+    if not isinstance(entry, dict):
+      raise ValueError(f"Invalid SafeTensors metadata entry for {_short_repr(key)} in {ckpt_path!r}.")
+    dtype_code = entry.get("dtype")
+    if not isinstance(dtype_code, str) or _SAFETENSORS_DTYPE_RE.fullmatch(dtype_code) is None:
+      raise ValueError(
+          f"Unsupported SafeTensors dtype {_short_repr(dtype_code)} for {_short_repr(key)} in {ckpt_path!r}."
+      )
+    shape = _validate_safetensors_shape(entry.get("shape"), key, ckpt_path)
+    dt = _RAW_SAFETENSORS_DTYPES.get(dtype_code)
+    specs[key] = (shape, np.dtype(dt) if dt is not None else dtype_code)
+  return specs, file_id
+
+
 def read_safetensor_slice(ckpt_path: str | os.PathLike[str], key: str, *, follow_symlinks: bool = True) -> np.ndarray:
   """Reads a single SafeTensors entry directly into a NumPy array without requiring PyTorch."""
   if key == "__metadata__":
     raise ValueError(f"Key {key!r} is metadata, not a tensor in {ckpt_path}")
-  not_reg_err = f"Checkpoint path {ckpt_path!r} must be a regular file."
-  with _open_regular_file_rb(ckpt_path, not_reg_err, follow_symlinks=follow_symlinks) as (sf, file_len):
-    header_len_bytes = sf.read(8)
-    if len(header_len_bytes) != 8:
-      raise ValueError(f"Truncated SafeTensors header length in {ckpt_path!r}.")
-    header_len = struct.unpack("<Q", header_len_bytes)[0]
-    max_header = min(file_len - 8, _MAX_SAFETENSORS_HEADER_BYTES)
-    if header_len == 0 or header_len > max_header:
-      raise ValueError(f"Invalid SafeTensors header length {header_len} in {ckpt_path!r}.")
-    header_bytes = sf.read(header_len)
-    if len(header_bytes) != header_len:
-      raise ValueError(f"Truncated SafeTensors header in {ckpt_path!r}.")
-    try:
-      header = json.loads(header_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
-      raise ValueError(f"Invalid SafeTensors header JSON in {ckpt_path!r}: {exc}") from exc
-    if not isinstance(header, dict):
-      raise ValueError(f"Invalid SafeTensors header in {ckpt_path!r}: root must be an object.")
-    if key not in header:
-      raise KeyError(f"Key {key!r} not found in {ckpt_path}")
-    entry = header[key]
-    if not isinstance(entry, dict):
-      raise ValueError(f"Invalid SafeTensors metadata entry for {key!r} in {ckpt_path!r}.")
-    dtype_code = entry.get("dtype")
-    if not isinstance(dtype_code, str) or dtype_code not in _RAW_SAFETENSORS_DTYPES:
-      raise ValueError(f"Unsupported SafeTensors dtype {dtype_code!r} for {key!r} in {ckpt_path!r}.")
-    np_dtype = np.dtype(_RAW_SAFETENSORS_DTYPES[dtype_code])
-    shape = entry.get("shape")
-    if (
-        not isinstance(shape, list)
-        or len(shape) > _MAX_SAFETENSORS_RANK
-        or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 or d > _MAX_SAFETENSORS_DIM for d in shape)
-    ):
-      shape_desc = f"len={len(shape)}" if isinstance(shape, list) else f"type={type(shape).__name__}"
-      raise ValueError(f"Invalid SafeTensors shape ({shape_desc}) for {key!r} in {ckpt_path!r}.")
-    offsets = entry.get("data_offsets")
-    if (
-        not isinstance(offsets, list)
-        or len(offsets) != 2
-        or any(isinstance(o, bool) or not isinstance(o, int) for o in offsets)
-    ):
-      off_desc = f"len={len(offsets)}" if isinstance(offsets, list) else f"type={type(offsets).__name__}"
-      raise ValueError(f"Invalid SafeTensors data_offsets ({off_desc}) for {key!r} in {ckpt_path!r}.")
-    begin, end = offsets
-    data_len = file_len - (8 + header_len)
-    if begin < 0 or end < begin or end > data_len:
-      raise ValueError(f"Out-of-bounds SafeTensors data_offsets for {key!r} in {ckpt_path!r}.")
-    byte_len = end - begin
-    if byte_len % np_dtype.itemsize != 0:
-      raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
-    expected_elems = byte_len // np_dtype.itemsize
-    if any(d == 0 for d in shape):
-      num_elems = 0
-    else:
-      num_elems = 1
-      for d in shape:
-        if d > expected_elems // num_elems:
-          raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
-        num_elems *= d
-    if num_elems != expected_elems:
-      raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
-    sf.seek(8 + header_len + begin)
-    raw_bytes = sf.read(byte_len)
-    if len(raw_bytes) != byte_len:
-      raise ValueError(f"Truncated SafeTensors tensor payload for {key!r} in {ckpt_path!r}.")
-  return np.frombuffer(raw_bytes, dtype=np_dtype).reshape(tuple(shape)).copy()
+  with _open_safetensors_header(ckpt_path, follow_symlinks=follow_symlinks) as raw_state:
+    return _read_safetensor_entry(raw_state, key, ckpt_path)
 
 
 def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="pt"):
@@ -1606,12 +1684,22 @@ def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="
     if is_local:
       rel_path = os.path.relpath(ckpt_path, local_path).replace(os.sep, "/")
       open_path = validate_local_shard_path(rel_path, local_path, require_safetensors=True)
-    with safe_open(open_path, framework=framework, device="cpu") as f:
+    fallback_dtypes = set(safetensors_raw_fallback_dtypes(framework))
+    with contextlib.ExitStack() as stack:
+      f = stack.enter_context(safe_open(open_path, framework=framework, device="cpu"))
+      raw_state = None
       for key in f.keys():
-        try:
-          hf_state_dict[key] = f.get_tensor(key)
-        except (AttributeError, TypeError):
-          hf_state_dict[key] = read_safetensor_slice(open_path, key, follow_symlinks=not is_local)
+        dtype_code = f.get_slice(key).get_dtype() if framework in ("np", "flax") else None
+        if dtype_code not in fallback_dtypes:
+          try:
+            hf_state_dict[key] = f.get_tensor(key)
+            continue
+          except (AttributeError, TypeError):
+            if dtype_code is not None and dtype_code in _RAW_SAFETENSORS_DTYPES:
+              fallback_dtypes.add(dtype_code)
+        if raw_state is None:
+          raw_state = stack.enter_context(_open_safetensors_header(open_path, follow_symlinks=not is_local))
+        hf_state_dict[key] = _read_safetensor_entry(raw_state, key, open_path)
   return hf_state_dict
 
 

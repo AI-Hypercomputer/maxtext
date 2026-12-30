@@ -50,9 +50,13 @@ Example Usage:
 """
 
 import argparse
+import collections
+from collections.abc import Iterable
+import dataclasses
 from functools import partial
 import json
 import os
+import pathlib
 import re
 import sys
 import threading
@@ -62,10 +66,13 @@ import absl
 import ml_dtypes
 from flax import nnx
 from huggingface_hub import hf_hub_download, list_repo_files
+from huggingface_hub.utils import EntryNotFoundError
 import jax
+import jax.numpy as jnp
 from maxtext.common.common_types import variable_collection_name
 from maxtext.configs import pyconfig
 from maxtext.configs.types import DType
+from maxtext.checkpoint_conversion.utils.dequantize import FP8_SCALE_INV_DTYPES, dequantize_fp8_scale_inv
 from maxtext.checkpoint_conversion.utils.hf_model_configs import HF_MODEL_CONFIGS
 from maxtext.checkpoint_conversion.utils.param_mapping import HOOK_FNS, PARAM_MAPPING
 from maxtext.checkpoint_conversion.utils.tensor_handling import apply_hook_fns, nesting_depth, single_stack_axis, slice_shape, stacked_axes
@@ -77,7 +84,9 @@ from maxtext.checkpoint_conversion.utils.utils import (
     print_peak_memory,
     print_ram_usage,
     read_safetensor_slice,
+    read_safetensors_header_specs,
     read_safetensors_index_weight_map,
+    safetensors_raw_fallback_dtypes,
     save_weights_to_checkpoint,
     validate_and_filter_param_map_keys,
     validate_local_shard_path,
@@ -110,7 +119,9 @@ def resolve_scale_key(key: str, container) -> str:
   return key
 
 
-def _convert_tensor_to_numpy(tensor, save_dtype: str = "bfloat16", is_ds41: bool = False) -> np.ndarray:
+def _convert_tensor_to_numpy(
+    tensor, save_dtype: str = "bfloat16", is_ds41: bool = False, *, cast_numpy_bfloat16: bool = False
+) -> np.ndarray:
   """Converts a PyTorch tensor or NumPy array to the target NumPy format.
 
   Args:
@@ -121,6 +132,9 @@ def _convert_tensor_to_numpy(tensor, save_dtype: str = "bfloat16", is_ds41: bool
       whatever dtype the source checkpoint provides (e.g. bfloat16 for Qwen3.5-35B-A3B-FP8),
       and unquantized modules (e.g. embeddings, router gates) remain in their native precision.
       Source dtypes that are neither FP8, bfloat16, nor float32 are upcast to float32.
+    is_ds41: Whether to preserve raw block-scaled quantized dtypes for DeepSeek-V4.1 loaders.
+    cast_numpy_bfloat16: When True and `save_dtype` is `bfloat16`, casts non-bfloat16 floating
+      NumPy arrays (including `ml_dtypes` custom floats) to `ml_dtypes.bfloat16` via float32.
   """
   if torch is not None and isinstance(tensor, torch.Tensor):
     tensor = tensor.detach().cpu()
@@ -173,6 +187,13 @@ def _convert_tensor_to_numpy(tensor, save_dtype: str = "bfloat16", is_ds41: bool
   if isinstance(tensor, np.ndarray):
     if save_dtype in ("float32", DType.FLOAT32) and tensor.dtype != np.float32:
       return tensor.astype(np.float32)
+    if (
+        cast_numpy_bfloat16
+        and save_dtype in ("bfloat16", DType.BFLOAT16)
+        and tensor.dtype != ml_dtypes.bfloat16
+        and jnp.issubdtype(tensor.dtype, jnp.floating)
+    ):
+      return tensor.astype(np.float32, copy=False).astype(ml_dtypes.bfloat16)
     return tensor
   return np.asarray(tensor)
 
@@ -181,6 +202,184 @@ _FULL_PRECISION_PREFIXES = checkpoint_dtype_utils.FULL_PRECISION_PREFIXES
 _FULL_PRECISION_SUBSTRINGS = checkpoint_dtype_utils.FULL_PRECISION_SUBSTRINGS
 _FULL_PRECISION_SUFFIXES_BY_MODEL = checkpoint_dtype_utils.FULL_PRECISION_SUFFIXES_BY_MODEL
 _param_save_dtype = checkpoint_dtype_utils.param_save_dtype
+
+
+class _MissingTensorError(ValueError):
+  """Raised when a requested tensor key is absent from the Hugging Face checkpoint."""
+
+
+# Models whose FP8 repos store `*.weight` as FP8 E4M3 with a sibling float32 `*.weight_scale_inv` (128 x 128 blocks).
+_FP8_SCALE_INV_DEQUANT_MODELS = ("glm5.1-744b", "glm5.2-744b")
+_FP8_NP_DTYPES = tuple(
+    np.dtype(dt)
+    for dt in (
+        ml_dtypes.float8_e4m3fn,
+        ml_dtypes.float8_e5m2,
+        ml_dtypes.float8_e8m0fnu,
+        getattr(ml_dtypes, "float8_e4m3fnuz", None),
+        getattr(ml_dtypes, "float8_e5m2fnuz", None),
+    )
+    if dt is not None
+)
+_DEQUANT_TARGET_DTYPES = (np.dtype(np.float32), np.dtype(ml_dtypes.bfloat16))
+_MAX_CACHED_SHARD_SPEC_ENTRIES = 1_000_000
+_MAX_CACHED_SHARD_SPEC_BYTES = 128 << 20
+_SKIP_SHARD = object()
+
+
+@dataclasses.dataclass(frozen=True)
+class _BlockDequantSpec:
+  """Per-format specification for sibling-scale block dequantization in `to_maxtext`."""
+
+  scale_key_fn: Callable[[str], str | None]
+  dequantize_fn: Callable[[Any, Any], np.ndarray]
+  allowed_weight_dtypes: tuple[np.dtype, ...]
+  allowed_scale_dtypes: tuple[np.dtype, ...]
+  unpaired_dtypes: tuple[np.dtype, ...]
+  weight_dtype_desc: str
+  scale_dtype_desc: str
+  dequant_desc: str
+  weight_fetch_dtype: str | None = None
+  scale_fetch_dtype: str | None = None
+
+
+def _fp8_scale_inv_scale_key(key: str) -> str | None:
+  return f"{key}_scale_inv" if key.endswith(".weight") else None
+
+
+_FP8_SCALE_INV_DEQUANT_SPEC = _BlockDequantSpec(
+    scale_key_fn=_fp8_scale_inv_scale_key,
+    dequantize_fn=dequantize_fp8_scale_inv,
+    allowed_weight_dtypes=(np.dtype(ml_dtypes.float8_e4m3fn),),
+    allowed_scale_dtypes=FP8_SCALE_INV_DTYPES,
+    unpaired_dtypes=_FP8_NP_DTYPES,
+    weight_dtype_desc="float8_e4m3fn",
+    scale_dtype_desc="floating-point scale dtype (float16, bfloat16, float32, or float64)",
+    dequant_desc="FP8 (weight, weight_scale_inv)",
+    weight_fetch_dtype="float8_e4m3fn",
+    scale_fetch_dtype="float32",
+)
+
+
+def _array_np_dtype(tensor: Any) -> np.dtype | str | None:
+  """Returns a tensor's NumPy dtype, its raw dtype name if unmapped, or `None` when unavailable."""
+  if torch is not None and isinstance(tensor, torch.Tensor):
+    if tensor.dtype == torch.bfloat16:
+      return np.dtype(ml_dtypes.bfloat16)
+    for name in ("float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu", "float8_e4m3fnuz", "float8_e5m2fnuz"):
+      torch_dt = getattr(torch, name, None)
+      if torch_dt is not None and tensor.dtype == torch_dt:
+        ml_dt = getattr(ml_dtypes, name, None)
+        return np.dtype(ml_dt) if ml_dt is not None else str(tensor.dtype)
+    raw_name = str(tensor.dtype)
+    try:
+      return np.dtype(raw_name.removeprefix("torch."))
+    except TypeError:
+      return raw_name
+  if not hasattr(tensor, "dtype"):
+    return None
+  try:
+    return np.dtype(tensor.dtype)
+  except TypeError:
+    return str(tensor.dtype)
+
+
+def _has_scale_inv_key(keys: Iterable[Any]) -> bool:
+  """Whether any entry in `keys` is a `*.weight_scale_inv` tensor name."""
+  return any(isinstance(k, str) and k.endswith(".weight_scale_inv") for k in keys)
+
+
+def _normalize_dequant_target_dtype(target: Any, label: str, *, desc: str) -> np.dtype:
+  """Normalizes and validates a target dtype for dequantizing block-scaled tensors."""
+  try:
+    target_dtype = np.dtype(getattr(target, "value", target))
+  except (TypeError, ValueError) as exc:
+    raise ValueError(f"{label}: unsupported target dtype {target!r}.") from exc
+  if target_dtype not in _DEQUANT_TARGET_DTYPES:
+    raise ValueError(f"{label}: {desc} cannot be saved as {target_dtype} for this model.")
+  return target_dtype
+
+
+def _check_fp8_scale_inv_target_dtype(save_dtype: Any, keys_fn: Callable[[], Iterable[Any]], label: str) -> None:
+  """Rejects unsupported `save_dtype` when `keys_fn()` contains any `*.weight_scale_inv` key."""
+  try:
+    _normalize_dequant_target_dtype(save_dtype, label, desc=_FP8_SCALE_INV_DEQUANT_SPEC.dequant_desc)
+  except ValueError:
+    if _has_scale_inv_key(keys_fn()):
+      raise
+
+
+def _iter_local_safetensors_keys(model_id: str) -> Iterable[str]:
+  """Yields tensor keys from validated local unindexed shards, skipping duplicate inodes."""
+  seen_inodes: set[tuple[int, int]] = set()
+  for ckpt_path in sorted(pathlib.Path(model_id).rglob("[!.]*.safetensors")):
+    rel_path = os.path.relpath(ckpt_path, model_id).replace(os.sep, "/")
+    real_shard = validate_local_shard_path(rel_path, model_id, require_safetensors=True)
+    specs, file_id = read_safetensors_header_specs(
+        real_shard,
+        follow_symlinks=False,
+        lookup_cached=lambda fid: _SKIP_SHARD if (fid[0], fid[1]) in seen_inodes else None,
+    )
+    if specs is _SKIP_SHARD:
+      continue
+    seen_inodes.add((file_id[0], file_id[1]))
+    yield from specs
+
+
+def _read_eager_checkpoint_keys(model_id: str, *, token: Any = None, revision: str | None = None) -> Iterable[str] | None:
+  """Reads index or local SafeTensors header keys (lazily when unindexed), or returns `None` if unavailable."""
+  index_name = "model.safetensors.index.json"
+  if os.path.isdir(model_id):
+    if os.path.lexists(os.path.join(model_id, index_name)):
+      real_index = validate_local_shard_path(index_name, model_id)
+      return read_safetensors_index_weight_map(real_index, index_name, follow_symlinks=False)
+    return _iter_local_safetensors_keys(model_id)
+  try:
+    index_path = hf_hub_download(repo_id=model_id, filename=index_name, token=token, revision=revision)
+  except (OSError, EntryNotFoundError):
+    return None
+  return read_safetensors_index_weight_map(index_path, index_name)
+
+
+def _block_dequantizing_getter(
+    tensor_getter: Callable[..., Any],
+    has_key: Callable[[str], bool],
+    save_dtype: Any,
+    get_raw_dtype: Callable[[str], np.dtype | str | None],
+    spec: _BlockDequantSpec,
+):
+  """Wraps `tensor_getter` to dequantize tensors that have a sibling block-scale tensor."""
+
+  def getter(key, dtype=None):
+    scale_key = spec.scale_key_fn(key) if isinstance(key, str) else None
+    if scale_key is None or not has_key(scale_key):
+      src_dtype = get_raw_dtype(key) if isinstance(key, str) else None
+      if isinstance(src_dtype, str):
+        raise ValueError(f"{key}: unsupported unmapped tensor dtype {src_dtype!r}.")
+      if src_dtype in spec.unpaired_dtypes:
+        if scale_key is None:
+          raise ValueError(f"{key}: unsupported unpaired non-'.weight' {src_dtype} tensor.")
+        raise ValueError(f"{key}: unpaired {src_dtype} tensor is missing sibling {scale_key}.")
+      return tensor_getter(key) if dtype is None else tensor_getter(key, dtype=dtype)
+    target_dtype = _normalize_dequant_target_dtype(
+        dtype if dtype is not None else save_dtype, key, desc=spec.dequant_desc
+    )
+    src_dtype = get_raw_dtype(key)
+    if src_dtype not in spec.allowed_weight_dtypes:
+      raise ValueError(f"{key}: sibling {scale_key} present, expected {spec.weight_dtype_desc}, got {src_dtype}.")
+    scale_dtype = get_raw_dtype(scale_key)
+    if scale_dtype not in spec.allowed_scale_dtypes:
+      raise ValueError(f"{scale_key}: expected {spec.scale_dtype_desc}, got {scale_dtype}.")
+    raw = tensor_getter(key) if spec.weight_fetch_dtype is None else tensor_getter(key, dtype=spec.weight_fetch_dtype)
+    scale = (
+        tensor_getter(scale_key)
+        if spec.scale_fetch_dtype is None
+        else tensor_getter(scale_key, dtype=spec.scale_fetch_dtype)
+    )
+    w = np.asarray(spec.dequantize_fn(raw, scale))
+    return w if w.dtype == target_dtype else w.astype(target_dtype)
+
+  return getter
 
 
 def _resolve_shared_indexer_tensor(key: str, getter_fn: Callable[[str], Any], config: Any = None) -> Any:
@@ -215,7 +414,7 @@ def _resolve_shared_indexer_tensor(key: str, getter_fn: Callable[[str], Any], co
   donor_key = f"model.layers.{donor_idx}.{rest}"
   try:
     return getter_fn(donor_key)
-  except (KeyError, ValueError, FileNotFoundError) as exc:
+  except (KeyError, _MissingTensorError, FileNotFoundError) as exc:
     raise ValueError(
         f"Missing donor indexer weight '{donor_key}' required by shared layer {layer_idx} (key '{str_key}')."
     ) from exc
@@ -253,8 +452,16 @@ class LazyHFLoader:
     self.shard_map = {}
     self.current_shard_name = None
     self.current_shard_content = {}
-    # Cache for resolved remote shard paths
+    # Cache for resolved remote shard paths and bounded per-file header `{key: (shape, dtype)}` maps
     self._local_shard_paths = {}
+    self._shard_specs: collections.OrderedDict[
+        tuple[int, int, int, int, int], tuple[dict[str, tuple[tuple[int, ...], np.dtype | str]], int, int]
+    ] = collections.OrderedDict()
+    self._shard_specs_entries = 0
+    self._shard_specs_bytes = 0
+    self._remote_shard_file_ids: dict[str, tuple[int, int, int, int, int]] = {}
+    self._file_id_to_remote_shards: dict[tuple[int, int, int, int, int], set[str]] = {}
+    self._canonical_shard_keys: dict[str, str] | None = None
     # Use a lock to serialize heavy RAM operations, but NOT downloads
     self._ram_lock = threading.Lock()
     self._initialize_index()
@@ -313,6 +520,102 @@ class LazyHFLoader:
     with self._ram_lock:
       return self._local_shard_paths.setdefault(shard_name, local_path)
 
+  def _lookup_cached_shard_specs(
+      self, file_id: tuple[int, int, int, int, int]
+  ) -> dict[str, tuple[tuple[int, ...], np.dtype | str]] | None:
+    """Returns cached header specs for `file_id` and marks it recently used (caller holds `_ram_lock`)."""
+    entry = self._shard_specs.get(file_id)
+    if entry is not None:
+      self._shard_specs.move_to_end(file_id)
+      return entry[0]
+    return None
+
+  def _get_shard_specs(self, shard_name: str) -> dict[str, tuple[tuple[int, ...], np.dtype | str]]:
+    """Reads and caches bounded `{key: (shape, dtype)}` header metadata for `shard_name` under `_ram_lock`."""
+    validate_relative_shard_path(shard_name, require_safetensors=True)
+    if not self.is_local:
+      with self._ram_lock:
+        file_id = self._remote_shard_file_ids.get(shard_name)
+        if file_id is not None:
+          cached = self._lookup_cached_shard_specs(file_id)
+          if cached is not None:
+            return cached
+    local_path = None if self.is_local else self._resolve_shard_path(shard_name)
+    with self._ram_lock:
+      if not self.is_local:
+        file_id = self._remote_shard_file_ids.get(shard_name)
+        if file_id is not None:
+          cached = self._lookup_cached_shard_specs(file_id)
+          if cached is not None:
+            return cached
+      else:
+        local_path = self._resolve_shard_path(shard_name)
+      is_single = None in self.shard_map
+      specs, file_id = read_safetensors_header_specs(
+          local_path,
+          follow_symlinks=not self.is_local,
+          lookup_cached=self._lookup_cached_shard_specs,
+          allowed_keys=None if is_single else self.shard_map,
+      )
+      if file_id not in self._shard_specs:
+        if not is_single and specs:
+          if self._canonical_shard_keys is None:
+            self._canonical_shard_keys = {k: k for k in self.shard_map}
+          specs = {self._canonical_shard_keys[k]: v for k, v in specs.items()}
+        cost_entries = max(1, len(specs))
+        cost_bytes = 64 + sum(
+            64 + (0 if not is_single else len(k)) + len(shape) * 8 + (len(dt) if isinstance(dt, str) else 8)
+            for k, (shape, dt) in specs.items()
+        )
+        if cost_entries <= _MAX_CACHED_SHARD_SPEC_ENTRIES and cost_bytes <= _MAX_CACHED_SHARD_SPEC_BYTES:
+          while self._shard_specs and (
+              self._shard_specs_entries + cost_entries > _MAX_CACHED_SHARD_SPEC_ENTRIES
+              or self._shard_specs_bytes + cost_bytes > _MAX_CACHED_SHARD_SPEC_BYTES
+          ):
+            evicted_id, (_, ev_entries, ev_bytes) = self._shard_specs.popitem(last=False)
+            self._shard_specs_entries -= ev_entries
+            self._shard_specs_bytes -= ev_bytes
+            for old_name in self._file_id_to_remote_shards.pop(evicted_id, ()):
+              if self._remote_shard_file_ids.get(old_name) == evicted_id:
+                del self._remote_shard_file_ids[old_name]
+          self._shard_specs[file_id] = (specs, cost_entries, cost_bytes)
+          self._shard_specs_entries += cost_entries
+          self._shard_specs_bytes += cost_bytes
+      if not self.is_local and file_id in self._shard_specs:
+        self._remote_shard_file_ids[shard_name] = file_id
+        self._file_id_to_remote_shards.setdefault(file_id, set()).add(shard_name)
+      return specs
+
+  def tensor_specs(self, keys: Iterable[str] | None = None) -> dict[str, tuple[tuple[int, ...], np.dtype | str]]:
+    """Returns cached `{key: (shape, dtype)}` metadata for all checkpoint tensors or the requested `keys`.
+
+    Unmapped SafeTensors dtype codes are returned as raw header strings (e.g. `"C64"`).
+    Passing `keys` on an indexed checkpoint inspects only the shard(s) containing those keys.
+
+    Args:
+      keys: Optional iterable of tensor names to restrict the lookup to.
+    """
+    if None in self.shard_map:
+      specs = self._get_shard_specs(self.shard_map[None])
+      if keys is None:
+        return dict(specs)
+      return {k: specs[k] for k in keys if k in specs}
+    target_keys = self.shard_map if keys is None else keys
+    keys_by_shard: dict[str, list[str]] = {}
+    for k in target_keys:
+      if k not in self.shard_map:
+        continue
+      shard_name = validate_relative_shard_path(self.shard_map[k], require_safetensors=True)
+      keys_by_shard.setdefault(shard_name, []).append(k)
+    result: dict[str, tuple[tuple[int, ...], np.dtype | str]] = {}
+    for shard_name, shard_keys in keys_by_shard.items():
+      specs = self._get_shard_specs(shard_name)
+      for k in shard_keys:
+        spec = specs.get(k)
+        if spec is not None:
+          result[k] = spec
+    return result
+
   def get_tensor(self, key: str, dtype: str | None = None) -> np.ndarray:
     """
     Retrieves a specific tensor by name, lazily loading its shard if necessary.
@@ -323,6 +626,9 @@ class LazyHFLoader:
 
     For safetensors, this is extremely efficient as it memory-maps the file
     and reads only the required tensor's data from disk.
+
+    Raises:
+      _MissingTensorError: If `key` is absent from the checkpoint index.
     """
     # Handle single-file models (shard map key might be None or we just know the filename)
     resolved_key = resolve_scale_key(key, self.shard_map)
@@ -333,7 +639,7 @@ class LazyHFLoader:
     elif shard_name is None:
       # Fallback: sometimes keys in index don't perfectly match requested keys if there are prefix mismatches.
       # You might need advanced fuzzy matching here if you encounter errors.
-      raise ValueError(f"Key {key} not found in HF checkpoint index.")
+      raise _MissingTensorError(f"Key {key} not found in HF checkpoint index.")
 
     # STEP 1: Download remote shards outside `_ram_lock` so threads fetch concurrently;
     # resolve local shards inside `_ram_lock` immediately before opening.
@@ -346,13 +652,51 @@ class LazyHFLoader:
         local_path = self._resolve_shard_path(shard_name)
       framework = "flax" if (self.is_ds41 and torch is None) else ("pt" if torch is not None else "np")
       with safe_open(local_path, framework=framework, device="cpu") as f:
-        try:
-          t = f.get_tensor(resolved_key)
-        except (AttributeError, TypeError):
-          if not (self.is_ds41 and torch is None):
-            raise
+        if framework in ("np", "flax") and f.get_slice(resolved_key).get_dtype() in safetensors_raw_fallback_dtypes(
+            framework
+        ):
           t = read_safetensor_slice(local_path, resolved_key, follow_symlinks=not self.is_local)
-        return _convert_tensor_to_numpy(t, dtype or self.save_dtype, is_ds41=self.is_ds41)
+        else:
+          try:
+            t = f.get_tensor(resolved_key)
+          except (AttributeError, TypeError):
+            if not (self.is_ds41 or torch is None):
+              raise
+            t = read_safetensor_slice(local_path, resolved_key, follow_symlinks=not self.is_local)
+        return _convert_tensor_to_numpy(
+            t, dtype or self.save_dtype, is_ds41=self.is_ds41, cast_numpy_bfloat16=torch is None
+        )
+
+
+def _loader_keys(loader: LazyHFLoader):
+  """Returns checkpoint tensor keys without reading all shards of an indexed `LazyHFLoader`."""
+  return loader.tensor_specs() if None in loader.shard_map else loader.shard_map
+
+
+def _loader_has_key(loader: LazyHFLoader, key: str) -> bool:
+  """Whether `loader` contains `key`, avoiding shard header reads on indexed checkpoints."""
+  return bool(loader.tensor_specs((key,))) if None in loader.shard_map else key in loader.shard_map
+
+
+def _loader_raw_dtype(loader: LazyHFLoader, key: str) -> np.dtype | str | None:
+  """Returns the raw dtype (or raw dtype code if unmapped) of `key`, or `None` if absent."""
+  resolved_key = resolve_scale_key(key, loader.shard_map)
+  spec = loader.tensor_specs((resolved_key,)).get(resolved_key)
+  return spec[1] if spec is not None else None
+
+
+def _make_key_metadata_accessors(
+    hf_loader: LazyHFLoader | None, hf_state_dict_numpy: dict[str, Any] | None
+) -> tuple[Callable[[str], bool], Callable[[str], np.dtype | str | None]]:
+  """Returns `(has_key, get_raw_dtype)` for the active lazy loader or eager state dict."""
+  if hf_loader is not None:
+    return partial(_loader_has_key, hf_loader), partial(_loader_raw_dtype, hf_loader)
+
+  def _eager_raw_dtype(key: str) -> np.dtype | str | None:
+    resolved_key = resolve_scale_key(key, hf_state_dict_numpy)
+    return _array_np_dtype(hf_state_dict_numpy[resolved_key]) if resolved_key in hf_state_dict_numpy else None
+
+  return hf_state_dict_numpy.__contains__, _eager_raw_dtype
 
 
 class LazyTensor:
@@ -1115,11 +1459,14 @@ def main(
     hf_loader = None
 
     is_ds41 = config.model_name.startswith("deepseek4.1")
+    is_fp8_scale_inv_model = config.model_name in _FP8_SCALE_INV_DEQUANT_MODELS
 
     # Define the appropriate tensor getter based on mode
     if lazy_load_tensors:
       max_logging.log(f"Lazy loading ENABLED. Initializing LazyHFLoader for: {model_id}...")
       hf_loader = LazyHFLoader(model_id, hf_token, revision=revision, save_dtype=save_dtype, is_ds41=is_ds41)
+      if is_fp8_scale_inv_model:
+        _check_fp8_scale_inv_target_dtype(save_dtype, lambda: _loader_keys(hf_loader), config.model_name)
 
       print_ram_usage("After LazyLoader init")
       tensor_getter = hf_loader.get_tensor
@@ -1152,7 +1499,13 @@ def main(
         # e.g., https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite/blob/main/config.json#L54
         hf_state_dict_numpy = load_hf_dict_from_transformers(model_id, token=hf_token, revision=revision, dtype="auto")
       elif eager_load_method == "safetensors":
-        st_framework = "flax" if (is_ds41 and torch is None) else "pt"
+        if is_fp8_scale_inv_model:
+          _check_fp8_scale_inv_target_dtype(
+              save_dtype,
+              lambda: _read_eager_checkpoint_keys(model_id, token=hf_token, revision=revision) or (),
+              config.model_name,
+          )
+        st_framework = "pt" if torch is not None else ("flax" if is_ds41 else "np")
         max_logging.log(f"Eager load with Safetensors backend, safe_open with {st_framework} framework")
         # For safe_open, loaded dtype is the same as original safetensor
         # e.g., https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite/blob/main/model.safetensors.index.json
@@ -1181,17 +1534,27 @@ def main(
               for k, v in hf_state_dict_numpy.items()
           }
 
+      cast_numpy_bf16 = eager_load_method == "safetensors" and torch is None
+
       def _eager_getter(key, dtype=None):
         if key is None:
           return None
         resolved_key = resolve_scale_key(key, hf_state_dict_numpy)
         if resolved_key not in hf_state_dict_numpy:
-          raise ValueError(f"HuggingFace key {key} not found in state_dict.")
+          raise _MissingTensorError(f"HuggingFace key {key} not found in state_dict.")
 
         v = hf_state_dict_numpy[resolved_key]
-        return _convert_tensor_to_numpy(v, dtype or save_dtype, is_ds41=is_ds41)
+        return _convert_tensor_to_numpy(v, dtype or save_dtype, is_ds41=is_ds41, cast_numpy_bfloat16=cast_numpy_bf16)
 
       tensor_getter = _eager_getter
+
+    if is_fp8_scale_inv_model:
+      if not lazy_load_tensors:
+        _check_fp8_scale_inv_target_dtype(save_dtype, lambda: hf_state_dict_numpy, config.model_name)
+      has_key, get_raw_dtype = _make_key_metadata_accessors(hf_loader, hf_state_dict_numpy)
+      tensor_getter = _block_dequantizing_getter(
+          tensor_getter, has_key, save_dtype, get_raw_dtype, _FP8_SCALE_INV_DEQUANT_SPEC
+      )
 
     if getattr(config, "use_index_share", None) is True:
       orig_tensor_getter = tensor_getter
@@ -1200,7 +1563,7 @@ def main(
         getter_with_dtype = orig_tensor_getter if dtype is None else partial(orig_tensor_getter, dtype=dtype)
         try:
           return getter_with_dtype(key)
-        except (ValueError, KeyError) as e:
+        except (_MissingTensorError, KeyError) as e:
           donor_tensor = _resolve_shared_indexer_tensor(key, getter_with_dtype, config=config)
           if donor_tensor is not None:
             return donor_tensor
