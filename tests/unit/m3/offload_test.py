@@ -49,6 +49,7 @@ import pytest
 
 from maxtext.trainers.pre_train import train as legacy_train
 from maxtext.trainers.pre_train import train_compile
+from maxtext.training_engine import base_engine_compile
 from maxtext.training_engine import engine_kernels
 from maxtext.training_engine import memory_report as te_memory_report
 from maxtext.training_engine import pretrain_engine
@@ -1569,22 +1570,17 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
 
   def test_selective_offload_fails_closed_instead_of_silent_fallback_engine(self):
     """Verifies `AbstractMaxTextEngine` rejects `lazy_sparse` instead of falling back silently."""
-    import importlib.util  # pylint: disable=import-outside-toplevel
-
-    if importlib.util.find_spec("tunix") is not None:
-      from maxtext.training_engine import maxtext_engine_compile  # pylint: disable=import-outside-toplevel
-
-      out_dir = self.create_tempdir().full_path
-      cfg_eng_ls = _tiny_m3_config(
-          out_dir,
-          scan_layers="true",
-          selective_host_offload="true",
-          host_offload_param_patterns="['^token_embedder/embedding$']",
-          selective_host_offload_optimizer_mode="lazy_sparse",
-      )
-      mesh = mesh_from_config(cfg_eng_ls)
-      with self.assertRaisesRegex(ValueError, "incompatible with dense pinned_host gradients"):
-        maxtext_engine_compile.AbstractMaxTextEngine(cfg_eng_ls, mesh)
+    out_dir = self.create_tempdir().full_path
+    cfg_eng_ls = _tiny_m3_config(
+        out_dir,
+        scan_layers="true",
+        selective_host_offload="true",
+        host_offload_param_patterns="['^token_embedder/embedding$']",
+        selective_host_offload_optimizer_mode="lazy_sparse",
+    )
+    mesh = mesh_from_config(cfg_eng_ls)
+    with self.assertRaisesRegex(ValueError, "incompatible with dense pinned_host gradients"):
+      base_engine_compile.AbstractMaxTextEngine(cfg_eng_ls, mesh)
 
   def test_sharded_2d_embed_gather_sqnorm_clip_and_optimizer_modes(self):
     """Tests 2-axis row-sharded P(('fsdp', 'ep'), None) table with non-divisible n_local and duplicate IDs."""
@@ -2354,12 +2350,6 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
   @pytest.mark.tpu_backend
   def test_tpu7x_engine_zero1_selective_offload_emits_zero_megascale_collectives(self):
     """Verifies AbstractMaxTextEngine ZeRO-1 + selective_host_offload on tpu7x-8 emits zero MegaScale ops."""
-    import importlib.util  # pylint: disable=import-outside-toplevel
-
-    if importlib.util.find_spec("tunix") is None:
-      self.skipTest("tunix not installed in this environment")
-    from maxtext.training_engine import maxtext_engine_compile  # pylint: disable=import-outside-toplevel
-
     os.environ.setdefault("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
     out_dir = self.create_tempdir().full_path
     cfg = _tiny_m3_config(
@@ -2378,8 +2368,8 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
         max_target_length="32",
     )
     tpu_mesh = train_compile.get_topology_mesh(cfg)
-    eng = maxtext_engine_compile.AbstractMaxTextEngine(cfg, tpu_mesh)
-    compiled = eng.compile_kernels(maxtext_engine_compile.get_shaped_micro_batch(cfg))
+    eng = base_engine_compile.AbstractMaxTextEngine(cfg, tpu_mesh)
+    compiled = eng.compile_kernels(base_engine_compile.get_shaped_micro_batch(cfg))
     self.assertNotEmpty(compiled)
     for step_name, comp in compiled.items():
       self.assertEqual((comp.as_text() or "").count("MegaScaleCollective"), 0, f"MegaScaleCollective in {step_name}")
