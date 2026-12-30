@@ -637,6 +637,34 @@ class TrainingHelpersTest(unittest.TestCase):
       actual = fast(latents, timestep, text, skip_blocks=True, cached_residual=residual)
     np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-6, atol=1e-6)
 
+  def test_t2v_cross_attention_honors_encoder_attention_mask(self):
+    """Verifies T2V WanAttention cross-attention does not discard a caller-provided encoder_attention_mask."""
+    heads = _CONFIG["num_attention_heads"]
+    dim_head = _CONFIG["attention_head_dim"]
+    query_dim = heads * dim_head
+    with jax.set_mesh(_single_device_mesh()):
+      attn = WanAttention(
+          rngs=nnx.Rngs(0),
+          query_dim=query_dim,
+          heads=heads,
+          dim_head=dim_head,
+          attention_kernel="dot_product",
+          is_self_attention=False,
+          added_kv_proj_dim=None,
+      )
+      q = jax.random.normal(jax.random.key(0), (1, 6, query_dim), dtype=jnp.float32)
+      enc = jax.random.normal(jax.random.key(1), (1, 8, query_dim), dtype=jnp.float32)
+      enc_corrupted = enc.at[:, 4:, :].add(50.0)
+      mask = jnp.array([[1, 1, 1, 1, 0, 0, 0, 0]], dtype=jnp.int32)
+
+      out_clean = np.asarray(attn(q, encoder_hidden_states=enc, encoder_attention_mask=mask))
+      out_corrupted = np.asarray(attn(q, encoder_hidden_states=enc_corrupted, encoder_attention_mask=mask))
+      np.testing.assert_allclose(out_corrupted, out_clean, rtol=1e-5, atol=1e-5)
+
+      # Negative control: omitting encoder_attention_mask must allow positions 4..7 to affect the output.
+      out_unmasked = np.asarray(attn(q, encoder_hidden_states=enc_corrupted))
+      self.assertGreater(float(np.max(np.abs(out_unmasked - out_corrupted))), 1e-2)
+
 
 @pytest.mark.tpu_only
 class TpuFlashAttentionTest(parameterized.TestCase):

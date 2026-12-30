@@ -948,11 +948,6 @@ class WanAttention(nnx.Module):
 
     is_i2v_cross_attention = self.added_kv_proj_dim is not None and not is_self_attention
 
-    # For T2V self-attention and cross-attention, we skip passing the mask
-    # to avoid overhead, as it should be all 1s for unpadded sequences.
-    if not is_i2v_cross_attention:
-      encoder_attention_mask = None
-
     if not is_i2v_cross_attention:
       # wan_flash self attention takes pre-scaled keys (scale folded into the k norm below).
       key_prescaled = self.attention_op.attention_kernel == "wan_flash" and rotary_emb is not None and self.qk_norm
