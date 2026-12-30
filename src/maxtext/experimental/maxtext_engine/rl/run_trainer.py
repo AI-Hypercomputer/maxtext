@@ -219,7 +219,7 @@ def routing_pool(target, *, num_experts, ep, top_k, pool_size, rng, hot_shard):
     return _gumbel_topk(np.where(hot, log_m, 0.0), n, top_k, sub)
 
   lo, hi = 0.0, 12.0
-  if target <= 1.0:
+  if ep <= 1 or target <= 1.0:
     return draw(0.0, pool_size)
   calib = min(pool_size, 4096)
   for _ in range(20):
@@ -645,7 +645,12 @@ def main() -> int:
     for name, p in (("regular", regular), ("final", final)):
       if p.routed_experts is None:
         continue
-      ratios, pad = payload_shard_load_ratio(p, num_experts=knobs["num_experts"], ep=knobs["ep"])
+      ratios, pad = payload_shard_load_ratio(
+          p,
+          num_experts=knobs["num_experts"],
+          ep=knobs["ep"],
+          context=int(cfg.ici_context_parallelism),
+      )
       top = np.argsort(-ratios)[:5]
       logging.info(
           "PAYLOAD_ROUTING %s pad_fraction=%.4f replayed_max_ratio=%.4f" " hottest_layers=%s ratios=[%s]",

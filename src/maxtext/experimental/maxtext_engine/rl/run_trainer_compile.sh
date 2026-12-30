@@ -37,10 +37,10 @@ eval "$_aot_env"
 _run_name="$(date -u +%Y%m%dT%H%M%SZ)"
 _out_dir="/tmp/${_run_name}"
 mkdir -p "$_out_dir"
-_ga=$(( GLOBAL_BATCH / TRAIN_MICRO_BATCH_SIZE ))
+_ga=${GRADIENT_ACCUMULATION_STEPS:-$(( GLOBAL_BATCH / TRAIN_MICRO_BATCH_SIZE ))}
 _ndev=${NUM_DEVICES:-$(( MESH_FSDP * MESH_TP * MESH_EXPERT * MESH_CONTEXT ))}
 _pdb=$("${PYTHON:-python3}" -c "print((${MESH_FSDP} * ${MESH_EXPERT}) / ${_ndev})")
-_grpo="{num_generations: 16, beta: 0.0, epsilon: 0.2, epsilon_high: 0.28, use_rollout_logps: false, exact_token_continuity: true, loss_agg_mode: token-mean, advantage_estimator: grpo-loo, seq_logprob_error_threshold: 2.0, sampler_is: token, sampler_rs: geometric, sampler_rs_min: 0.999, sampler_rs_max: 1.002, temperature: 1.0}"
+_grpo="{num_generations: 16, beta: 0.0, epsilon: 0.2, epsilon_high: 0.28, use_rollout_logps: false, loss_agg_mode: token-mean, advantage_estimator: grpo-loo, seq_logprob_error_threshold: 2.0, sampler_is: token, sampler_rs: geometric, sampler_rs_min: 0.999, sampler_rs_max: 1.002, temperature: 1.0}"
 read -r -a _extra_flags <<< "${MAXTEXT_EXTRA_FLAGS:-}"
 LOG=${LOG:-logs/${_run_name}.log}
 mkdir -p "$(dirname "$LOG")"
@@ -64,7 +64,7 @@ fi
   "$_base_yml" \
   "model_name=$MODEL_NAME" "run_name=$_run_name" "base_output_directory=$_out_dir" \
   enable_checkpointing=False "profiler=''" profiler_steps=0 skip_first_n_steps_for_profiler=-1 \
-  adam_b1=0.9 adam_b2=0.999 adam_eps=1e-8 adam_weight_decay=0.0 gradient_clipping_threshold=0.0625 \
+  "adam_b1=${ADAM_B1:-0.9}" "adam_b2=${ADAM_B2:-0.999}" "adam_eps=${ADAM_EPS:-1e-8}" "adam_weight_decay=${ADAM_WEIGHT_DECAY:-0.0}" "gradient_clipping_threshold=${GRADIENT_CLIPPING_THRESHOLD:-0.125}" \
   scan_layers=True convert_checkpoint_if_possible=False skip_jax_distributed_system=True \
   allow_split_physical_axes=True "per_device_batch_size=$_pdb" "gradient_accumulation_steps=$_ga" \
   "max_target_length=$MAX_TARGET_LENGTH" attention=flash use_tokamax_gmm=true use_gmm_v2=true \
@@ -75,7 +75,7 @@ fi
   enable_tensorboard=False record_internal_nn_metrics=False init_weights_seed=42 \
   prefuse_moe_weights=True use_weight_converter=True rollout_tensor_parallelism=1 \
   checkpoint_storage_use_ocdbt=false checkpoint_storage_use_zarr3=false \
-  "trainable_parameters_mask=^(?!.*routed_experts/gate/kernel).*" remat_policy=custom \
+  remat_policy=custom \
   learning_rate_final_fraction=1.0 skip_step_on_spikes=False abort_on_nan_loss=True \
   float32_gate_logits=True float32_logits=True ${_extra_flags[@]+"${_extra_flags[@]}"} \
   "compile_topology=$COMPILE_TOPOLOGY" compile_topology_num_slices=1 loss=grpo \

@@ -419,6 +419,68 @@ def apply_trainer_slice(
   return config_args, summary
 
 
+def _rewrite_jobset_name_affinity(js: dict[str, Any], name: str) -> None:
+  """Updates `jobset-name` In/NotIn pod affinity selectors to `name`."""  # codespell:ignore
+  value_ops = ("In", "NotIn")  # codespell:ignore
+  for rj in js["spec"].get("replicatedJobs", []):
+    aff = rj.get("template", {}).get("spec", {}).get("template", {}).get("spec", {}).get("affinity") or {}
+    for aff_key in ("podAffinity", "podAntiAffinity"):
+      section = aff.get(aff_key) or {}
+      terms = list(section.get("requiredDuringSchedulingIgnoredDuringExecution") or [])
+      terms.extend(
+          t.get("podAffinityTerm") or {} for t in (section.get("preferredDuringSchedulingIgnoredDuringExecution") or [])
+      )
+      for term in terms:
+        ls = term.get("labelSelector") or {}
+        for expr in ls.get("matchExpressions") or []:
+          if expr.get("key") == "jobset.sigs.k8s.io/jobset-name" and expr.get("operator") in value_ops:
+            expr["values"] = [name]
+
+
+def _rewrite_gcs_scratch_location(js: dict[str, Any], gcs_scratch: str) -> None:
+  """Rewrites `--gcs_scratch_location=` args on Pathways containers in `js`."""
+  proc, _ = _proc_main(js)
+  containers = [c for c in proc.get("initContainers") or [] if c.get("name") in ("pathways-rm", "pathways-proxy")]
+  pw_nodes = [rj for rj in js["spec"].get("replicatedJobs", []) if rj.get("name") == "pw-node"]
+  if pw_nodes:
+    worker_pod = pw_nodes[0]["template"]["spec"]["template"]["spec"]
+    containers.extend(c for c in worker_pod.get("containers") or [] if c.get("name") == "pathways-worker")
+  for container in containers:
+    if "args" in container:
+      container["args"] = [
+          f"--gcs_scratch_location={gcs_scratch}" if arg.startswith("--gcs_scratch_location=") else arg
+          for arg in container["args"]
+      ]
+
+
+def _strip_colocated_python_sidecar(js: dict[str, Any], config_args: list[str]) -> list[str]:
+  """Removes colocated-python sidecar wiring from `js` when present on `pw-node`."""
+  pw_nodes = [rj for rj in js["spec"].get("replicatedJobs", []) if rj.get("name") == "pw-node"]
+  if not pw_nodes:
+    return config_args
+  worker_pod = pw_nodes[0]["template"]["spec"]["template"]["spec"]
+  init_containers = worker_pod.get("initContainers") or []
+  if not any(c.get("name") == "colocated-python-sidecar" for c in init_containers):
+    return config_args
+  remaining_init = [c for c in init_containers if c.get("name") != "colocated-python-sidecar"]
+  if remaining_init:
+    worker_pod["initContainers"] = remaining_init
+  else:
+    worker_pod.pop("initContainers", None)
+  if "volumes" in worker_pod:
+    worker_pod["volumes"] = [v for v in worker_pod["volumes"] if v.get("name") != "sidecar-shared-memory"]
+  worker = find(worker_pod["containers"], "pathways-worker")
+  if "args" in worker:
+    worker["args"] = [a for a in worker["args"] if not a.startswith("--cloud_pathways_sidecar_shm_directory")]
+  if "volumeMounts" in worker:
+    worker["volumeMounts"] = [m for m in worker["volumeMounts"] if m.get("name") != "sidecar-shared-memory"]
+  proc, _ = _proc_main(js)
+  proxy = find(proc["initContainers"], "pathways-proxy")
+  if "args" in proxy:
+    proxy["args"] = [a for a in proxy["args"] if not a.startswith("--sidecar_name")]
+  return set_config(config_args, "cluster_config.pathways.trainer.checkpoint_backend", "none")
+
+
 def client_script(
     env_prefix: str,
     driver_src: str,
@@ -439,6 +501,13 @@ def client_script(
     raise ValueError("driver source contains the heredoc terminator")
   return f"""# PID 1 wrapper: forwards SIGTERM to the benchmark so the grace period shuts it down cleanly.
 echo "Program Start: $(date)"
+if (( ${{IFRT_PROXY_GRPC_LARGE_TRANSFER_OPTIMIZATION_THRESHOLD_BYTES:-9223372036854775807}} < 9223372036854775807 )); then
+  if [ ! -d /ifrt_proxy_large_transfer ] || [ -L /ifrt_proxy_large_transfer ] ||
+      ! chmod a-t /ifrt_proxy_large_transfer; then
+    echo "Cannot drop the sticky bit of /ifrt_proxy_large_transfer." >&2
+    exit 1
+  fi
+fi
 cat > /tmp/run_trainer.py <<'BENCH_DRIVER_EOF'
 {driver_src}BENCH_DRIVER_EOF
 _sigterm() {{ kill -SIGTERM "$!" 2>/dev/null; }}
@@ -500,6 +569,8 @@ def aot_env(
   micro_batch = int(rl_train["train_micro_batch_size"])
   global_batch = max(mini_batch * num_gen, micro_batch)
   router_replay = "true" if _is_moe_model(model_name, hp) else "false"
+  grad_accum = trainer_node._gradient_accumulation_steps(hp)
+  adamw = trainer_node._maxtext_adamw_options(hp)
   # The MaxText arguments the trainer appends for `maxtext_extra_config`.
   maxtext_extra = " ".join(trainer_node._maxtext_extra_flags(hp))
   lines = [
@@ -512,6 +583,12 @@ def aot_env(
       f"export MAX_SEGMENTS_PER_PACKED_ROW=${{MAX_SEGMENTS_PER_PACKED_ROW:-{max_segments}}}",
       f"export GLOBAL_BATCH=${{GLOBAL_BATCH:-{global_batch}}}",
       f"export TRAIN_MICRO_BATCH_SIZE=${{TRAIN_MICRO_BATCH_SIZE:-{micro_batch}}}",
+      f"export GRADIENT_ACCUMULATION_STEPS=${{GRADIENT_ACCUMULATION_STEPS:-{grad_accum}}}",
+      f"export ADAM_B1=${{ADAM_B1:-{adamw.b1}}}",
+      f"export ADAM_B2=${{ADAM_B2:-{adamw.b2}}}",
+      f"export ADAM_EPS=${{ADAM_EPS:-{adamw.eps}}}",
+      f"export ADAM_WEIGHT_DECAY=${{ADAM_WEIGHT_DECAY:-{adamw.weight_decay}}}",
+      f"export GRADIENT_CLIPPING_THRESHOLD=${{GRADIENT_CLIPPING_THRESHOLD:-{adamw.gradient_clipping_threshold}}}",
       f"export ROUTER_REPLAY=${{ROUTER_REPLAY:-{router_replay}}}",
   ]
   if js is not None:
@@ -656,6 +733,12 @@ def main(argv=None):
   if not a.print_aot_env:
     config_args = set_config(config_args, "cluster_config.k8s.trainer_id", a.name)
     config_args = set_config(config_args, "actor_model_config.kwargs.maxtext_output_dir", f"{a.output_prefix}/{a.name}")
+    config_args = set_config(
+        config_args,
+        "cluster_config.pathways.gcs_scratch_location",
+        f"{a.output_prefix.rstrip('/')}/{a.name}/pathways-staging",
+    )
+    config_args = _strip_colocated_python_sidecar(js, config_args)
   if a.compute_logps_chunk_size:
     config_args = set_config(config_args, "rl_training_config.compute_logps_chunk_size", int(a.compute_logps_chunk_size))
   config_args = set_raw_configs(config_args, [f"{MAXTEXT_EXTRA_CONFIG_KEY}.{kv}" for kv in a.extra_maxtext_flags.split()])
@@ -687,6 +770,8 @@ def main(argv=None):
   md["name"], md["namespace"] = a.name, a.namespace
   md.setdefault("labels", {})["scheduling.x-k8s.io/gang-id"] = a.name
   js["spec"].setdefault("failurePolicy", {})["maxRestarts"] = 0
+  _rewrite_gcs_scratch_location(js, str(hp.config_mapping("cluster_config")["pathways"]["gcs_scratch_location"]))
+  _rewrite_jobset_name_affinity(js, a.name)
 
   with open(a.driver, encoding="utf-8") as f:
     driver_src = f.read()

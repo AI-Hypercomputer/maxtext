@@ -15,6 +15,7 @@
 """CPU unit tests for `run_trainer` payload and routed-experts helpers."""
 
 import dataclasses
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -260,6 +261,67 @@ class RunTrainerPayloadTest(parameterized.TestCase):
         pool_size=64,
     )
     self.assertIsNone(result.routed_experts)
+
+  def test_routing_pool_ep_one_returns_valid_experts(self):
+    with mock.patch.object(run_trainer, "_pool_ratio", side_effect=AssertionError("should not bisect when ep <= 1")):
+      pool = run_trainer.routing_pool(
+          target=2.5,
+          num_experts=16,
+          ep=1,
+          top_k=4,
+          pool_size=64,
+          rng=np.random.default_rng(5),
+          hot_shard=0,
+      )
+    expected = run_trainer.routing_pool(
+        target=1.0,
+        num_experts=16,
+        ep=1,
+        top_k=4,
+        pool_size=64,
+        rng=np.random.default_rng(5),
+        hot_shard=0,
+    )
+    np.testing.assert_array_equal(pool, expected)
+    self.assertEqual(pool.shape, (64, 4))
+    self.assertGreaterEqual(int(pool.min()), 0)
+    self.assertLess(int(pool.max()), 16)
+    base = _make_base_payload(num_layers=4, top_k=4, mode="int16")
+    result = run_trainer.realistic_payload(
+        base,
+        num_experts=16,
+        ep=1,
+        pad_fraction=0.25,
+        seed=5,
+        pool_size=64,
+    )
+    self.assertIsNotNone(result.routed_experts)
+    decoded = packing.decode_routed_experts(np.asarray(result.routed_experts), batched=True)
+    self.assertEqual(decoded.shape, (2, 16, 4, 4))
+    self.assertGreaterEqual(int(decoded[:, :12].min()), 0)
+    self.assertLess(int(decoded[:, :12].max()), 16)
+    np.testing.assert_array_equal(decoded[:, 12:], datatypes.UNSET_ROUTED_EXPERT)
+
+  def test_payload_shard_load_ratio_context_one_with_default_chunks(self):
+    base = _make_base_payload(rows=2, budget=16, num_layers=4, top_k=4, mode="int16")
+    payload = run_trainer.realistic_payload(
+        base,
+        num_experts=16,
+        ep=1,
+        pad_fraction=0.25,
+        seed=9,
+        pool_size=64,
+    )
+    best, pad = run_trainer.payload_shard_load_ratio(
+        payload,
+        num_experts=16,
+        ep=1,
+        context=1,
+    )
+    self.assertEqual(best.shape, (4,))
+    # Active tokens fill chunks 0..2 completely (ratio 1.0); chunk 3 is all padding.
+    np.testing.assert_allclose(best, 1.0)
+    self.assertAlmostEqual(pad, 0.25)
 
 
 if __name__ == "__main__":
