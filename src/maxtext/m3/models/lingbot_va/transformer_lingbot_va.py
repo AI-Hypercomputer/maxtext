@@ -33,6 +33,7 @@ from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 from maxtext.m3.core.sharding import Sharding
+from maxtext.m3.kernels.diffusers import short_kv_cross_attention
 from maxtext.m3.models.wan.transformer_wan import (
     AttentionOp,
     FP32LayerNorm,
@@ -40,6 +41,7 @@ from maxtext.m3.models.wan.transformer_wan import (
     TimestepEmbedding,
     Timesteps,
     WanFeedForward,
+    _bf16_cotangent_barrier,
     _pad_axis,
     _splash_block_sizes,
     tokamax_splash,
@@ -163,12 +165,15 @@ def _splash_masked_attention(
     q_spec: P,
     residual_checkpoint_name: Optional[str] = "self_attn",
     segment_ids_1d: Optional[jax.Array] = None,
+    key_prescaled: bool = False,
 ) -> jax.Array:
   """TPU SplashAttention with a static 2D NumPy boolean mask `(L, L)`, skipping masked-out tiles."""
   mesh = jax.sharding.get_abstract_mesh()
   # [B, S, H, D] -> [B, H, S, D] with K pre-scaled for SplashAttention.
   q = jnp.transpose(query, (0, 2, 1, 3))
-  k = jnp.transpose(key, (0, 2, 1, 3)) * jnp.asarray(scale, dtype=key.dtype)
+  k = jnp.transpose(key, (0, 2, 1, 3))
+  if not key_prescaled:
+    k = k * jnp.asarray(scale, dtype=key.dtype)
   v = jnp.transpose(value, (0, 2, 1, 3))
   q_len, kv_len = q.shape[2], k.shape[2]
   block_sizes = dataclasses.replace(
@@ -292,11 +297,14 @@ def _splash_dynamic_mask_attention(
     block_size: int,
     q_spec: P,
     residual_checkpoint_name: Optional[str] = "self_attn",
+    key_prescaled: bool = False,
 ) -> jax.Array:
   """TPU SplashAttention with dynamic per-step compact sparse `MaskInfo` pytrees (zero recompilation)."""
   mesh = jax.sharding.get_abstract_mesh()
   q = jnp.transpose(query, (0, 2, 1, 3))
-  k = jnp.transpose(key, (0, 2, 1, 3)) * jnp.asarray(scale, dtype=key.dtype)
+  k = jnp.transpose(key, (0, 2, 1, 3))
+  if not key_prescaled:
+    k = k * jnp.asarray(scale, dtype=key.dtype)
   v = jnp.transpose(value, (0, 2, 1, 3))
   block_sizes = BlockSizes(
       block_q=block_size,
@@ -357,6 +365,32 @@ def _splash_dynamic_mask_attention(
   )(q, k, v, fwd_mask_dict, dkv_mask_dict)
   out = jnp.transpose(out, (0, 2, 1, 3))
   return out.reshape(out.shape[0], out.shape[1], -1)
+
+
+def _short_kv_cross_attention(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    *,
+    heads: int,
+    scale: float,
+    q_spec: P,
+    kv_spec: P,
+    residual_checkpoint_name: Optional[str] = None,
+) -> jax.Array:
+  """Unmasked cross-attention to short key sequences (<= 2048) via Pallas `short_kv_cross_attention`."""
+  mesh = jax.sharding.get_abstract_mesh()
+  q_spec3 = P(q_spec[0], q_spec[2], None)
+  kv_spec3 = P(kv_spec[0], kv_spec[2], None)
+
+  def local_attention(lq, lk, lv):
+    return short_kv_cross_attention.short_kv_cross_attention(
+        lq, lk, lv, scale=scale, heads=heads, residual_checkpoint_name=residual_checkpoint_name
+    ).astype(lq.dtype)
+
+  return jax.shard_map(
+      local_attention, mesh=mesh, in_specs=(q_spec3, kv_spec3, kv_spec3), out_specs=q_spec3, check_vma=False
+  )(query, key, value)
 
 
 # =============================================================================
@@ -503,7 +537,7 @@ class LingBotVAAttention(nnx.Module):
     self.sharding = sharding
     self.attention_op = AttentionOp(
         sharding=sharding,
-        attention_kernel=attention,
+        attention_kernel="flash" if attention == "wan_flash" else attention,
         scale=self.scale,
         heads=heads,
         dim_head=dim_head,
@@ -602,12 +636,26 @@ class LingBotVAAttention(nnx.Module):
     batch, q_len, _ = q_in.shape
     kv_len = k_in.shape[1]
 
-    query = checkpoint_name(self.norm_q(self.query(q_in).astype(jnp.float32)).astype(q_in.dtype), "query_proj")
-    key = checkpoint_name(self.norm_k(self.key(k_in).astype(jnp.float32)).astype(k_in.dtype), "key_proj")
+    use_splash_prescale = (
+        layer_k_cache is None
+        and self.attention in ("flash", "wan_flash")
+        and q_len >= self.flash_min_seq_length
+        and (dynamic_mask_pair is not None or splash_mask_np is not None)
+    )
+    query = checkpoint_name(
+        _bf16_cotangent_barrier(self.norm_q(self.query(q_in).astype(jnp.float32)).astype(q_in.dtype)), "query_proj"
+    )
+    key_norm = self.norm_k(self.key(k_in).astype(jnp.float32))
+    if use_splash_prescale:
+      # Fold the Splash softmax scale into norm_k's fusion before RoPE (RoPE is linear) to avoid a separate
+      # elementwise pass over transposed [B, H, S, D] keys.
+      key_norm = key_norm * jnp.asarray(self.scale, jnp.float32)
+    key = checkpoint_name(_bf16_cotangent_barrier(key_norm.astype(k_in.dtype)), "key_proj")
     value = checkpoint_name(self.value(v_in), "value_proj")
 
     # Under `wan_flash`, unmasked cross-attention to short text sequences (<= 2048) dispatches directly to
-    # `short_kv_cross_attention` in 3D `[B, S, H*D]` layout (avoiding [B, H, S, D] transposes and Splash overhead).
+    # Pallas `short_kv_cross_attention` in 3D `[B, S, H*D]` layout (avoiding [B, H, S, D] transposes).
+    kv_spec = self.attention_op.kv_spec
     if (
         rotary_emb is None
         and layer_k_cache is None
@@ -618,8 +666,17 @@ class LingBotVAAttention(nnx.Module):
         and kv_len <= 2048
         and q_len != kv_len
         and self.dim_head == 128
+        and kv_spec[2] is None
     ):
-      out = self.attention_op.apply_attention(query, key, value, attention_mask=None).astype(query.dtype)
+      out = _short_kv_cross_attention(
+          query,
+          key,
+          value,
+          heads=self.heads,
+          scale=self.scale,
+          q_spec=self.attention_op.q_spec,
+          kv_spec=kv_spec,
+      ).astype(query.dtype)
       out = checkpoint_name(self.proj_attn(out), "attn_output")
       return out, None, None
 
@@ -660,6 +717,7 @@ class LingBotVAAttention(nnx.Module):
             block_size=dyn_blk,
             q_spec=self.attention_op.q_spec,
             residual_checkpoint_name="self_attn" if rotary_emb is not None else "cross_attn",
+            key_prescaled=use_splash_prescale,
         ).astype(query.dtype)
       else:
         out = _dense_dynamic_mask_attention(
@@ -682,6 +740,7 @@ class LingBotVAAttention(nnx.Module):
           q_spec=self.attention_op.q_spec,
           residual_checkpoint_name="self_attn",
           segment_ids_1d=splash_segment_ids,
+          key_prescaled=use_splash_prescale,
       ).astype(query.dtype)
     elif attn_mask is not None and attn_mask.ndim == 4:
       # 4D Teacher-Forcing causal mask `(1 or B, 1, Q, KV)` used during training.

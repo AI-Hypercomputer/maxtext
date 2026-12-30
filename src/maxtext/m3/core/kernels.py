@@ -45,6 +45,7 @@ import functools
 import importlib
 import math
 import os
+import re
 import sys
 from typing import Any, Literal
 
@@ -443,6 +444,64 @@ def mesh_platform(mesh: Any = None, config: Any = None) -> str:
 def is_tpu_mesh(mesh: Any = None) -> bool:
   """Returns True when `mesh` targets real or virtual AOT TPU devices."""
   return mesh_platform(mesh) == "tpu"
+
+
+def _parse_tpu_generation(device_kind: str) -> int | None:
+  """Parses a TPU generation integer from a JAX `device_kind` string (e.g. 'TPU v4', 'TPU7x')."""
+  match = re.search(r"tpu[\s_-]*v?(\d+)", device_kind.lower())
+  return int(match.group(1)) if match else None
+
+
+def _mesh_device_kind(mesh: Any = None) -> str:
+  """`device_kind` of `mesh` or the active abstract / concrete mesh ('' if none), e.g. a virtual TPU mesh in AOT."""
+  active_mesh = _active_mesh_or_none(mesh)
+  if active_mesh is None:
+    return ""
+  devices = active_mesh.devices if isinstance(active_mesh, jax.sharding.Mesh) else None
+  if devices is not None and getattr(devices, "size", 0) > 0:
+    sample = devices.flat[0]
+  else:
+    sample = getattr(active_mesh, "abstract_device", None)
+  kind = getattr(sample, "device_kind", None)
+  return kind if isinstance(kind, str) else ""
+
+
+def _tpu_chip_version_name(device_kind: str) -> str | None:
+  """`pltpu.ChipVersion` value for a JAX TPU `device_kind` ('TPU v5 lite' -> 'v5e', 'TPU7x' -> '7x'), or None."""
+  kind = device_kind.lower()
+  gen = _parse_tpu_generation(kind)
+  if gen is None:
+    return None
+  lite = "lite" in kind
+  if gen == 4:
+    return "v4i" if lite else "v4"
+  if gen == 5:
+    return "v5e" if lite or "v5e" in kind else "v5p"
+  if gen == 6:
+    return "v6e"
+  if gen == 7:
+    return "7x" if "7x" in kind else "7"
+  return f"v{gen}" if gen < 4 else None
+
+
+def tpu_vmem_capacity_bytes(mesh: Any = None) -> int | None:
+  """VMEM bytes per TensorCore of the target TPU, or None if unknown.
+
+  On a live TPU backend: `pltpu.get_tpu_info()`. Otherwise (CPU AOT compilation for a virtual TPU mesh, unit tests):
+  `pltpu.get_tpu_info_for_chip()` for the chip in `mesh`'s (or the active mesh's) `device_kind`; None without a TPU
+  mesh. Kernels with chip-specific VMEM budgets select them from this.
+  """
+  from jax.experimental.pallas import tpu as pltpu  # pylint: disable=import-outside-toplevel
+
+  try:
+    if jax.default_backend() == "tpu":
+      return int(pltpu.get_tpu_info().vmem_capacity_bytes)
+    chip = _tpu_chip_version_name(_mesh_device_kind(mesh))
+    if chip is None:
+      return None
+    return int(pltpu.get_tpu_info_for_chip(pltpu.ChipVersion(chip), 1).vmem_capacity_bytes)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
 
 
 def is_gpu_mesh(mesh: Any = None) -> bool:
