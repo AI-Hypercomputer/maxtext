@@ -22,7 +22,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-from maxtext.checkpoint_conversion.utils.param_mapping import WAN2_2_S2V_HF_TO_MAXTEXT
+from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSER_TO_MAXTEXT
 from maxtext.inference import aot_cache
 from maxtext.m3.configs.diffusers_config import DiffusionConfig
 from maxtext.m3.diffuser_pipelines.pipeline_utils import (
@@ -195,12 +195,14 @@ def _create_sharded_s2v_transformer(
   logical_sharding = dict(nnx.to_flat_state(state_shardings(state, mesh)))
   state = dict(nnx.to_flat_state(state))
 
+  fp32_keywords = DIFFUSER_TO_MAXTEXT.from_config(config).FP32_PARAM_KEYWORDS
+
   def _cast_s2v(path, x):
     return cast_with_exclusion(
         path,
         np.asarray(x),
         config.transformer.weights_dtype,
-        extra_exclusions=WAN2_2_S2V_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS,
+        extra_exclusions=fp32_keywords,
     )
 
   params = jax.tree_util.tree_map_with_path(_cast_s2v, params)

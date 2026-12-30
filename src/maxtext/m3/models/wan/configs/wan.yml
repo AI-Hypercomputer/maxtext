@@ -166,6 +166,7 @@ autoencoder:
 
 text_encoder:
   text_encoder_type: "umt5"
+  text_encoder_class: maxtext.m3.models.wan.text_encoder_wan.UMT5EncoderModel
   text_encoder_dtype: "float32"
   tokenizer_subfolder: "tokenizer"
   max_sequence_length: 512
@@ -366,3 +367,24 @@ checkpoint:
   lightning_from_pt: True
   lightning_repo: ""
   lightning_ckpt: ""
+
+param_mapping:
+  components:
+    transformer: ${transformer.transformer_class}
+    vae: ${autoencoder.vae_class}
+    text_encoder: ${text_encoder.text_encoder_class}
+    image_encoder: ${image_encoder.image_encoder_class}
+    audio_encoder: ${audio_encoder.audio_encoder_class}
+  fp32_param_keywords: ["norm", "condition_embedder", "scale_shift_table"]
+  supports_scan_layers: True
+  component_mappings:
+    transformer:
+      preset: "wan_transformer"
+    vae:
+      preset: "wan_vae"
+    text_encoder:
+      preset: "umt5"
+    image_encoder:
+      preset: "clip_vision"
+  native_component_layout: null
+  native_download_patterns: null

@@ -65,7 +65,7 @@ import PIL
 
 # Params whose path matches any of these keywords are kept in float32 by
 # cast_with_exclusion regardless of weights_dtype (mirrors
-# WAN2_1_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS used at conversion time).
+# DIFFUSER_TO_MAXTEXT.DEFAULT_FP32_PARAM_KEYWORDS used at conversion time).
 _CAST_EXCLUSION_KEYWORDS = (
     "norm",  # For all LayerNorm/GroupNorm layers
     "condition_embedder",  # The entire time/text conditioning module

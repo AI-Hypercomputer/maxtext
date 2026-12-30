@@ -15,10 +15,10 @@
 """Universal Hugging Face Diffusers checkpoint converter and manager.
 
 Converts a multi-component diffusers checkpoint (e.g. `transformer/`, `vae/`, `text_encoder/` sub-folders of
-safetensors) into one MaxText Orbax checkpoint, using the per-model mapping class registered in
-`param_mapping.DIFFUSERS_PARAM_MAPPING` (keyed by `model_name`). Each component is stored as two Orbax
-items, `<component>_state` (the NNX param tree) and `<component>_config` (the model config), so inference
-only restores the checkpoint and never reads safetensors.
+safetensors) into one MaxText Orbax checkpoint, using the unified `param_mapping.DIFFUSER_TO_MAXTEXT`
+mapper configured by `DiffusionConfig.param_mapping` in each model's YAML file. Each component is stored as
+two Orbax items, `<component>_state` (the NNX param tree) and `<component>_config` (the model config), so
+inference only restores the checkpoint and never reads safetensors.
 
 Usage:
   python src/maxtext/checkpoint_conversion/to_maxtext_diffusers.py <model.yml> \
@@ -39,7 +39,7 @@ from flax.traverse_util import flatten_dict
 from huggingface_hub import snapshot_download
 import jax
 import jax.numpy as jnp
-from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING
+from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSER_TO_MAXTEXT
 from maxtext.checkpoint_conversion.utils.utils import (
     PthReader,
     apply_hook_fns,
@@ -445,13 +445,7 @@ def convert_diffusers_states(config) -> dict:
 
   Returns a dict laid out like a restored checkpoint: `{"<component>_state": ..., "<component>_config": ...}`.
   """
-  model_name = config.pipeline.model_name
-  if model_name not in DIFFUSERS_PARAM_MAPPING:
-    raise ValueError(
-        f"No diffusers parameter mapping registered for model_name '{model_name}'."
-        f" Registered: {sorted(DIFFUSERS_PARAM_MAPPING)} (param_mapping.DIFFUSERS_PARAM_MAPPING)."
-    )
-  mapping_cls = DIFFUSERS_PARAM_MAPPING[model_name]
+  mapping_cls = DIFFUSER_TO_MAXTEXT.from_config(config)
   token = config.hf_access_token or os.environ.get("HF_TOKEN")
   native_layout = getattr(mapping_cls, "NATIVE_COMPONENT_LAYOUT", None)
   allow_patterns = getattr(mapping_cls, "NATIVE_DOWNLOAD_PATTERNS", None)

@@ -31,7 +31,7 @@ from maxtext.checkpoint_conversion.to_maxtext_diffusers import (
     _native_section_config,
     model_init_config,
 )
-from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING, WAN2_2_S2V_HF_TO_MAXTEXT
+from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSER_TO_MAXTEXT
 from maxtext.checkpoint_conversion.utils.utils import PthReader, validate_and_filter_param_map_keys
 from maxtext.inference import sample
 from maxtext.m3.configs import config as config_lib
@@ -109,7 +109,8 @@ def test_wan_s2v_forward_shapes():
 
 
 def test_wan_s2v_param_mapping_coverage():
-  assert DIFFUSERS_PARAM_MAPPING["wan2.2-s2v"] is WAN2_2_S2V_HF_TO_MAXTEXT
+  yml_path = os.path.join("src", "maxtext", "m3", "models", "wan", "configs", "wan2.2-s2v-14b.yml")
+  mapper = DIFFUSER_TO_MAXTEXT.from_config(config_lib.initialize(["x", yml_path], unittest=True))
 
   cases = [
       ("transformer", WanS2VModel, _TINY_S2V_CONFIG),
@@ -120,12 +121,12 @@ def test_wan_s2v_param_mapping_coverage():
   for comp, cls, raw_cfg in cases:
     cfg = model_init_config(cls, raw_cfg)
     target_shapes = _abstract_param_shapes(cls, cfg, scan_layers=False)
-    pmap = WAN2_2_S2V_HF_TO_MAXTEXT.param_mapping(comp, cfg, scan_layers=False)
+    pmap = mapper.param_mapping(comp, cfg, scan_layers=False)
     matched = validate_and_filter_param_map_keys(pmap.keys(), set(target_shapes))
     assert set(matched) == set(target_shapes), f"Coverage mismatch for {comp}"
 
   with pytest.raises(ValueError, match="scan_layers=True"):
-    WAN2_2_S2V_HF_TO_MAXTEXT.param_mapping("transformer", _TINY_S2V_CONFIG, scan_layers=True)
+    mapper.param_mapping("transformer", _TINY_S2V_CONFIG, scan_layers=True)
   with pytest.raises(ValueError, match="scan_layers=True"):
     wan_s2v_pipeline._create_sharded_s2v_transformer(  # pylint: disable=protected-access
         mesh=None,

@@ -23,7 +23,7 @@ repeats one batch, an overfitting check).
 The loop is model-agnostic except for the transformer kwargs; `config.model_name` selects the model through the
 existing diffusion registries:
 
-- `DIFFUSERS_PARAM_MAPPING[model_name].COMPONENTS` names the transformer and VAE classes. The batch shapes come from
+- `DIFFUSER_TO_MAXTEXT.from_config(config).COMPONENTS` names the transformer and VAE classes. The batch shapes come from
   their static `vae_cls.latent_shape(vae_config, ...)` and `transformer_cls.text_embedding_shape(...)`.
 - the transformer kwargs come from the Wan pipeline's `_wan_model_kwargs` (TODO: a model-agnostic pipeline hook), so
   training and sampling build the same model; the loop adds `remat_policy` (`REMAT_POLICIES`).
@@ -75,7 +75,7 @@ from maxtext.checkpoint_conversion.to_maxtext_diffusers import (
     model_init_config,
     save_diffusers_checkpoint,
 )
-from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING
+from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSER_TO_MAXTEXT
 from maxtext.m3.configs import config as config_lib
 from maxtext.m3.core.sharding import mesh_from_config
 from maxtext.m3.diffuser_pipelines.pipeline_utils import (
@@ -323,14 +323,19 @@ def place_state(obj, state_filter, mesh: Mesh):
 
 
 def export_for_inference(
-    export_dir: str, model, transformer_config: dict, source_checkpoint_dir: str, model_name: str, weights_dtype
+    export_dir: str,
+    model,
+    transformer_config: dict,
+    source_checkpoint_dir: str,
+    mapper: DIFFUSER_TO_MAXTEXT,
+    weights_dtype,
 ) -> None:
   """Writes the trained transformer in the converted layout `sample.py` reads, plus the source checkpoint's other
   items (VAE, text encoder, scheduler) when there is one.
 
   Each param is stored in the dtype the source checkpoint stored it in (e.g. norms in float32, the rest in the
   converter's `weights_dtype`), since the inference pipeline expects the checkpoint's dtypes; without a source
-  checkpoint, in the converter's dtype for `weights_dtype` (`param_mapping.<model>.param_dtype`).
+  checkpoint, in the converter's dtype for `weights_dtype` (`mapper.param_dtype`).
   `transformer_config` must carry the param layout (`scan_layers`) the export is written in.
   """
   source_step, source_dtypes = None, {}
@@ -338,10 +343,9 @@ def export_for_inference(
     manager, source_step = _latest(source_checkpoint_dir, "transformer_state")
     metadata = _get_item_from_composite(manager.item_metadata(source_step), "transformer_state")
     source_dtypes = {_param_path(path): meta.dtype for path, meta in jax.tree_util.tree_flatten_with_path(metadata)[0]}
-  mapping = DIFFUSERS_PARAM_MAPPING[model_name]
 
   def stored(path: tuple, value: jax.Array) -> jax.Array:
-    dtype = source_dtypes.get(path) or mapping.param_dtype("transformer", "-".join(map(str, path)), weights_dtype)
+    dtype = source_dtypes.get(path) or mapper.param_dtype("transformer", "-".join(map(str, path)), weights_dtype)
     return value if dtype is None else value.astype(dtype)
 
   params = nnx.to_flat_state(nnx.state(model, nnx.Param))
@@ -407,7 +411,8 @@ def train_loop(config) -> float:
 
   mesh = mesh_from_config(config.device)
   checkpoint_dir = config.checkpoint.checkpoint_directory or ""
-  components = DIFFUSERS_PARAM_MAPPING[config.pipeline.model_name].COMPONENTS
+  mapper = DIFFUSER_TO_MAXTEXT.from_config(config)
+  components = mapper.COMPONENTS
   transformer_cls, vae_cls = _import_class(components["transformer"]), _import_class(components["vae"])
   # The yml's `transformer` / `autoencoder` blocks; a checkpoint's take precedence, as they fix the architecture.
   # Exclude runtime objects so `transformer_config` stays JSON-serializable for export.
@@ -503,9 +508,7 @@ def train_loop(config) -> float:
     # The export records the param layout it is written in, so `sample.py` (or a resumed run) restores it with any
     # `scan_layers` setting; a from-scratch `transformer_config` (the yml's) has none.
     exported_config = {**transformer_config, "scan_layers": kwargs["scan_layers"]}
-    export_for_inference(
-        export_dir, model, exported_config, checkpoint_dir, config.pipeline.model_name, config.transformer.weights_dtype
-    )
+    export_for_inference(export_dir, model, exported_config, checkpoint_dir, mapper, config.transformer.weights_dtype)
     max_logging.log(f"loop_diffusers: exported the trained checkpoint for sample.py to {export_dir}")
     return loss
 
