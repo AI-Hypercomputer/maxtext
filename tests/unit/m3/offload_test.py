@@ -34,6 +34,7 @@ import numpy as np
 from maxtext.common import train_state_nnx
 from maxtext.common.common_types import MODEL_MODE_PREFILL, MODEL_MODE_TRAIN, UntrainableParam
 from maxtext.configs import pyconfig
+from maxtext.m3.core.data import Batch
 from maxtext.m3.core.sharding import (
     TensorType,
     allow_unsharded_construction,
@@ -662,11 +663,14 @@ class RuntimeHbmTelemetryTest(parameterized.TestCase):
         data_spec = sharding("tokens", ("batch", "length"), TensorType.ACTIVATION)
         data_sharding = NamedSharding(tpu_mesh, data_spec)
         batch_shape = (int(cfg.per_device_batch_size) * len(topo.devices), int(cfg.max_target_length))
-        batch = {
-            "inputs": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-            "targets": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-            "positions": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-        }
+        i32_sds = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding)
+        batch = Batch(
+            inputs=i32_sds,
+            targets=i32_sds,
+            positions=i32_sds,
+            segment_ids=i32_sds,
+            weights=jax.ShapeDtypeStruct(batch_shape, jnp.float32, sharding=data_sharding),
+        )
         abs_model, abs_opt = nnx.eval_shape(lambda: loop.setup_model(cfg, tpu_mesh))
         lowered = loop.train_step.lower(abs_model, abs_opt, batch)
       compiled = lowered.compile()
@@ -1054,11 +1058,14 @@ class RuntimeHbmTelemetryTest(parameterized.TestCase):
         data_spec = sharding("tokens", ("batch", "length"), TensorType.ACTIVATION)
         data_sharding = NamedSharding(tpu_mesh, data_spec)
         batch_shape = (int(cfg.per_device_batch_size) * len(topo.devices), int(cfg.max_target_length))
-        batch = {
-            "inputs": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-            "targets": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-            "positions": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-        }
+        i32_sds = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding)
+        batch = Batch(
+            inputs=i32_sds,
+            targets=i32_sds,
+            positions=i32_sds,
+            segment_ids=i32_sds,
+            weights=jax.ShapeDtypeStruct(batch_shape, jnp.float32, sharding=data_sharding),
+        )
         abs_model, abs_opt = nnx.eval_shape(lambda: loop.setup_model(cfg, tpu_mesh))
         compiled = loop.train_step.lower(abs_model, abs_opt, batch).compile()
       row = memory_report.memory_report({"update": compiled}, {})[0]
@@ -1856,8 +1863,29 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
           self.assertIn(raw.sharding.memory_kind, (None, "device"))
       self.assertEqual(post_host_opt, 2)
 
-      # Negative control: reuse compiled `loop.train_step` on copied state so perturbing PLE breaks parity.
+      # Regression for packed/interior-zero `segment_ids`: `train_step` must forward `batch.segment_ids`
+      # to selective-offload pre-gather so offload-on and offload-off match when `0` precedes live tokens.
       step0_batch = loop.make_synthetic_batch(cfg_off, mesh, sharding, jax.random.key(10))
+      interior_seg = jax.device_put(
+          jnp.broadcast_to(jnp.array([[1, 1, 0, 1, 1, 1, 1, 1]], dtype=jnp.int32), step0_batch.segment_ids.shape),
+          step0_batch.segment_ids.sharding,
+      )
+      non_eos_inputs = jax.device_put(
+          jnp.where(step0_batch.inputs < 5, 5, step0_batch.inputs),
+          step0_batch.inputs.sharding,
+      )
+      interior_zero_batch = Batch(
+          inputs=non_eos_inputs,
+          targets=step0_batch.targets,
+          positions=step0_batch.positions,
+          segment_ids=interior_seg,
+          weights=step0_batch.weights,
+      )
+      loss_off_zero = float(loop.train_step(m_off, opt_off, interior_zero_batch))
+      loss_on_zero = float(loop.train_step(m_on, opt_on, interior_zero_batch))
+      np.testing.assert_allclose(loss_on_zero, loss_off_zero, rtol=1e-5, atol=1e-5)
+
+      # Negative control: reuse compiled `loop.train_step` on copied state so perturbing PLE breaks parity.
       gdef_on, st_on = nnx.split((m_on, opt_on))
       st_pert = jax.tree.map(
           lambda x: jax.device_put(np.asarray(x), x.sharding) if isinstance(x, jax.Array) else x, st_on
@@ -1899,7 +1927,14 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
     sharding = sharding_from_config(cfg_default)
     b_sh = NamedSharding(mesh, loop.batch_spec(sharding))
     bs = (int(cfg_default.global_batch_size_to_train_on), int(cfg_default.max_target_length))
-    batch = {k: jax.ShapeDtypeStruct(bs, jnp.int32, sharding=b_sh) for k in ("inputs", "targets", "positions")}
+    i32_sds = jax.ShapeDtypeStruct(bs, jnp.int32, sharding=b_sh)
+    batch = Batch(
+        inputs=i32_sds,
+        targets=i32_sds,
+        positions=i32_sds,
+        segment_ids=i32_sds,
+        weights=jax.ShapeDtypeStruct(bs, jnp.float32, sharding=b_sh),
+    )
 
     def _compile_hlo(cfg):
       with jax.set_mesh(mesh):
@@ -2056,11 +2091,14 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
       data_spec = sharding("tokens", ("batch", "length"), TensorType.ACTIVATION)
       data_sharding = NamedSharding(tpu_mesh, data_spec)
       batch_shape = (int(cfg.per_device_batch_size) * len(topo.devices), int(cfg.max_target_length))
-      batch = {
-          "inputs": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-          "targets": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-          "positions": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-      }
+      i32_sds = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding)
+      batch = Batch(
+          inputs=i32_sds,
+          targets=i32_sds,
+          positions=i32_sds,
+          segment_ids=i32_sds,
+          weights=jax.ShapeDtypeStruct(batch_shape, jnp.float32, sharding=data_sharding),
+      )
       abs_model, abs_opt = nnx.eval_shape(lambda: loop.setup_model(cfg, tpu_mesh))
       ple_paths = m3_offload._match_param_paths(  # pylint: disable=protected-access
           nnx.state(abs_model, nnx.Param),
@@ -2862,12 +2900,12 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
       self.assertEqual(m_on.token_embedder.embedding[...].sharding.memory_kind, "device")
       batch = loop.make_synthetic_batch(cfg_tied_off, t_mesh, t_sharding, jax.random.key(9))
       np.testing.assert_allclose(
-          np.asarray(m_on(batch["inputs"], batch["positions"]).logits),
-          np.asarray(m_off(batch["inputs"], batch["positions"]).logits),
+          np.asarray(m_on(batch.inputs, batch.positions).logits),
+          np.asarray(m_off(batch.inputs, batch.positions).logits),
           rtol=1e-5,
           atol=1e-5,
       )
-      hidden = jnp.ones((batch["inputs"].shape[0], 4, int(cfg_tied_off.base_emb_dim)), dtype=jnp.float32)
+      hidden = jnp.ones((batch.inputs.shape[0], 4, int(cfg_tied_off.base_emb_dim)), dtype=jnp.float32)
       hidden = jax.device_put(
           hidden,
           NamedSharding(t_mesh, t_sharding("embedded_inputs", ("batch", "norm_length", "embed"), TensorType.ACTIVATION)),
@@ -2936,11 +2974,14 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
         data_spec = sharding("tokens", ("batch", "length"), TensorType.ACTIVATION)
         data_sharding = NamedSharding(tpu_mesh, data_spec)
         batch_shape = (int(cfg.per_device_batch_size) * len(topo.devices), int(cfg.max_target_length))
-        batch = {
-            "inputs": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-            "targets": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-            "positions": jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding),
-        }
+        i32_sds = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=data_sharding)
+        batch = Batch(
+            inputs=i32_sds,
+            targets=i32_sds,
+            positions=i32_sds,
+            segment_ids=i32_sds,
+            weights=jax.ShapeDtypeStruct(batch_shape, jnp.float32, sharding=data_sharding),
+        )
         compiled = loop.train_step.lower(abs_model, abs_opt, batch).compile()
         self.assertNotIn("MegaScaleCollective", compiled.as_text())
         return compiled.memory_analysis()

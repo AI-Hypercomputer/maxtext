@@ -115,6 +115,7 @@ from maxtext.m3.configs import cli_parser
 from maxtext.m3.configs.pyconfig_bridge import to_pyconfig
 from maxtext.m3.configs.training_config import validate_training_config
 from maxtext.m3.core import kernels as m3_kernels
+from maxtext.m3.core.data import Batch
 from maxtext.m3.core.sharding import (
     Sharding,
     TensorType,
@@ -197,19 +198,27 @@ def _synthetic_batch_fn(batch_size: int, seq_len: int, vocab_size: int, mesh: Me
   letting XLA drop size-1 axes.
   """
 
-  def body(key: jax.Array) -> dict[str, jax.Array]:
+  def body(key: jax.Array) -> Batch:
     tokens = jax.random.randint(key, (batch_size, seq_len + 1), 0, vocab_size, dtype=jnp.int32)
     positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch_size, seq_len))
-    return {"inputs": tokens[:, :-1], "targets": tokens[:, 1:], "positions": positions}
+    return Batch(
+        inputs=tokens[:, :-1],
+        targets=tokens[:, 1:],
+        positions=positions,
+        segment_ids=jnp.ones((batch_size, seq_len), dtype=jnp.int32),
+        weights=jnp.ones((batch_size, seq_len), dtype=jnp.float32),
+    )
 
   return jax.jit(body, out_shardings=NamedSharding(mesh, project_spec_to_mesh(spec, mesh)))
 
 
-def make_synthetic_batch(config, mesh: Mesh, spec: P | Sharding, key: jax.Array) -> dict[str, jax.Array]:
+def make_synthetic_batch(config, mesh: Mesh, spec: P | Sharding, key: jax.Array) -> Batch:
   """Random token batch, laid out as `spec` (`batch_spec` of the strategy).
 
   Targets are the inputs shifted left by one, so the loss is ordinary
-  next-token prediction rather than a constant.
+  next-token prediction rather than a constant. Populates all-ones
+  `segment_ids` (matching the segment-aware attention path used by `train.py`,
+  rather than `segment_ids=None`).
   """
   spec_p = batch_spec(spec) if isinstance(spec, Sharding) else spec
   fn = _synthetic_batch_fn(

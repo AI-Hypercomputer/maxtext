@@ -37,6 +37,7 @@ import numpy as np
 import pytest
 
 from maxtext.m3 import models as m3_models
+from maxtext.m3.core.data import Batch
 from maxtext.m3.core.sharding import create_mesh, sharding_from_config
 from maxtext.m3.infra import quantization
 from maxtext.m3.infra import scan as m3_scan
@@ -289,11 +290,17 @@ class QuantizationTest(parameterized.TestCase):
   def test_int8_forward_and_backward_stay_close_to_bf16(self):
     config, model = self._model(quantization="int8")
     tokens = jax.random.randint(jax.random.key(0), (2, 9), 0, config.vocab_size)
-    batch = {"inputs": tokens[:, :-1], "targets": tokens[:, 1:], "positions": jnp.broadcast_to(jnp.arange(8), (2, 8))}
-    reference = model(batch["inputs"], batch["positions"]).logits
+    batch = Batch(
+        inputs=tokens[:, :-1],
+        targets=tokens[:, 1:],
+        positions=jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (2, 8)),
+        segment_ids=jnp.ones((2, 8), dtype=jnp.int32),
+        weights=jnp.ones((2, 8), dtype=jnp.float32),
+    )
+    reference = model(batch.inputs, batch.positions).logits
 
     quantized = quantization.maybe_quantize(model, config, *quantization.example_inputs(config))
-    logits = quantized(batch["inputs"], batch["positions"]).logits
+    logits = quantized(batch.inputs, batch.positions).logits
     self.assertFalse(np.array_equal(np.asarray(logits), np.asarray(reference)), "int8 had no effect")
     np.testing.assert_allclose(logits, reference, rtol=0.2, atol=0.5)
 

@@ -30,6 +30,7 @@ from jax.sharding import PartitionSpec as P
 from maxtext.layers import quantizations as legacy_quantizations
 from maxtext.m3 import models as m3_models
 from maxtext.m3.configs.moe_config import MoEConfig
+from maxtext.m3.core.data import Batch
 from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.infra import offload as m3_offload
@@ -695,13 +696,16 @@ class InterfacesTest(absltest.TestCase):
           compile_cfg,
           mesh,
       )
-      loop_batch = {
-          "inputs": inputs,
-          "positions": positions,
-          "targets": jnp.roll(inputs, -1, axis=-1),
-          "segment_ids": seg,
-      }
-      seen_loop_args: list[tuple[jax.Array | None, jax.Array | None, bool]] = []
+      loop_extras = {"images": jnp.zeros((1, 2, 4), dtype=jnp.float32)}
+      loop_batch = Batch(
+          inputs=inputs,
+          positions=positions,
+          targets=jnp.roll(inputs, -1, axis=-1),
+          segment_ids=seg,
+          weights=(seg != 0).astype(jnp.float32),
+          extras=loop_extras,
+      )
+      seen_loop_args: list[tuple[jax.Array | None, jax.Array | None, Mapping[str, jax.Array] | None, bool]] = []
 
       class _LoopCausalLM(_TinyCausalLM):
         """`_TinyCausalLM` toggling `aux_loss` and recording `m3/train/loop.loss_fn` args."""
@@ -722,7 +726,7 @@ class InterfacesTest(absltest.TestCase):
             return_logits: bool = True,
             deterministic: bool = True,
         ) -> CausalLMOutput:
-          seen_loop_args.append((seg_ids, targets, deterministic))
+          seen_loop_args.append((seg_ids, targets, extras, deterministic))
           out = super().__call__(
               inp,
               pos,
@@ -745,28 +749,18 @@ class InterfacesTest(absltest.TestCase):
 
       aux_loop_model = _LoopCausalLM(vocab_size=16, hidden_size=8, emit_aux=True, rngs=nnx.Rngs(0))
       nnx.update(aux_loop_model, nnx.state(no_aux_model))
-      expected_aux = aux_loop_model(inputs, positions, seg, targets=loop_batch["targets"], deterministic=False).aux_loss
+      expected_aux = aux_loop_model(inputs, positions, seg, targets=loop_batch.targets, deterministic=False).aux_loss
       assert expected_aux is not None
       self.assertGreater(float(expected_aux), 0.0)
       seen_loop_args.clear()
       total_loop_loss = m3_loop.loss_fn(aux_loop_model, loop_batch)
       np.testing.assert_allclose(float(total_loop_loss), float(ce_only_loss + expected_aux), rtol=1e-5, atol=1e-5)
       self.assertLen(seen_loop_args, 1)
-      got_seg, got_targets, got_det = seen_loop_args[0]
-      self.assertIs(got_seg, loop_batch["segment_ids"])
-      self.assertIs(got_targets, loop_batch["targets"])
+      got_seg, got_targets, got_extras, got_det = seen_loop_args[0]
+      self.assertIs(got_seg, loop_batch.segment_ids)
+      self.assertIs(got_targets, loop_batch.targets)
+      self.assertIs(got_extras, loop_extras)
       self.assertFalse(got_det)
-
-      seen_loop_args.clear()
-      seg_fallback_batch = {
-          "inputs": inputs,
-          "positions": positions,
-          "targets": loop_batch["targets"],
-          "inputs_segmentation": seg,
-      }
-      fallback_loss = m3_loop.loss_fn(aux_loop_model, seg_fallback_batch)
-      np.testing.assert_allclose(float(fallback_loss), float(total_loop_loss), rtol=1e-5, atol=1e-5)
-      self.assertIs(seen_loop_args[0][0], seg)
 
 
 _FAMILY_TO_PRESET: dict[str, tuple[str, dict[str, Any]]] = {

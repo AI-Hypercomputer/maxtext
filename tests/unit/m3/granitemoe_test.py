@@ -54,6 +54,7 @@ from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.core.data import Batch
 from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.models.granitemoe import checkpoint_mappings_granitemoe
 from maxtext.m3.models.granitemoe import granitemoe_config
@@ -1226,11 +1227,13 @@ class GraniteMoeConformanceTest(absltest.TestCase):
         ocp_v1.training.pathways = type("_StubPathways", (), {"Snapshotter": object})()  # type: ignore[attr-defined]
       from maxtext.m3.train import loop as m3_loop  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
-      loop_batch = {
-          "inputs": jnp.ones((2, 8), dtype=jnp.int32),
-          "positions": jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (2, 8)),
-          "targets": jnp.ones((2, 8), dtype=jnp.int32),
-      }
+      loop_batch = Batch(
+          inputs=jnp.ones((2, 8), dtype=jnp.int32),
+          positions=jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (2, 8)),
+          targets=jnp.ones((2, 8), dtype=jnp.int32),
+          segment_ids=jnp.ones((2, 8), dtype=jnp.int32),
+          weights=jnp.ones((2, 8), dtype=jnp.float32),
+      )
       loop_loss_0 = m3_loop.loss_fn(mini_m3, loop_batch)
       self.assertEqual(loop_loss_0.shape, ())
       self.assertTrue(bool(np.isfinite(np.asarray(loop_loss_0))))
@@ -2728,7 +2731,13 @@ class GraniteMoeCausalLMContractTest(absltest.TestCase):
     inputs = jax.random.randint(jax.random.key(5), (batch_size, seq_len), 1, int(cfg.vocab_size), dtype=jnp.int32)
     targets = jnp.roll(inputs, shift=-1, axis=-1)
     positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch_size, seq_len))
-    batch = {"inputs": inputs, "targets": targets, "positions": positions}
+    batch = Batch(
+        inputs=inputs,
+        targets=targets,
+        positions=positions,
+        segment_ids=jnp.ones((batch_size, seq_len), dtype=jnp.int32),
+        weights=jnp.ones((batch_size, seq_len), dtype=jnp.float32),
+    )
 
     step_fn = nnx.jit(nnx.value_and_grad(m3_setup.loss_fn))
     det_fn = nnx.jit(lambda m: m(inputs, positions, deterministic=True).logits)
