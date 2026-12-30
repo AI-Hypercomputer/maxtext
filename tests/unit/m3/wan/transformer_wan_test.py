@@ -29,6 +29,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 import numpy as np
 
+from maxtext.m3.configs import config as config_lib
 from maxtext.m3.models.wan import transformer_wan
 from maxtext.m3.models.wan import utils_wan
 from maxtext.m3.models.wan.transformer_wan import (
@@ -373,8 +374,6 @@ class FlashAttentionEquivalenceTest(unittest.TestCase):
     # Full-precision matmuls: TPU's default float32 matmul precision (bf16 passes) alone differs by ~1e-2.
     with jax.set_mesh(_single_device_mesh()), jax.default_matmul_precision("float32"):
       dot = WanModel(rngs=nnx.Rngs(0), attention="dot_product", scan_layers=False, **_CONFIG)
-      from maxtext.m3.configs import config as config_lib  # pylint: disable=import-outside-toplevel
-
       rules = config_lib.initialize(["", utils_wan.WAN21_CONFIG_PATH], unittest=True).device.logical_axis_rules
       flash = WanModel(
           rngs=nnx.Rngs(0),
@@ -390,6 +389,79 @@ class FlashAttentionEquivalenceTest(unittest.TestCase):
       # Under jit, as in the pipeline: eager `with_sharding_constraint` rejects single-device inputs.
       actual = np.asarray(nnx.jit(lambda model, *args: model(*args))(flash, latents, timestep, text))
     np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=2e-3)
+
+
+def _rel_l2(actual, expected):
+  actual, expected = np.asarray(actual, np.float64), np.asarray(expected, np.float64)
+  return float(np.linalg.norm(actual - expected) / max(np.linalg.norm(expected), 1e-30))
+
+
+# Tiny Wan transformer with the `wan_flash` kernels' head_dim 128; 2 x 10 x 12 latents -> 2 x 5 x 6 = 60 video
+# tokens, which `WanModel` pads once to the kernel's length (`pad_tokens_for_wan_flash`) and slices off before the head.
+_WAN_FLASH_CONFIG = {
+    "attention_head_dim": 128,
+    "cross_attn_norm": True,
+    "eps": 1e-6,
+    "ffn_dim": 512,
+    "freq_dim": 32,
+    "in_channels": 4,
+    "num_attention_heads": 2,
+    "num_layers": 2,
+    "out_channels": 4,
+    "patch_size": [1, 2, 2],
+    "qk_norm": "rms_norm_across_heads",
+    "rope_max_seq_len": 64,
+    "text_dim": 64,
+}
+
+
+@pytest.mark.tpu_only
+class WanFlashModelTest(parameterized.TestCase):
+  """`attention="wan_flash"` (the `fixed_max_flash_attention` / `short_kv_cross_attention` kernels, TPU only)
+  matches `dot_product` on the same weights: output and parameter gradients."""
+
+  @parameterized.named_parameters(
+      ("pad_tokens_once", True, 0),
+      ("pad_in_kernel", False, 0),
+      # Self attention falls back to dot_product (sequences < flash_min_seq_length) after WanModel padded the tokens:
+      # the fallback must mask the padding too.
+      ("padded_fallback", True, 10**6),
+  )
+  def test_matches_dot_product(self, pad_tokens, flash_min_seq_length):
+    latents = jax.random.normal(jax.random.key(0), (2, _WAN_FLASH_CONFIG["in_channels"], 2, 10, 12))
+    timestep = jnp.array([500.0, 20.0])
+    text = jax.random.normal(jax.random.key(1), (2, 32, _WAN_FLASH_CONFIG["text_dim"]))
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]).reshape((1, 1, 1, 1)), utils_wan.WAN_MESH_AXES)
+    sharding = utils_wan.WanSharding.from_rules(
+        config_lib.initialize(["", utils_wan.WAN21_CONFIG_PATH], unittest=True).device.logical_axis_rules
+    )
+    with jax.set_mesh(mesh):
+      dot = WanModel(rngs=nnx.Rngs(0), attention="dot_product", sharding=sharding, scan_layers=False, **_WAN_FLASH_CONFIG)
+      fast = WanModel(
+          rngs=nnx.Rngs(0),
+          attention="wan_flash",
+          flash_min_seq_length=flash_min_seq_length,
+          pad_tokens_for_wan_flash=pad_tokens,
+          sharding=sharding,
+          scan_layers=False,
+          **_WAN_FLASH_CONFIG,
+      )
+      nnx.update(fast, nnx.state(dot, nnx.Param))
+
+      @nnx.jit
+      def loss_and_grads(model):
+        def loss(model):
+          out = model(latents, timestep, text)
+          return jnp.mean(jnp.square(out.astype(jnp.float32))), out
+
+        return nnx.value_and_grad(loss, has_aux=True)(model)
+
+      (_, out_ref), grads_ref = loss_and_grads(dot)
+      (_, out), grads = loss_and_grads(fast)
+    self.assertEqual(out.shape, latents.shape)
+    self.assertLess(_rel_l2(out, out_ref), 2e-2)
+    for (path, g), (_, g_ref) in zip(nnx.to_flat_state(grads), nnx.to_flat_state(grads_ref)):
+      self.assertLess(_rel_l2(g[...], g_ref[...]), 5e-2, str(path))
 
 
 # --- Attention kernels (`_apply_attention`): Tokamax dot-product and Splash flash attention ---
@@ -478,6 +550,15 @@ class SplashHelpersTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "Unexpected attention kernel"):
       _attend(q, k, v, "ulysses")
 
+  def test_divisible_by_shards(self):
+    n = len(jax.devices())
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()).reshape((1, 1, n, 1)), _MESH_AXES)
+    divisible = transformer_wan._divisible_by_shards  # pylint: disable=protected-access
+    with jax.set_mesh(mesh):
+      self.assertTrue(divisible((2, 4 * n, 8), P("data", "context")))
+      self.assertTrue(divisible((3, 5), P(None, None)))
+      self.assertEqual(divisible((2, 4 * n + 1, 8), P("data", ("fsdp", "context"))), n == 1)
+
 
 class DotProductAttentionTest(parameterized.TestCase):
   """The `dot_product` kernel (`tokamax.dot_product_attention`, runs on CPU) matches the NumPy reference."""
@@ -507,6 +588,55 @@ class DotProductAttentionTest(parameterized.TestCase):
     out = np.asarray(_attend(q, k, v, "dot_product", attention_mask=jnp.asarray(keep)))
     np.testing.assert_array_equal(out[1], 0)
 
+  def test_wan_flash_fallback_with_prescaled_key(self):
+    """`key_prescaled` k (softmax scale folded into the k norm) is not scaled again when wan_flash falls back."""
+    q, k, v = _attn_qkv(64, head_dim=16, kv_len=48)
+    scale = q.shape[-1] ** -0.5
+    # use_memory_efficient_attention routes "wan_flash" to the dot-product fallback (runs on CPU).
+    out = _attend(q, k * scale, v, "wan_flash", use_memory_efficient_attention=True, key_prescaled=True)
+    np.testing.assert_allclose(np.asarray(out), _attn_reference(q, k, v), rtol=1e-4, atol=1e-4)
+
+  def test_wan_flash_fallback_masks_model_padding(self):
+    """With `seq_real` (WanModel padded the tokens) a fallback kernel masks the padded keys: real rows are exact."""
+    q, k, v = _attn_qkv(64, head_dim=16)
+    # use_memory_efficient_attention routes "wan_flash" to the dot-product fallback (runs on CPU).
+    out = _attend(q, k, v, "wan_flash", use_memory_efficient_attention=True, seq_real=48)
+    expected = _attn_reference(q[:, :, :48], k[:, :, :48], v[:, :, :48])
+    np.testing.assert_allclose(np.asarray(out)[:, :48], expected, rtol=1e-4, atol=1e-4)
+
+
+class TrainingHelpersTest(unittest.TestCase):
+  """Model pieces used by the training-perf path that run on CPU."""
+
+  def test_bf16_cotangent_barrier_is_identity(self):
+    x = jax.random.normal(jax.random.key(0), (2, 8, 16), jnp.bfloat16)
+    barrier = transformer_wan._bf16_cotangent_barrier  # pylint: disable=protected-access
+    np.testing.assert_array_equal(np.asarray(barrier(x)), np.asarray(x))
+    w = jax.random.normal(jax.random.key(1), x.shape, jnp.float32)
+    grad = jax.grad(lambda x: jnp.sum(barrier(x).astype(jnp.float32) * w))(x)
+    np.testing.assert_array_equal(np.asarray(grad), np.asarray(w.astype(jnp.bfloat16)))
+
+  def test_ffn_seq_chunks_match_unchunked(self):
+    x = jax.random.normal(jax.random.key(0), (2, 12, 16))
+    whole = transformer_wan.WanFeedForward(rngs=nnx.Rngs(0), dim=16, inner_dim=32, activation_fn="gelu-approximate")
+    chunked = transformer_wan.WanFeedForward(
+        rngs=nnx.Rngs(0), dim=16, inner_dim=32, activation_fn="gelu-approximate", seq_chunks=3
+    )
+    np.testing.assert_allclose(np.asarray(chunked(x)), np.asarray(whole(x)), rtol=1e-6, atol=1e-6)
+
+  def test_wan_flash_padding_skipped_with_magcache(self):
+    """`skip_blocks` (MagCache) adds an unpadded cached residual, so wan_flash does not pad the tokens there."""
+    config = {**_CONFIG, "attention_head_dim": 128}  # the kernel's head_dim, where WanModel pads
+    latents, timestep, text = _inputs()
+    residual = jax.random.normal(jax.random.key(5), (_BATCH, _FRAMES * (_HEIGHT // 2) * (_WIDTH // 2), 256))
+    with jax.set_mesh(_single_device_mesh()):
+      dot = WanModel(rngs=nnx.Rngs(0), attention="dot_product", scan_layers=False, **config)
+      fast = WanModel(rngs=nnx.Rngs(0), attention="wan_flash", pad_tokens_for_wan_flash=True, scan_layers=False, **config)
+      self.assertTrue(fast.pad_tokens_for_wan_flash)
+      expected = dot(latents, timestep, text, skip_blocks=True, cached_residual=residual)
+      actual = fast(latents, timestep, text, skip_blocks=True, cached_residual=residual)
+    np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-6, atol=1e-6)
+
 
 @pytest.mark.tpu_only
 class TpuFlashAttentionTest(parameterized.TestCase):
@@ -532,6 +662,17 @@ class TpuFlashAttentionTest(parameterized.TestCase):
     with jax.set_mesh(mesh), jax.default_matmul_precision("float32"):
       out = jax.jit(run)(q, k, v, attention_mask=jnp.asarray(keep))
     np.testing.assert_allclose(np.asarray(out), _attn_reference(q, k, v, keep), rtol=2e-3, atol=2e-3)
+
+  def test_wan_flash_cross_attention_indivisible_query_falls_back(self):
+    """63 query tokens do not split over the `context` shards: wan_flash cross attention runs Splash (which pads)."""
+    context = min(4, len(jax.devices()))
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:context]).reshape((1, 1, context, 1)), _MESH_AXES)
+    q, k, v = _attn_qkv(63, kv_len=77)
+    flat_q, flat_k, flat_v = (x.transpose(0, 2, 1, 3).reshape(_ATTN_BATCH, x.shape[2], -1) for x in (q, k, v))
+    run = functools.partial(_attend, attention_kernel="wan_flash", block_sizes=_BLOCK_SIZES_128)
+    with jax.set_mesh(mesh), jax.default_matmul_precision("float32"):
+      out = jax.jit(run)(flat_q, flat_k, flat_v)
+    np.testing.assert_allclose(np.asarray(out), _attn_reference(q, k, v), rtol=2e-3, atol=2e-3)
 
 
 if __name__ == "__main__":

@@ -137,6 +137,9 @@ class DiffusionTransformerConfig(TransformerConfig):
   use_experimental_scheduler: bool = True
   ulysses_shards: int = -1
   ulysses_attention_chunks: int = 1
+  # Run each block's feed-forward over this many sequence chunks (bounds the live (tokens, ffn_dim) intermediate;
+  # only for an unsharded sequence, i.e. ici_context_parallelism=1).
+  ffn_seq_chunks: int = 1
   attention_sharding_uniform: bool = True
   mask_padding_tokens: bool = True
   jit_initializers: bool = True
