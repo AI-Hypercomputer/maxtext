@@ -698,6 +698,265 @@ class MoeTransposeWoDrhsDispatchTest(parameterized.TestCase):
     else:
       anchor_mock.assert_not_called()
 
+  @parameterized.named_parameters(
+      ("sc_auto_ep1_fsdp4", 1, 4, 1, 1, "auto", False, False, True, True),
+      ("sc_explicit_ep2_fsdp2", 2, 2, 1, 1, "explicit", False, False, True, True),
+      ("fsdp_transpose_split_k_fallback", 1, 2, 2, 1, "auto", False, False, False, False),
+      ("tp_fsdp_shared_dim2_fallback", 1, 2, 1, 2, "auto", True, False, False, False),
+      ("batch_split_ep2_fsdp2", 2, 2, 1, 1, "explicit", False, True, False, False),
+  )
+  def test_routed_moe_sc_transposed_wo_cpu_parity_and_jaxpr(
+      self,
+      ep: int,
+      fsdp: int,
+      fsdp_transpose: int,
+      tp: int,
+      shard_mode: str,
+      share_fsdp_with_tp: bool,
+      enable_batch_split: bool,
+      expect_sc_transposed_rs: bool,
+      check_parity: bool,
+  ):
+    """Exercises real RoutedMoE with SparseCore pinning + transposed wo parity, fallbacks, and batch_split."""
+    if jax.device_count() < 4:
+      self.skipTest("requires 4 devices")
+    emb_dim, mlp_dim = (256 if enable_batch_split else 128), 32
+    num_experts = 8 if enable_batch_split else 4
+    use_prefused = not (share_fsdp_with_tp or enable_batch_split)
+
+    def _slice_gs(gs, off, n):
+      return gs if off is None else jax.lax.dynamic_slice_in_dim(gs, jnp.reshape(off, ()), n)
+
+    def _cpu_gmm_v2(*, lhs, rhs, group_sizes, group_offset=None, partial_sum=None, **kw):
+      lhs2d = lhs.reshape(lhs.shape[0], -1) if lhs.ndim == 3 else lhs
+      w = rhs.swapaxes(1, 2) if kw.get("transpose_rhs") else rhs
+      dt = jnp.dtype(kw.get("preferred_element_type", jnp.float32))
+      out = jax.lax.ragged_dot(lhs2d, w, _slice_gs(group_sizes, group_offset, w.shape[0]), preferred_element_type=dt)
+      if partial_sum is not None:
+        out = out + (partial_sum.reshape(out.shape) if kw.get("out_is_3d") else partial_sum)
+      return out.reshape(out.shape[0], out.shape[1] // 128, 128) if kw.get("out_is_3d") else out
+
+    def _cpu_tgmm_v2(*, lhs, rhs, group_sizes, num_actual_groups, group_offset=None, partial_sum=None, **kw):
+      lhs2d = lhs.reshape(lhs.shape[0], -1) if lhs.ndim == 3 else lhs
+      rhs2d = rhs.reshape(rhs.shape[0], -1) if rhs.ndim == 3 else rhs
+      dt = jnp.dtype(kw.get("preferred_element_type", jnp.float32))
+      dnums = jax.lax.RaggedDotDimensionNumbers((((0,), (0,)), ((), ())), (0,), ())
+      gs = _slice_gs(group_sizes, group_offset, num_actual_groups)
+      out = jax.lax.ragged_dot_general(lhs2d, rhs2d, gs, dnums, preferred_element_type=dt)
+      if kw.get("transpose_out"):
+        out = out.swapaxes(1, 2)
+      return out + partial_sum if partial_sum is not None else out
+
+    def _sc_bwd_ops(jaxpr):
+      inner = jaxpr.jaxpr if hasattr(jaxpr, "jaxpr") else jaxpr
+      rs_ops, non_rs_ops = [], []
+      for eqn in inner.eqns:
+        if eqn.primitive.name == "compute_on" and eqn.params.get("compute_type") == "tpu_sparsecore":
+          sub = next(v for v in eqn.params.values() if hasattr(v, "eqns") or hasattr(v, "jaxpr"))
+          for se in (sub.jaxpr if hasattr(sub, "jaxpr") else sub).eqns:
+            if se.primitive.name == "reduce_scatter":
+              rs_ops.append((se.params.get("scatter_dimension"), tuple(se.outvars[0].aval.shape)))
+            else:
+              non_rs_ops.append(se.primitive.name)
+        for val in eqn.params.values():
+          for item in val if isinstance(val, (tuple, list)) else (val,):
+            if hasattr(item, "eqns") or hasattr(item, "jaxpr"):
+              r, n = _sc_bwd_ops(item)
+              rs_ops.extend(r)
+              non_rs_ops.extend(n)
+      return rs_ops, non_rs_ops
+
+    base_cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name=f"sc_tr_cpu_{ep}_{fsdp}_{fsdp_transpose}_{tp}_{shard_mode}",
+        enable_checkpointing=False,
+        model_name="qwen3-30b-a3b",
+        override_model_config=True,
+        num_experts=num_experts,
+        num_experts_per_tok=2,
+        base_emb_dim=emb_dim,
+        base_mlp_dim=mlp_dim,
+        base_moe_mlp_dim=mlp_dim,
+        dtype="bfloat16",
+        weight_dtype="bfloat16",
+        sparse_matmul=True,
+        megablox=False,
+        use_tokamax_gmm=True,
+        use_gmm_v2=True,
+        prefuse_moe_weights=use_prefused,
+        moe_unsliced_prefused_wi=use_prefused,
+        moe_transpose_wo_drhs=True,
+        moe_pin_sparse_core_fsdp_all_gathers=True,
+        moe_pin_sparse_core_fsdp_all_gathers_fwd_only=False,
+        moe_fsdp_grad_reduce_scatter=True,
+        enable_batch_split=enable_batch_split,
+        use_ring_of_experts=ep > 1,
+        scan_layers=enable_batch_split,
+        ici_expert_parallelism=ep,
+        ici_fsdp_parallelism=fsdp,
+        ici_fsdp_transpose_parallelism=fsdp_transpose,
+        ici_tensor_parallelism=tp,
+        shard_mode=shard_mode,
+        per_device_batch_size=1,
+        max_target_length=4,
+        log_config=False,
+    )
+    object.__setattr__(base_cfg, "hardware", "tpu")
+    if share_fsdp_with_tp:
+      rules = [
+          (k, ["tensor", "fsdp"] if k in ("embed", "embed_moe") else ([] if k in ("mlp", "mlp_moe") else v))
+          for k, v in base_cfg.logical_axis_rules
+      ]
+      object.__setattr__(base_cfg, "logical_axis_rules", rules)
+    devices = jax.devices()[:4]
+    mesh = maxtext_utils.get_mesh_from_config(base_cfg, devices=devices)
+
+    def _run_cfg(
+        *,
+        transpose_wo: bool,
+        grad_rs: bool = True,
+        fwd_only: bool = False,
+        mode: str = shard_mode,
+        run_jit: bool = False,
+    ):
+      cfg = base_cfg
+      object.__setattr__(cfg, "moe_transpose_wo_drhs", transpose_wo)
+      object.__setattr__(cfg, "moe_fsdp_grad_reduce_scatter", grad_rs)
+      object.__setattr__(cfg, "moe_pin_sparse_core_fsdp_all_gathers_fwd_only", fwd_only)
+      object.__setattr__(cfg, "shard_mode", config_types.ShardMode(mode))
+      cur_mesh = (
+          mesh
+          if mode == shard_mode
+          else Mesh(np.array(devices).reshape(tuple(mesh.shape[a] for a in mesh.axis_names)), mesh.axis_names)
+      )
+      with jax.set_mesh(cur_mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        layer = moe.RoutedMoE(
+            config=cfg,
+            num_experts=cfg.num_experts,
+            num_experts_per_tok=cfg.num_experts_per_tok,
+            mesh=cur_mesh,
+            kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+            kernel_axes=("embed", "mlp"),
+            intermediate_dim=cfg.moe_mlp_dim,
+            dtype=cfg.dtype,
+            weight_dtype=cfg.weight_dtype,
+            rngs=nnx.Rngs(11),
+        )
+        gd, params, rest = nnx.split(layer, nnx.Param, ...)
+        ps = sharding.nnx_construct_named_sharding(params, cur_mesh)
+        params = jax.tree.map(jax.device_put, params, ps)
+        act_ps = sharding.logical_to_mesh_axes(
+            ("activation_batch", "activation_norm_length", "activation_embed"),
+            cur_mesh,
+            rules=cfg.logical_axis_rules,
+        )
+        x = jax.device_put(
+            jax.random.normal(jax.random.key(31), (4, 4, emb_dim), jnp.bfloat16),
+            NamedSharding(cur_mesh, act_ps),
+        )
+
+        def loss_fn(p, inp):
+          m = nnx.merge(gd, p, rest)
+          if enable_batch_split:
+            x_m, r_in, _ = m.batch_split_route(inp)
+            xv, xs, rag = m.batch_split_dispatch(x_m, r_in)
+            yp, _, _ = m.batch_split_experts(x_m, xv, xs, rag)
+            out = m.batch_split_combine(yp, x_m, rag)
+          else:
+            out, _, _ = m(inp)
+          return jnp.mean(out.astype(jnp.float32) ** 2)
+
+        if run_jit:
+          vg = jax.jit(
+              jax.value_and_grad(loss_fn, argnums=(0, 1)),
+              out_shardings=(NamedSharding(cur_mesh, P()), (ps, NamedSharding(cur_mesh, act_ps))),
+          )
+          loss, (grads, dx) = vg(params, x)
+        else:
+          loss, grads, dx = None, None, None
+        sc_ops = (
+            _sc_bwd_ops(jax.make_jaxpr(jax.vjp(loss_fn, params, x)[1])(jnp.float32(1.0))) if transpose_wo else ([], [])
+        )
+        return loss, grads, dx, sc_ops, nnx.to_pure_dict(ps)["wo"].spec
+
+    def _assert_parity(loss_tr, grads_tr, dx_tr, wo_spec, loss_ref, grads_ref, dx_ref):
+      np.testing.assert_allclose(np.asarray(loss_tr), np.asarray(loss_ref), rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(dx_tr, jnp.float32), np.asarray(dx_ref, jnp.float32), rtol=1e-3, atol=1e-3)
+      for g_tr, g_ref in zip(jax.tree.leaves(grads_tr), jax.tree.leaves(grads_ref), strict=True):
+        np.testing.assert_allclose(np.asarray(g_tr, jnp.float32), np.asarray(g_ref, jnp.float32), rtol=1e-3, atol=1e-3)
+      self.assertEqual(grads_tr["wo"][...].sharding.spec, wo_spec)
+
+    with (
+        mock.patch.object(ops, "_call_gmm_v2", side_effect=_cpu_gmm_v2),
+        mock.patch.object(ops, "_call_tgmm_v2", side_effect=_cpu_tgmm_v2),
+    ):
+      if check_parity:
+        loss_ref, grads_ref, dx_ref, _, _ = _run_cfg(transpose_wo=False, run_jit=True)
+      loss_tr, grads_tr, dx_tr, (rs_ops, non_rs_ops), wo_spec = _run_cfg(transpose_wo=True, run_jit=check_parity)
+      if check_parity:
+        _assert_parity(loss_tr, grads_tr, dx_tr, wo_spec, loss_ref, grads_ref, dx_ref)
+      wo_t_rs = (1, (num_experts // ep, emb_dim // (fsdp * fsdp_transpose * tp), mlp_dim))
+      if enable_batch_split:
+        self.assertIn((2, (num_experts // ep, mlp_dim, emb_dim // fsdp)), rs_ops)
+        self.assertEqual(non_rs_ops, [])
+        with self.subTest("batch_split_auto"):
+          _, _, _, (auto_rs, auto_non_rs), _ = _run_cfg(transpose_wo=True, mode="auto", run_jit=False)
+          self.assertIn((2, (num_experts // ep, mlp_dim, emb_dim // fsdp)), auto_rs)
+          self.assertEqual(auto_non_rs, [])
+      elif expect_sc_transposed_rs:
+        self.assertIn(wo_t_rs, rs_ops)
+        self.assertEqual(non_rs_ops, [])
+        if ep == 1:
+          with self.subTest("grad_reduce_scatter_off_fallback"):
+            _, _, _, (off_rs, _), _ = _run_cfg(transpose_wo=True, grad_rs=False, run_jit=False)
+            self.assertEqual(off_rs, [])
+          with self.subTest("fwd_only_fallback"):
+            _, _, _, (fwd_rs, _), _ = _run_cfg(transpose_wo=True, fwd_only=True, run_jit=False)
+            self.assertEqual(fwd_rs, [])
+      else:
+        self.assertEqual(rs_ops, [])
+
+  def test_tpu_hlo_assertion_rejects_unpinned_rs_and_full_all_reduce(self):
+    rs_pat = re.compile(r"bf16\[8,128,512\].*(?:reduce-scatter.*dimensions=\{1\}|calls=%all-reduce-scatter)")
+    rs_line = "%reduce-scatter.11 = bf16[8,128,512]{2,1,0} reduce-scatter(%p), dimensions={1}"
+    sc_attr = 'frontend_attributes={_xla_compute_type="sparseoffload"}'
+    sc_cfg = 'backend_config={"device_type":"DEVICE_TYPE_SPARSECORE"}'
+    good = f"{rs_line}, {sc_attr}, {sc_cfg}"
+    _assert_tpu_wo_collectives(self, good, rs_pat, 8, 1024, 512, True, True)
+    for bad in (
+        rs_line,
+        f"{rs_line}, {sc_cfg}",
+        good + "\n%ar.start = bf16[8,1024,512]{2,1,0} all-reduce-start(%x)",
+        good + "\n%ar = bf16[8,512,1024]{2,1,0} all-reduce(%x)",
+    ):
+      with self.assertRaises(AssertionError):
+        _assert_tpu_wo_collectives(self, bad, rs_pat, 8, 1024, 512, True, True)
+    _assert_tpu_wo_collectives(self, rs_line, rs_pat, 8, 1024, 512, True, False)
+
+
+def _assert_tpu_wo_collectives(tc, hlo_tr, rs_pattern, e_local, emb_dim, mlp_dim, pin_sc_fsdp, grad_rs):
+  """Asserts zero full wo all-reduce when enabled and positive SparseCore markers when pinned."""
+  if grad_rs:
+    ar_re = re.compile(r"\ball-reduce(?:-start)?\(")
+    full_wo = (f"[{e_local},{emb_dim},{mlp_dim}]", f"[{e_local},{mlp_dim},{emb_dim}]")
+    for line in hlo_tr.splitlines():
+      if ar_re.search(line) and any(shape in line for shape in full_wo):
+        tc.fail(f"Unexpected expert output-weight all-reduce: {line}")
+    if pin_sc_fsdp:
+      sc_rs = [
+          line
+          for line in hlo_tr.splitlines()
+          if rs_pattern.search(line)
+          and (
+              ("sparseoffload" in line and "DEVICE_TYPE_SPARSECORE" in line)
+              or ("calls=%all-reduce-scatter" in line and ("sparseoffload" in line or "DEVICE_TYPE_SPARSECORE" in line))
+          )
+      ]
+      tc.assertNotEmpty(sc_rs, "Expected compiled SparseCore markers on dW_o^T dim-1 RS.")
+  elif pin_sc_fsdp:
+    manual_sc = [line for line in hlo_tr.splitlines() if rs_pattern.search(line) and "sparseoffload" in line]
+    tc.assertEmpty(manual_sc, f"Unexpected manual sparseoffload dW_o^T RS when disabled: {manual_sc}")
+
 
 @pytest.mark.tpu_only
 class MoeTransposeWoDrhsTpuTest(parameterized.TestCase):
@@ -776,9 +1035,18 @@ class MoeTransposeWoDrhsTpuTest(parameterized.TestCase):
       ("sublane_unaligned_emb_fallback", 512, -1, False, False),
       ("fp8_full_emb_768_fsdp", 512, 768, False, True),
       ("fp8_full_aligned_ep_fsdp", 512, 1024, True, True),
+      ("sc_pinned_aligned_fsdp", 512, 1024, False, False, True, True),
+      ("sc_pinned_fp8_full_emb_768_fsdp", 512, 768, False, True, True, True),
+      ("sc_pinned_flag_off_fallback", 512, 1024, False, False, True, False),
   )
   def test_routed_moe_transpose_wo_drhs_parity_and_hlo(
-      self, mlp_dim: int, emb_dim: int, use_ep: bool, use_fp8_full: bool
+      self,
+      mlp_dim: int,
+      emb_dim: int,
+      use_ep: bool,
+      use_fp8_full: bool,
+      pin_sc_fsdp: bool = False,
+      grad_rs: bool = True,
   ):
     num_devices = jax.device_count()
     ep = 2 if (use_ep and num_devices >= 2) else 1
@@ -831,6 +1099,8 @@ class MoeTransposeWoDrhsTpuTest(parameterized.TestCase):
           wo_tile_drhs_mlp_dim=mlp_dim,
           wo_tile_drhs_embed_dim=tile_embed,
           moe_transpose_wo_drhs=transpose_wo,
+          moe_pin_sparse_core_fsdp_all_gathers=pin_sc_fsdp,
+          moe_fsdp_grad_reduce_scatter=grad_rs,
           ici_expert_parallelism=ep,
           ici_fsdp_parallelism=fsdp,
           per_device_batch_size=1,
@@ -897,13 +1167,14 @@ class MoeTransposeWoDrhsTpuTest(parameterized.TestCase):
 
           return jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(p, inp)
 
+        traced_jaxpr = step.trace(params, x).jaxpr
         compiled = step.lower(params, x).compile()
         hlo_text = compiled.as_text()
         (_, out), (grads, dx) = compiled(params, x)
-        return hlo_text, out, grads, dx
+        return traced_jaxpr, hlo_text, out, grads, dx
 
-      hlo_ref, out_ref, grads_ref, dx_ref = _compile_and_run(layer_ref)
-      hlo_tr, out_tr, grads_tr, dx_tr = _compile_and_run(layer_tr)
+      _, hlo_ref, out_ref, grads_ref, dx_ref = _compile_and_run(layer_ref)
+      jaxpr_tr, hlo_tr, out_tr, grads_tr, dx_tr = _compile_and_run(layer_tr)
 
     if use_fp8_full:
       # Prove FP8 forward (e4m3fn) and backward (e5m2) kernels actually lowered rather than silent BF16.
@@ -933,28 +1204,54 @@ class MoeTransposeWoDrhsTpuTest(parameterized.TestCase):
     if fsdp > 1:
       e_local = cfg_ref.num_experts // ep
       shard_emb = emb_dim // fsdp
+
+      def _has_sc_dim1_rs(jaxpr, in_sc: bool = False) -> bool:
+        inner = jaxpr.jaxpr if hasattr(jaxpr, "jaxpr") else jaxpr
+        for eqn in inner.eqns:
+          if (
+              in_sc
+              and eqn.primitive.name == "reduce_scatter"
+              and eqn.params.get("scatter_dimension") == 1
+              and tuple(eqn.outvars[0].aval.shape) == (e_local, shard_emb, mlp_dim)
+          ):
+            return True
+          next_sc = in_sc or (eqn.primitive.name == "compute_on" and eqn.params.get("compute_type") == "tpu_sparsecore")
+          for val in eqn.params.values():
+            for item in val if isinstance(val, (tuple, list)) else (val,):
+              if (hasattr(item, "eqns") or hasattr(item, "jaxpr")) and _has_sc_dim1_rs(item, next_sc):
+                return True
+        return False
+
       # Match both v7x (`reduce-scatter ... dimensions={1}`) and v6e (`calls=%all-reduce-scatter`) lowerings.
       # Because wi is prefused to [e_local, emb, 2*mlp], [e_local, shard_emb, mlp] is unique to dW_o^T.
       rs_pattern = re.compile(
           rf"bf16\[{e_local},{shard_emb},{mlp_dim}\].*(?:reduce-scatter.*dimensions=\{{1\}}|calls=%all-reduce-scatter)"
       )
+
       ref_matches = len(rs_pattern.findall(hlo_ref))
       tr_matches = len(rs_pattern.findall(hlo_tr))
       self.assertEqual(ref_matches, 0, f"Flag-off HLO unexpectedly matched dW_o^T dim-1 RS: {ref_matches}")
-      if shard_emb % 16 == 0:
+      if grad_rs and shard_emb % 16 == 0:
         self.assertGreater(
             tr_matches,
             ref_matches,
             f"Expected transposed dW_o^T dim-1 RS for [{e_local},{shard_emb},{mlp_dim}] "
             f"(ref={ref_matches}, tr={tr_matches}).",
         )
+        if pin_sc_fsdp:
+          self.assertTrue(_has_sc_dim1_rs(jaxpr_tr))
+        _assert_tpu_wo_collectives(self, hlo_tr, rs_pattern, e_local, emb_dim, mlp_dim, pin_sc_fsdp, grad_rs)
       else:
-        self.assertEqual(
-            tr_matches,
-            0,
-            f"Expected sublane-unaligned shard_emb={shard_emb} to fall back without dW_o^T dim-1 RS "
-            f"(got {tr_matches}).",
-        )
+        self.assertFalse(_has_sc_dim1_rs(jaxpr_tr))
+        if not pin_sc_fsdp:
+          self.assertEqual(
+              tr_matches,
+              0,
+              f"Expected sublane-unaligned shard_emb={shard_emb} to fall back without dW_o^T dim-1 RS "
+              f"(got {tr_matches}).",
+          )
+        else:
+          _assert_tpu_wo_collectives(self, hlo_tr, rs_pattern, e_local, emb_dim, mlp_dim, pin_sc_fsdp, grad_rs)
 
 
 if __name__ == "__main__":
