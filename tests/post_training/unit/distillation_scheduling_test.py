@@ -518,6 +518,147 @@ class TrainerStepCounterTest(unittest.TestCase):
     trainer._train_step(model_bundle, optimizer, None, mock.Mock())
     self.assertEqual(int(model_bundle.training_step[...]), 3)
 
+  @mock.patch("maxtext.trainers.post_train.distillation.train_distill.optax.global_norm")
+  @mock.patch("maxtext.trainers.post_train.distillation.train_distill.nnx.update")
+  @mock.patch("maxtext.trainers.post_train.distillation.train_distill.nnx.merge")
+  @mock.patch("maxtext.trainers.post_train.distillation.train_distill.nnx.split")
+  @mock.patch("maxtext.trainers.post_train.distillation.train_distill.jax.value_and_grad")
+  def test_train_step_respects_is_update_step_under_grad_accum(
+      self, mock_value_and_grad, mock_split, mock_merge, mock_update, mock_global_norm
+  ):
+    """training_step advances only when is_update_step is True (Python bool or JAX bool array)."""
+    del mock_merge, mock_update
+    # pylint: disable=no-value-for-parameter
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.strategy = mock.Mock()
+    trainer.wrt_filter = lambda path, x: True  # type: ignore
+
+    fake_teacher_output = distillation_utils.DistillationForwardOutput(
+        logits=jnp.zeros((1, 2, 4)), out_projection_activations=None
+    )
+    trainer.gen_model_input_fn = mock.Mock(
+        return_value={
+            "input_tokens": mock.Mock(),
+            "positions": mock.Mock(),
+            "targets": mock.Mock(),
+            "teacher_output": fake_teacher_output,
+        }
+    )
+
+    model_bundle = train_distill.ModelBundle(teacher_model=mock.Mock(), student_model=mock.Mock())
+    optimizer = mock.Mock()
+    mock_split.return_value = (mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock())
+    mock_value_and_grad.return_value = mock.Mock(return_value=((mock.Mock(), ({}, mock.Mock())), mock.Mock()))
+    mock_global_norm.return_value = mock.Mock()
+
+    # Simulate gradient_accumulation_steps=3 across 2 optimizer steps (mixing Python & JAX bools).
+    for is_update, expected_step in (
+        (False, 0),
+        (jnp.array(False, dtype=jnp.bool_), 0),
+        (jnp.array(True, dtype=jnp.bool_), 1),
+        (jnp.array(False, dtype=jnp.bool_), 1),
+        (False, 1),
+        (True, 2),
+    ):
+      trainer._train_step(model_bundle, optimizer, None, mock.Mock(), is_update_step=is_update)
+      self.assertEqual(int(model_bundle.training_step[...]), expected_step)
+      self.assertEqual(model_bundle.training_step[...].dtype, jnp.int32)
+
+  def test_jitted_train_with_grad_accumulation_advances_schedule_per_optimizer_step(self):
+    """Under jitted PeftTrainer.train with gradient_accumulation_steps > 1, schedules track optimizer steps."""
+    import optax  # pylint: disable=import-outside-toplevel
+    from tunix.sft import peft_trainer  # pylint: disable=import-outside-toplevel
+
+    class _TinyLM(nnx.Module):
+
+      def __init__(self, seed: int):
+        self.emb = nnx.Embed(4, 4, rngs=nnx.Rngs(seed))
+        self.head = nnx.Linear(4, 4, rngs=nnx.Rngs(seed + 10))
+
+      def __call__(self, input_tokens, **kwargs):
+        del kwargs
+        return self.head(self.emb(input_tokens))
+
+    total_opt_steps = 4
+    grad_accum = 3
+    bundle = train_distill.ModelBundle(teacher_model=_TinyLM(1), student_model=_TinyLM(0))
+
+    def _fwd(model, input_tokens, **kwargs):
+      del kwargs
+      return distillation_utils.DistillationForwardOutput(logits=model(input_tokens), out_projection_activations=None)
+
+    strategy = distillation_utils.CombinedDistillationStrategy(
+        student_forward_fn=_fwd,
+        teacher_forward_fn=_fwd,
+        vocab_size=4,
+        alpha=1.0,
+        alpha_end=0.0,
+        alpha_schedule="linear",
+        temperature=2.0,
+        beta_feature=0.0,
+        max_steps=total_opt_steps,
+    )
+    student_cfg = mock.Mock()
+    student_cfg.distill_donate_model = False
+    student_cfg.distill_skip_grad_norm = False
+    student_cfg.distill_kl_early_stop_enable = False
+    student_cfg.base_output_directory = ""
+    student_cfg.run_name = "test_grad_accum_schedule"
+
+    training_cfg = peft_trainer.TrainingConfig(
+        eval_every_n_steps=100,
+        max_steps=total_opt_steps,
+        gradient_accumulation_steps=grad_accum,
+    )
+    recorded_alphas = []
+
+    class _SpyTrainer(train_distill.MaxTextDistillationTrainer):
+
+      def _post_process_train_step(self, aux):
+        super()._post_process_train_step(aux)
+        a_sum, a_cnt = aux["distill/alpha"]
+        recorded_alphas.append(float(a_sum) / float(a_cnt))
+
+    with mock.patch.object(distillation_utils, "calculate_distillation_tflops_per_device", return_value=(1.0, 0.5, 0.5)):
+      trainer = _SpyTrainer(
+          model=bundle,
+          strategy=strategy,
+          optimizer=optax.sgd(1e-2),
+          training_config=training_cfg,
+          student_config=student_cfg,
+          teacher_config=None,
+          is_offline=False,
+      )
+    trainer.checkpoint_manager = mock.MagicMock()
+    trainer.is_managed_externally = True
+    trainer = trainer.with_gen_model_input_fn(
+        lambda b: {
+            "input_tokens": b.input_tokens,
+            "positions": b.positions,
+            "attention_mask": b.input_mask,
+            "decoder_segment_ids": b.decoder_segment_ids,
+            "targets": b.targets,
+            "targets_segmentation": b.targets_segmentation,
+        }
+    )
+    micro_batch = distillation_utils.MaxTextTrainingInput(
+        input_tokens=jnp.array([[0, 1]], dtype=jnp.int32),
+        input_mask=jnp.array([[True, True]], dtype=jnp.bool_),
+        positions=jnp.array([[0, 1]], dtype=jnp.int32),
+        decoder_segment_ids=jnp.array([[1, 1]], dtype=jnp.int32),
+        targets=jnp.array([[1, 2]], dtype=jnp.int32),
+        targets_segmentation=jnp.array([[1, 1]], dtype=jnp.int32),
+    )
+    trainer.train([micro_batch] * (total_opt_steps * grad_accum), skip_jit=False)
+
+    self.assertEqual(int(bundle.training_step[...]), total_opt_steps)
+    self.assertEqual(bundle.training_step[...].dtype, jnp.int32)
+    self.assertEqual(len(recorded_alphas), total_opt_steps * grad_accum)
+    for opt_step in range(total_opt_steps):
+      expected_alpha = 1.0 - opt_step / total_opt_steps
+      step_alphas = recorded_alphas[opt_step * grad_accum : (opt_step + 1) * grad_accum]
+      np.testing.assert_allclose(step_alphas, [expected_alpha] * grad_accum, atol=1e-5)
+
 
 class GetScheduledWeightsTest(unittest.TestCase):
   """Direct tests for _get_scheduled_weights dispatch logic."""
