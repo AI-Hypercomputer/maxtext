@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import jax
-from maxtext.common.common_types import FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION
+from maxtext.common.common_types import is_fp8_without_gradient_accumulation
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
 import pathwaysutils
@@ -416,7 +416,7 @@ def _no_grad_accum_fallback_reason(config: Any) -> str | None:
   """
   if config.use_tunix_gradient_accumulation:
     return "use_tunix_gradient_accumulation=True"
-  if config.quantization in FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION:
+  if is_fp8_without_gradient_accumulation(config):
     return f"FP8 quantization (quantization='{config.quantization}')"
   return None
 

@@ -34,9 +34,28 @@ PRNGKey = jnp.ndarray
 DType = jnp.dtype
 Shape = Sequence[int]
 
-# `quantization` modes that do not support gradient accumulation (`gradient_accumulation_steps > 1`). Shared by the
-# config validation and the elastic HBM fallback, which must agree on when the accumulation steps may not change.
-FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION = ("fp8", "nanoo_fp8", "fp8_gpu", "te_fp8_delayedscaling")
+# Delayed-scaling `quantization` modes that do not support gradient accumulation (`gradient_accumulation_steps > 1`)
+# regardless of `use_qwix_quantization`, shared by config validation and the elastic HBM fallback. `"fp8"` also
+# lacks gradient accumulation support with `use_qwix_quantization=False` (AQT `Fp8Quantization`), whereas with
+# `use_qwix_quantization=True` it uses stateless `qwix.QtProvider` identically to `"fp8_e4m3"`.
+DELAYED_SCALING_FP8_QUANTIZATIONS = (
+    "nanoo_fp8",
+    "fp8_gpu",
+    "fp8_nanoo",
+    "te_fp8_delayedscaling",
+)
+FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION = (
+    "fp8",
+    *DELAYED_SCALING_FP8_QUANTIZATIONS,
+)
+
+
+def is_fp8_without_gradient_accumulation(config: Config) -> bool:
+  """Returns True when `config` uses stateful delayed-scaling FP8 incompatible with gradient accumulation."""
+  return config.quantization in DELAYED_SCALING_FP8_QUANTIZATIONS or (
+      config.quantization == "fp8" and not config.use_qwix_quantization
+  )
+
 
 # Models that use DeepSeek-V3-style routing: sigmoid scores plus a correction bias that only steers top-k
 # selection, with the routing weights gathered from the pre-bias scores. `layers/moe.py` routes on it and
