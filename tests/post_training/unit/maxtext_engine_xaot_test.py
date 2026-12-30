@@ -1623,7 +1623,7 @@ class GrpoCompileTest(parameterized.TestCase):
 
     self.assertNotIsInstance(engine.model, TunixMaxTextAdapter)
     self.assertIsNone(engine._loss_fn)
-    self.assertIsNone(engine._gen_model_input_fn)
+    self.assertFalse(hasattr(engine, "_gen_model_input_fn"))
     self.assertEqual(
         micro_batch,
         maxtext_engine_compile.get_shaped_micro_batch(engine._config),
@@ -1818,7 +1818,7 @@ class GrpoPackingCompileTest(parameterized.TestCase):
     """The packed micro-batch `main` compiles for has a row per device of the mesh it compiles for, not of this host."""
     cfg = _grpo_config("max_seq_tokens_per_device=32")
 
-    with mock.patch.object(maxtext_engine_compile, "AbstractMaxTextEngine"):
+    with mock.patch.object(grpo_engine_compile, "AbstractRLTrainingEngine"):
       _, micro_batch = maxtext_engine_compile._engine_and_micro_batch(cfg, _FSDP_BY_EXPERT)
 
     self.assertEqual(micro_batch.completion_ids.shape, (4, 32))
@@ -2109,7 +2109,7 @@ class Qwen35CompileParityTest(_MULTI_DEVICE_BASE):
       cfg = _qwen35_config(**_QWEN35_CP_AS_EP_OVERRIDES)
       mesh = maxtext_utils.get_mesh_from_config(cfg)
       wrap = {"wrap_with_tunix_adapter": True, "tokenizer_pad_id": _QWEN35_PAD_ID}
-      abstract = maxtext_engine_compile.AbstractMaxTextEngine(cfg, mesh, **wrap)
+      abstract = grpo_engine_compile.AbstractRLTrainingEngine(cfg, mesh, **wrap)
       live = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh, **wrap)
       cls._default_artifacts = (
           abstract,
@@ -2171,7 +2171,7 @@ class Qwen35CompileParityTest(_MULTI_DEVICE_BASE):
     mesh = maxtext_utils.get_mesh_from_config(cfg)
     _, _, default_lowered = self._get_default_artifacts()
 
-    abstract = maxtext_engine_compile.AbstractMaxTextEngine(
+    abstract = grpo_engine_compile.AbstractRLTrainingEngine(
         cfg, mesh, wrap_with_tunix_adapter=True, tokenizer_pad_id=_QWEN35_PAD_ID + 4
     )
     lowered_abstract = _lower_tunix(abstract, cfg)

@@ -54,6 +54,7 @@ without being passed as an argument (optimizer state and the running gradient ac
 """
 
 from collections.abc import Sequence
+import importlib
 import os
 from typing import Any
 
@@ -64,12 +65,11 @@ from maxtext.common import common_types
 from maxtext.common import train_state_nnx
 from maxtext.configs import maxtext_engine_types
 from maxtext.configs import pyconfig
-from maxtext.integration.tunix import tunix_adapter
 from maxtext.m3.infra import offload as m3_offload
 from maxtext.trainers.pre_train import train_compile as pre_train_compile
+from maxtext.training_engine import base_engine
 from maxtext.training_engine import engine_sharding
-from maxtext.training_engine import grpo_engine_compile
-from maxtext.training_engine import maxtext_engine
+from maxtext.training_engine import engine_types
 from maxtext.training_engine import memory_report
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_utils
@@ -78,7 +78,7 @@ from maxtext.utils import model_creation_utils
 
 # Re-exported: which kernels there are is the engine's to say, and this module reports on
 # whatever it lowers.
-KERNEL_NAMES = maxtext_engine.KERNEL_NAMES
+KERNEL_NAMES = engine_types.KERNEL_NAMES
 
 # Both `dump_hlo` filters default to `jit_train_step`, `train.py`'s fused step; the engine's
 # kernels lower as `jit_<name>` for each of `KERNEL_NAMES` (`jit_fwd_bwd`, `jit_accumulate`,
@@ -127,21 +127,18 @@ def _rehome_aval(aval: Any, mesh: jax.sharding.Mesh) -> Any:
   return jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=target)
 
 
-class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):  # pylint: disable=abstract-method
-  """A `MaxTextTrainingEngine` whose weights and moments are shapes rather than arrays.
+class AbstractMaxTextEngine(base_engine.BaseTrainingEngine):
+  """A `BaseTrainingEngine` whose weights and moments are shapes rather than arrays.
 
   Enough to trace and compile every kernel, which is all `compile_kernels()`
-  needs, while nothing
-  is allocated and no checkpoint, tokenizer or network is touched. Nothing can
-  be executed.
+  needs, while nothing is allocated and no checkpoint, tokenizer or network is
+  touched. Nothing can be executed.
   """
 
   def __init__(
       self,
       training_config: pyconfig.HyperParameters,
       mesh: jax.sharding.Mesh,
-      wrap_with_tunix_adapter: bool = False,
-      tokenizer_pad_id: int | None = None,
   ) -> None:
     """Initializes an engine that can be lowered but not run.
 
@@ -149,9 +146,6 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):  # pylint: di
       training_config: MaxText HyperParameters configuration instance.
       mesh: The mesh to compile against, typically a topology this host does not
         own.
-      wrap_with_tunix_adapter: Whether to wrap the model with
-        `TunixMaxTextAdapter`.
-      tokenizer_pad_id: Pad token ID passed to `TunixMaxTextAdapter`.
 
     Raises:
       ValueError: If `mesh` is None. With no weights there is no device set to
@@ -163,12 +157,7 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):  # pylint: di
           "off, and the point of the abstract path is to compile against a mesh this host does not own -- "
           "build one with `trainers.pre_train.train_compile.get_topology_mesh`."
       )
-    super().__init__(
-        training_config,
-        mesh=mesh,
-        wrap_with_tunix_adapter=wrap_with_tunix_adapter,
-        tokenizer_pad_id=tokenizer_pad_id,
-    )
+    super().__init__(training_config, mesh=mesh)
     self._kernels_compiled = False
 
   def _build_model(self) -> Any:
@@ -183,8 +172,6 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):  # pylint: di
         model_mode=common_types.MODEL_MODE_TRAIN,
         rng_key=self._init_rng,
     )
-    if self._wrap_with_tunix_adapter:
-      abstract_model = tunix_adapter.TunixMaxTextAdapter.from_config(abstract_model, self._config, self._tokenizer_pad_id)
     return abstract_model
 
   def _build_optimizer(self, tx: Any) -> Any:
@@ -270,8 +257,8 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):  # pylint: di
   def _cannot_run(self, operation: str) -> RuntimeError:
     """Returns the error every execution entry point raises instead of running."""
     return RuntimeError(
-        f"AbstractMaxTextEngine.{operation}() needs real weights, and this engine has only shapes. It "
-        "exists to be traced and compiled: call `compile_kernels()`, or build a MaxTextTrainingEngine instead."
+        f"{type(self).__name__}.{operation}() needs real weights, and this engine has only shapes. It "
+        "exists to be traced and compiled: call `compile_kernels()`, or build a live training engine instead."
     )
 
   def fwd_bwd(self, payload: Any) -> jax.Array:
@@ -322,12 +309,17 @@ def get_shaped_micro_batch(config: pyconfig.HyperParameters) -> dict[str, jax.Sh
   return {key: to_micro_batch(aval) for key, aval in shaped_batch.items()}
 
 
+def _load_grpo_engine_compile() -> Any:
+  """Lazily imports sibling `grpo_engine_compile` so non-GRPO XAOT stays free of RL/Tunix deps."""
+  return importlib.import_module(f"{__package__ or base_engine.__package__}.grpo_engine_compile")
+
+
 def _engine_and_micro_batch(
     config: pyconfig.HyperParameters, topology_mesh: jax.sharding.Mesh
 ) -> tuple[AbstractMaxTextEngine, Any]:
   """Returns the `(AbstractMaxTextEngine, shaped_micro_batch)` pair for `config.loss`."""
   if config.loss == "grpo":
-    return grpo_engine_compile.build_grpo_engine(config, topology_mesh, AbstractMaxTextEngine)
+    return _load_grpo_engine_compile().build_grpo_engine(config, topology_mesh)
   return AbstractMaxTextEngine(config, topology_mesh), get_shaped_micro_batch(config)
 
 
@@ -381,7 +373,7 @@ def main(argv: Sequence[str]) -> None:
   engine, micro_batch = _engine_and_micro_batch(config, topology_mesh)
   if config.loss == "grpo":
     print(
-        grpo_engine_compile.describe_rl_micro_batch(config, micro_batch),
+        _load_grpo_engine_compile().describe_rl_micro_batch(config, micro_batch),
         flush=True,
     )
   print("Jitting and compiling the engine's kernels...", flush=True)

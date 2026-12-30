@@ -3397,7 +3397,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertEqual(buf.weighted_metrics["sub_mt"].tag, "preserved")
 
   def test_decoupled_training_engine_modules_import_without_tunix(self):
-    """Decoupled helper and base/pretrain engine modules import cleanly without Tunix/vLLM/Raiden."""
+    """Decoupled helper, base/pretrain engine, and non-GRPO XAOT modules import cleanly without Tunix/vLLM/Raiden."""
     pkg = engine_types.__package__
     script = """
 import importlib
@@ -3439,10 +3439,11 @@ for mod in (
   leaked = [m for m in sys.modules if _is_blocked(m)]
   assert not leaked, f"Blocked modules loaded when importing {pkg}.{mod}: {leaked}"
 
-blocked_segments[:] = ["tunix", "vllm", "tpu_raiden", "tpu_sync", "rl_engine"]
+blocked_segments[:] = ["tunix", "vllm", "tpu_raiden", "tpu_sync", "rl_engine", "grpo_engine_compile"]
 for mod in (
     "base_engine",
     "pretrain_engine",
+    "maxtext_engine_compile",
 ):
   importlib.import_module(f"{pkg}.{mod}")
   leaked = [m for m in sys.modules if _is_blocked(m)]

@@ -22,6 +22,9 @@ from typing import Any, TYPE_CHECKING
 
 import jax
 from maxtext.configs import pyconfig
+from maxtext.integration.tunix import tunix_adapter
+from maxtext.training_engine import maxtext_engine_compile
+from maxtext.training_engine import rl_engine
 import numpy as np
 
 if TYPE_CHECKING:
@@ -190,10 +193,45 @@ def describe_rl_micro_batch(
   return "\n".join(lines)
 
 
+class AbstractRLTrainingEngine(
+    maxtext_engine_compile.AbstractMaxTextEngine,
+    rl_engine.RLTrainingEngine,
+):
+  """An `RLTrainingEngine` whose weights and moments are shapes rather than arrays."""
+
+  def __init__(  # pylint: disable=super-init-not-called
+      self,
+      training_config: pyconfig.HyperParameters,
+      mesh: jax.sharding.Mesh,
+      wrap_with_tunix_adapter: bool = False,
+      tokenizer_pad_id: int | None = None,
+  ) -> None:
+    if mesh is None:
+      raise ValueError(
+          "AbstractRLTrainingEngine requires a mesh: with no weights there is nothing to read a device set "
+          "off, and the point of the abstract path is to compile against a mesh this host does not own -- "
+          "build one with `trainers.pre_train.train_compile.get_topology_mesh`."
+      )
+    rl_engine.RLTrainingEngine.__init__(  # pylint: disable=non-parent-init-called
+        self,
+        training_config,
+        mesh=mesh,
+        wrap_with_tunix_adapter=wrap_with_tunix_adapter,
+        tokenizer_pad_id=tokenizer_pad_id,
+    )
+    self._kernels_compiled = False
+
+  def _build_model(self) -> Any:
+    abstract_model = maxtext_engine_compile.AbstractMaxTextEngine._build_model(self)  # pylint: disable=protected-access
+    if self._wrap_with_tunix_adapter:
+      return tunix_adapter.TunixMaxTextAdapter.from_config(abstract_model, self._config, self._tokenizer_pad_id)
+    return abstract_model
+
+
 def build_grpo_engine(
     config: pyconfig.HyperParameters,
     topology_mesh: jax.sharding.Mesh,
-    engine_cls: Any,
+    engine_cls: Any = None,
 ) -> tuple[Any, datatypes.RLTrainerPayload]:
   """Builds an abstract engine configured for Tunix's GRPO loss and its shaped micro-batch.
 
@@ -205,6 +243,9 @@ def build_grpo_engine(
   from tunix.rl.algo import algo_core  # pylint: disable=g-import-not-at-top,import-outside-toplevel
   from tunix.rl.algo import algorithm_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
   from tunix.rl.algo import function_registry  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+
+  if engine_cls is None:
+    engine_cls = AbstractRLTrainingEngine
 
   grpo_kwargs = dict(config.grpo_config)
   temperature = grpo_kwargs.pop("temperature", config.decode_sampling_temperature)
