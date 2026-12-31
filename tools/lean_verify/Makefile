@@ -16,6 +16,7 @@ LTV_REPLAY_PYTHON ?= $(PYTHON)
 selftest:
 	$(PYTHON) -m unittest discover -s tests -p "test_gates.py" -v
 	$(PYTHON) -m unittest discover -s tests -p "test_kernel_replay.py" -v
+	$(PYTHON) -m unittest discover -s tests -p "test_auto_config.py" -v
 
 demo:
 	LEAN="$(LEAN)" BUILD="$${BUILD:-/tmp/lean_verify_demo_build}" bash skill/templates/lean/build.sh
