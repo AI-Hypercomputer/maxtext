@@ -397,5 +397,130 @@ class DenseMatmulCombineDtypeTest(unittest.TestCase):
     )
 
 
+class RouterPairwiseTopkTest(unittest.TestCase):
+  """Verifies `moe_router_pairwise_topk` bitwise parity (fwd + bwd) and config validation."""
+
+  def test_topk_rank_bitwise_parity_with_ties_and_neginf(self):
+    key = jax.random.PRNGKey(21)
+    rand_x = jax.random.normal(key, (4, 16, 32), dtype=jnp.float32)
+    ties_x = jnp.broadcast_to(jnp.array([1.0, 2.0, 2.0, -jnp.inf, 2.0, 0.5, -jnp.inf, 1.0]), (2, 4, 8))
+    all_eq = jnp.full((2, 4, 16), -jnp.inf, dtype=jnp.float32)
+    for x, k in ((rand_x, 8), (ties_x, 4), (all_eq, 4)):
+      ref_v, ref_i = jax.lax.top_k(x, k=k)
+      got_v, got_i = moe._topk_rank(x, k=k, vals=True)
+      np.testing.assert_array_equal(np.asarray(got_i), np.asarray(ref_i))
+      np.testing.assert_array_equal(np.asarray(got_v), np.asarray(ref_v))
+      ref_m = jnp.sum(jax.nn.one_hot(ref_i, x.shape[-1], dtype=jnp.float32), axis=-2)
+      got_m = moe._topk_rank(x, k=k, mask=True)
+      np.testing.assert_array_equal(np.asarray(got_m), np.asarray(ref_m))
+
+    # Backward parity for vals=True.
+    cot = jax.random.normal(jax.random.PRNGKey(22), (4, 16, 8), dtype=jnp.float32)
+    g_ref = jax.grad(lambda z: jnp.sum(jax.lax.top_k(z, k=8)[0] * cot))(rand_x)
+    g_got = jax.grad(lambda z: jnp.sum(moe._topk_rank(z, k=8, vals=True)[0] * cot))(rand_x)
+    np.testing.assert_array_equal(np.asarray(g_got), np.asarray(g_ref))
+
+  def test_routed_moe_bitwise_parity_deepseek_and_qwen_routing(self):
+    cases = (
+        dict(
+            decoder_block="deepseek",
+            routed_score_func="sigmoid",
+            routed_bias=True,
+            n_routing_groups=8,
+            topk_routing_group=4,
+            seq_len=16,
+        ),
+        dict(
+            decoder_block="qwen3_moe",
+            routed_score_func="softmax",
+            routed_bias=False,
+            n_routing_groups=-1,
+            topk_routing_group=-1,
+            seq_len=128,
+        ),
+    )
+    for idx, extra in enumerate(cases):
+      seq_len = extra.pop("seq_len")
+
+      def _build(pairwise):
+        cfg = pyconfig.initialize(
+            [None, get_test_config_path()],
+            run_name=f"pairwise_{idx}_{pairwise}",
+            enable_checkpointing=False,
+            hardware="cpu",
+            skip_jax_distributed_system=True,
+            dtype="float32",
+            weight_dtype="float32",
+            sparse_matmul=True,
+            megablox=False,
+            use_tokamax_gmm=False,
+            float32_gate_logits=True,
+            moe_router_pairwise_topk=pairwise,
+            capacity_factor=-1.0,
+            num_experts=64,
+            num_experts_per_tok=8,
+            base_emb_dim=16,
+            base_mlp_dim=16,
+            base_moe_mlp_dim=16,
+            per_device_batch_size=1,
+            max_target_length=seq_len,
+            **extra,
+        )
+        mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+        layer = moe.RoutedMoE(
+            config=cfg,
+            num_experts=cfg.num_experts,
+            num_experts_per_tok=cfg.num_experts_per_tok,
+            mesh=mesh,
+            kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+            kernel_axes=("embed", None),
+            intermediate_dim=cfg.moe_mlp_dim,
+            dtype=cfg.dtype,
+            weight_dtype=cfg.weight_dtype,
+            rngs=nnx.Rngs(params=5 + idx),
+        )
+        return cfg, mesh, layer
+
+      cfg0, mesh0, layer0 = _build(False)
+      cfg1, mesh1, layer1 = _build(True)
+      gdef0, params, rest0 = nnx.split(layer0, nnx.Param, ...)
+      gdef1, _, rest1 = nnx.split(layer1, nnx.Param, ...)
+
+      keys = jax.random.split(jax.random.PRNGKey(30 + idx), 2)
+      shape = (jax.device_count(), seq_len, 16)
+      x = jax.random.normal(keys[0], shape, dtype=jnp.float32) * 0.25
+      cot = jax.random.normal(keys[1], shape, dtype=jnp.float32)
+
+      def _run(cfg, mesh, gdef, rest):
+        with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+
+          def _loss(p_, x_):
+            out, _, _ = nnx.merge(gdef, p_, rest)(x_)
+            return jnp.sum(out * cot), out
+
+          return jax.jit(jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True))(params, x)
+
+      (_, out0), (gp0, gx0) = _run(cfg0, mesh0, gdef0, rest0)
+      (_, out1), (gp1, gx1) = _run(cfg1, mesh1, gdef1, rest1)
+      np.testing.assert_array_equal(np.asarray(out1), np.asarray(out0))
+      np.testing.assert_array_equal(np.asarray(gx1), np.asarray(gx0))
+      for l1, l0 in zip(jax.tree.leaves(gp1), jax.tree.leaves(gp0)):
+        np.testing.assert_array_equal(np.asarray(l1), np.asarray(l0))
+
+  def test_config_validation_rejects_count_index_math(self):
+    with self.assertRaisesRegex(ValueError, "moe_routing_index_math='count'"):
+      pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name="pairwise_invalid",
+          enable_checkpointing=False,
+          hardware="cpu",
+          skip_jax_distributed_system=True,
+          moe_router_pairwise_topk=True,
+          moe_routing_index_math="count",
+          num_experts=16,
+          num_experts_per_tok=4,
+      )
+
+
 if __name__ == "__main__":
   absltest.main()

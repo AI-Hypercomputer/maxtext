@@ -148,6 +148,7 @@ class _Cfg:
     self.moe_routing_index_math = index_math
     self.moe_fallback_topk_capacity = capacity
     self.router_topk_matmul_vjp = dense_vjp
+    self.moe_router_pairwise_topk = False
     self.routed_score_func = routed_score_func
     self.routed_scaling_factor = routed_scaling_factor
     self.n_routing_groups = n_routing_groups
