@@ -6533,6 +6533,15 @@ class RoutedMoE(nnx.Module):
         w0_pspec = remove_fsdp_from_partition_spec(w0_pspec)
         w1_pspec = remove_fsdp_from_partition_spec(w1_pspec)
         wo_pspec = remove_fsdp_from_partition_spec(wo_pspec)
+      # Inside sparse_matmul's shard_map, tokens are sharded on the sequence dim over
+      # `tensor_sequence`, while only `tensor` is reduced after `wo`. Strip `tensor_sequence`
+      # from expert weights and hidden-dim biases (treating it like FSDP at the shard_map
+      # boundary) so every sequence shard evaluates the full expert hidden dimension.
+      w0_pspec = remove_mesh_axes_from_partition_spec(w0_pspec, ("tensor_sequence",))
+      w1_pspec = remove_mesh_axes_from_partition_spec(w1_pspec, ("tensor_sequence",))
+      wo_pspec = remove_mesh_axes_from_partition_spec(wo_pspec, ("tensor_sequence",))
+      w0_bias_pspec = remove_mesh_axes_from_partition_spec(w0_bias_pspec, ("tensor_sequence",))
+      w1_bias_pspec = remove_mesh_axes_from_partition_spec(w1_bias_pspec, ("tensor_sequence",))
       return (
           batch_logical_axis,
           input_partition_pspec,
@@ -11471,7 +11480,12 @@ class RoutedMoE(nnx.Module):
       logical = self.wo_kernel_axes
     else:
       logical = ("exp", "mlp_no_fsdp", None)
-    pspec = quantizations.pspec3(remove_fsdp_from_partition_spec(self._logical_to_mesh_axes(logical)))
+    pspec = quantizations.pspec3(
+        remove_mesh_axes_from_partition_spec(
+            remove_fsdp_from_partition_spec(self._logical_to_mesh_axes(logical)),
+            ("tensor_sequence",),
+        )
+    )
     return P(pspec[0], None, pspec[2])
 
   def __call__(
