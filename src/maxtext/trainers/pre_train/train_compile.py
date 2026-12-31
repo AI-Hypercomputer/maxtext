@@ -403,17 +403,21 @@ def main(argv: Sequence[str]) -> None:
         shaped_train_args[1],
     )
     if config.enable_diloco:
-      # Build abstract DiLoCo state and shardings for AOT compilation
+      # Build abstract DiLoCo state and shardings for AOT compilation.
+      # Keep the single-replica shardings for inner train_step, which runs inside drjax.map_fn.
+      single_replica_state_shardings = state_mesh_shardings
       abstract_state = shaped_train_args[0]
-      diloco_state, state_mesh_shardings, inner_state_shardings = diloco.build_abstract_diloco_state(
-          config, abstract_state, state_mesh_shardings, topology_mesh
+      diloco_state, state_mesh_shardings, _ = diloco.build_abstract_diloco_state(
+          config, abstract_state, single_replica_state_shardings, topology_mesh
       )
       # For NNX, shaped_train_args has 2 elements (state, batch) — no rng; pass None for prng.
       shaped_rng_arg = shaped_train_args[2] if len(shaped_train_args) > 2 else None
       shaped_train_args = (diloco_state, shaped_train_args[1], shaped_rng_arg)
 
       # Wrap train_step with diloco
-      train_step_partial = functools.partial(train.train_step, model, config, inner_state_shardings, params_shardings)
+      train_step_partial = functools.partial(
+          train.train_step, model, config, single_replica_state_shardings, params_shardings
+      )
       train_step_fn = diloco.build_diloco_train_step(
           config,
           train_step_partial,

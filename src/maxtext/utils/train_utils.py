@@ -392,6 +392,52 @@ def aot_compile_step(p_step, lower_args, compiler_options=None, prefix=""):
   return compiled
 
 
+def maybe_update_diloco_params_sharding_with_opt(
+    config,
+    state_mesh_shardings: diloco.DiLoCoTrainState,
+) -> tuple[nnx.State, diloco.DiLoCoTrainState]:
+  """Applies the Zero-1 optimizer sharding overlay to a `DiLoCoTrainState` sharding tree.
+
+  Strips the leading `diloco` axis from `state_mesh_shardings.inner_state`, runs
+  `sharding.maybe_update_params_sharding_with_opt`, and re-wraps the updated single-replica
+  shardings into `DiLoCoTrainState` (updating `inner_state`, outer `params`, and
+  `outer_opt_state`) so runtime training matches AOT compilation in `train_compile.py`.
+
+  Args:
+    config: MaxText configuration object.
+    state_mesh_shardings: DiLoCo state mesh shardings before the Zero-1 overlay.
+
+  Returns:
+    A tuple of `(prev_params_shardings, updated_state_mesh_shardings)` where
+    `prev_params_shardings` is the pre-Zero-1 single-replica `nnx.State` param sharding
+    expected by inner `train_step`.
+  """
+  if not isinstance(state_mesh_shardings, diloco.DiLoCoTrainState):
+    raise TypeError(
+        f"enable_diloco requires state_mesh_shardings to be a DiLoCoTrainState, got {type(state_mesh_shardings)}."
+    )
+  single_replica_shardings = diloco_sharding.remove_diloco_from_sharding(state_mesh_shardings.inner_state)
+  prev_params_shardings, updated_single_replica = sharding.maybe_update_params_sharding_with_opt(
+      config, single_replica_shardings
+  )
+  if not config.shard_optimizer_over_data:
+    return prev_params_shardings, state_mesh_shardings
+
+  _, outer_params_sharding_state, _ = nnx.split(updated_single_replica.model, nnx.Param, ...)
+  outer_params_sharding = outer_params_sharding_state.to_pure_dict()  # pyrefly: ignore[missing-attribute]
+  outer_opt_state_sharding = (
+      optax.TraceState(trace=outer_params_sharding),
+      optax.EmptyState(),
+  )
+  updated_diloco_shardings = diloco.DiLoCoTrainState(
+      inner_state=diloco_sharding.add_diloco_to_sharding(updated_single_replica),
+      params=outer_params_sharding,
+      outer_opt_state=outer_opt_state_sharding,
+      step=state_mesh_shardings.step,
+  )
+  return prev_params_shardings, updated_diloco_shardings
+
+
 def jit_train_and_eval_step(
     config,
     model,
@@ -405,11 +451,16 @@ def jit_train_and_eval_step(
 ):
   """Returns a JIT-compiled train and eval step function."""
   if config.enable_diloco:
-    train_step_partial = functools.partial(train_step, model, config, state_mesh_shardings, params_shardings)
     if not isinstance(state_mesh_shardings, diloco.DiLoCoTrainState):
       raise TypeError(
           f"enable_diloco requires state_mesh_shardings to be a DiLoCoTrainState, got {type(state_mesh_shardings)}."
       )
+    # Inner train_step runs inside drjax.map_fn on a single replica, so it expects
+    # single-replica nnx.State shardings without the leading 'diloco' axis.
+    inner_state_mesh_shardings = diloco_sharding.remove_diloco_from_sharding(state_mesh_shardings.inner_state)
+    if params_shardings is None:
+      params_shardings, _ = sharding.maybe_update_params_sharding_with_opt(config, inner_state_mesh_shardings)
+    train_step_partial = functools.partial(train_step, model, config, inner_state_mesh_shardings, params_shardings)
     train_step = diloco.build_diloco_train_step(
         config,
         train_step_partial,

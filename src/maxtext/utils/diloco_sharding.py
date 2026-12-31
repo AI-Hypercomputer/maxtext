@@ -33,7 +33,23 @@ def add_diloco_to_sharding(pytree: PyTree) -> PyTree:
       if "diloco" not in leaf.mesh.axis_names:
         return leaf
       new_spec = jax.sharding.PartitionSpec("diloco", *leaf.spec)
-      return jax.sharding.NamedSharding(mesh=leaf.mesh, spec=new_spec)
+      return leaf.update(spec=new_spec)
+    return leaf
+
+  return jax.tree_util.tree_map(map_fn, pytree)
+
+
+def remove_diloco_from_sharding(pytree: PyTree) -> PyTree:
+  """Recursively strips a leading 'diloco' axis from NamedSharding PartitionSpecs.
+
+  Inverse of `add_diloco_to_sharding`, preserving `memory_kind` and other sharding metadata.
+  """
+
+  def map_fn(leaf):
+    if isinstance(leaf, jax.sharding.NamedSharding):
+      if leaf.spec and leaf.spec[0] == "diloco":
+        new_spec = jax.sharding.PartitionSpec(*leaf.spec[1:])
+        return leaf.update(spec=new_spec)
     return leaf
 
   return jax.tree_util.tree_map(map_fn, pytree)

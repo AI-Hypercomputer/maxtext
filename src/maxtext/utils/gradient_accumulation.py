@@ -121,7 +121,13 @@ def gradient_accumulation_loss_and_grad(
     ga_params_shardings = grad_shardings = params_shardings
 
   if config.parameter_memory_host_offload:
-    params = jax.device_put(params, params_shardings)
+    # Under DiLoCo, `drjax.map_fn` traces inside `jax.vmap` where `jax.device_put` with a
+    # single-replica `NamedSharding` drops `axis_data`; move to `jax.memory.Space.Device`
+    # and let `_maybe_shard_with_name` below apply the sharding constraint.
+    if getattr(config, "enable_diloco", False):
+      params = jax.device_put(params, jax.memory.Space.Device)
+    else:
+      params = jax.device_put(params, params_shardings)
 
   # When using Zero-1 optimizer sharding, cast params to lower precision and apply sharding constraints
   # so that all-gather is done once in the lower precision before the gradient accumulation loop
