@@ -28,6 +28,16 @@ import unittest
 _SCRIPT = pathlib.Path(__file__).resolve().parents[2] / ".github" / "scripts" / "resolve_release_commit.sh"
 _GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 _GIT = ("git", "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "init.defaultBranch=main")
+# Prints the next HTTP status in PYPI_STATUS (space-separated, and the last one repeats; 404, not published, by default).
+# The call count is kept in $HOME, which is a fresh directory for every run.
+_CURL_STUB = r"""#!/bin/bash
+calls="${HOME}/curl_calls"
+n=$(( $(cat "${calls}" 2>/dev/null || echo 0) + 1 ))
+echo "${n}" > "${calls}"
+read -ra statuses <<< "${PYPI_STATUS:-404}"
+(( n <= ${#statuses[@]} )) || n=${#statuses[@]}
+printf '%s' "${statuses[n - 1]}"
+"""
 
 
 def _git(*args, cwd=None):
@@ -54,17 +64,20 @@ class ResolveReleaseCommitTest(unittest.TestCase):
   main: base -> RC commit (runtime change) -> 0.2.8 release commit (version and release notes only), tagged
   maxtext-v0.2.8, maxtext-v9.9.9 (does not match version.py), and mlperf-1 (not a release tag).
   next: a 0.2.9 release commit on top of main that also changes runtime code, with the annotated tag maxtext-v0.2.9.
+  maxtext-v0.2.10: a branch (not a tag) with a 0.2.10 release commit on top of main that passes every check.
   """
 
   @classmethod
   def setUpClass(cls):
     super().setUpClass()
     cls.root = pathlib.Path(tempfile.mkdtemp())
-    # `curl` stub for the PyPI check: prints the HTTP status in PYPI_STATUS (404, not published, by default).
+    # Stubs for the PyPI check: `curl` returns the statuses in PYPI_STATUS, and `sleep` returns at once.
     bin_dir = cls.root / "bin"
     bin_dir.mkdir()
-    (bin_dir / "curl").write_text('#!/bin/bash\nprintf "%s" "${PYPI_STATUS:-404}"\n')
-    (bin_dir / "curl").chmod(0o755)
+    (bin_dir / "curl").write_text(_CURL_STUB)
+    (bin_dir / "sleep").write_text("#!/bin/bash\n")
+    for stub in ("curl", "sleep"):
+      (bin_dir / stub).chmod(0o755)
     cls.path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
 
     src = cls.root / "src"
@@ -84,6 +97,13 @@ class ResolveReleaseCommitTest(unittest.TestCase):
     )
     for tag in ("maxtext-v0.2.8", "maxtext-v9.9.9", "mlperf-1"):
       _git("tag", tag, cwd=src)
+    _git("checkout", "-q", "-b", "maxtext-v0.2.10", cwd=src)
+    _commit(
+        src,
+        "release on a branch",
+        {"src/maxtext/version.py": "__version__ = '0.2.10'\n", "docs/release_notes.md": "0.2.10\n"},
+    )
+    _git("checkout", "-q", "main", cwd=src)
     _git("checkout", "-q", "-b", "next", cwd=src)
     cls.next_commit = _commit(
         src,
@@ -158,6 +178,7 @@ class ResolveReleaseCommitTest(unittest.TestCase):
     self.assertEqual(output, f"release_sha={self.release_commit}\nrc_sha={self.rc_commit[:7]}\npackage_version=0.2.8\n")
     self.assertIn("- Release commit: `" + self.release_commit + "`\n", summary)
     self.assertIn("- PyPI version: `0.2.8`\n", summary)
+    self.assertNotIn("is not on PyPI yet", log)
 
   def test_publish_must_run_from_a_release_tag(self):
     for name, refs in (
@@ -269,6 +290,45 @@ class ResolveReleaseCommitTest(unittest.TestCase):
 
   def test_invalid_mode(self):
     self.assert_fails(self.run_script(MODE="yolo", RELEASE_TAG="maxtext-v0.2.8"), "Invalid MODE 'yolo'")
+
+  def test_promote_a_published_release_from_main(self):
+    code, log, output, _ = self.run_script(
+        MODE="promote",
+        RELEASE_TAG="maxtext-v0.2.8",
+        PYPI_STATUS="200",
+        GITHUB_REF_TYPE="branch",
+        GITHUB_REF_NAME="main",
+        GITHUB_SHA=self.next_commit,
+    )
+    self.assertEqual(code, 0, log)
+    self.assertEqual(output, f"release_sha={self.release_commit}\nrc_sha={self.rc_commit[:7]}\npackage_version=0.2.8\n")
+
+  def test_promote_waits_for_the_version_on_pypi(self):
+    code, log, output, _ = self.run_script(MODE="promote", RELEASE_TAG="maxtext-v0.2.8", PYPI_STATUS="404 404 200")
+    self.assertEqual(code, 0, log)
+    self.assertEqual(log.count("is not on PyPI yet"), 2)
+    self.assertIn("package_version=0.2.8\n", output)
+
+  def test_promote_requires_the_version_on_pypi(self):
+    result = self.run_script(MODE="promote", RELEASE_TAG="maxtext-v0.2.8", PYPI_STATUS="404")
+    self.assert_fails(result, "only published releases can be promoted")
+    self.assertEqual(result[1].count("is not on PyPI yet"), 23)
+
+  def test_promote_checks_the_release(self):
+    for release_tag, message in (
+        ("maxtext-v9.9.9", "does not match version '0.2.8'"),
+        ("maxtext-v0.2.9", "Release commit must modify exactly"),
+    ):
+      with self.subTest(release_tag=release_tag):
+        self.assert_fails(self.run_script(MODE="promote", RELEASE_TAG=release_tag, PYPI_STATUS="200"), message)
+
+  def test_promote_only_resolves_tags(self):
+    # A dry-run resolves the maxtext-v0.2.10 branch and accepts its commit, but promote only looks for tags.
+    code, log, _, _ = self.run_script(MODE="dry-run", RELEASE_TAG="maxtext-v0.2.10")
+    self.assertEqual(code, 0, log)
+    self.assert_fails(
+        self.run_script(MODE="promote", RELEASE_TAG="maxtext-v0.2.10", PYPI_STATUS="200"), "refs/tags/maxtext-v0.2.10"
+    )
 
 
 if __name__ == "__main__":

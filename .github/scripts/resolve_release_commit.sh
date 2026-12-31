@@ -21,14 +21,17 @@
 # workflow runs from (GITHUB_REF_TYPE, GITHUB_REF_NAME, and GITHUB_SHA, which
 # the runner sets and workflow env cannot override), because the "release"
 # environment approves deployments by that ref.
+#
+# promote runs (promote_release_images.yml, on main) resolve an already
+# published release from its tag and require its version to be on PyPI.
 
 set -euo pipefail
 
 RELEASE_TAG="${RELEASE_TAG:?Error: RELEASE_TAG is required.}"
 MODE="${MODE:-dry-run}"
 case "${MODE}" in
-  dry-run|publish|force-publish) ;;
-  *) echo "Error: Invalid MODE '${MODE}' (expected dry-run, publish, or force-publish)."; exit 1 ;;
+  dry-run|publish|force-publish|promote) ;;
+  *) echo "Error: Invalid MODE '${MODE}' (expected dry-run, publish, force-publish, or promote)."; exit 1 ;;
 esac
 # The force-publish reason is free text that release approvers read in the job summary, where it is shown as one line
 # in a double-backtick code span, which GitHub renders literally (no HTML, links, or emphasis). Control characters
@@ -36,7 +39,7 @@ esac
 FORCE_PUBLISH_REASON="${FORCE_PUBLISH_REASON:-}"
 FORCE_PUBLISH_REASON=$(sed -E 's/`+/`/g' <<< "${FORCE_PUBLISH_REASON//[[:cntrl:]]/ }")
 
-if [[ "${MODE}" != "dry-run" ]]; then
+if [[ "${MODE}" == "publish" || "${MODE}" == "force-publish" ]]; then
   if [[ "${GITHUB_REF_TYPE:-}" != "tag" || "${GITHUB_REF_NAME:-}" != maxtext-v* ]]; then
     echo "Error: ${MODE} must run from a maxtext-v* tag (select it under 'Use workflow from'), not ${GITHUB_REF_TYPE:-ref} '${GITHUB_REF_NAME:-}'."
     exit 1
@@ -55,7 +58,7 @@ if [[ "${MODE}" == "force-publish" && -z "${FORCE_PUBLISH_REASON//[[:space:]]/}"
   exit 1
 fi
 
-# On real publishes, fetch explicitly from refs/tags/ so branches cannot shadow tags.
+# On real publishes and promotions, fetch explicitly from refs/tags/ so branches cannot shadow tags.
 if [[ "${MODE}" != "dry-run" ]]; then
   git fetch --no-tags --depth=2 origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
 else
@@ -64,7 +67,7 @@ fi
 
 RELEASE_SHA=$(git rev-parse "FETCH_HEAD^{commit}")
 # Fail if the tag no longer points to the commit this run started from (e.g., it was moved after the run started).
-if [[ "${MODE}" != "dry-run" ]]; then
+if [[ "${MODE}" == "publish" || "${MODE}" == "force-publish" ]]; then
   RUN_COMMIT=$(git rev-parse --verify --quiet "${GITHUB_SHA}^{commit}" || true)
   if [[ "${RELEASE_SHA}" != "${RUN_COMMIT}" ]]; then
     echo "Error: Tag '${RELEASE_TAG}' points to ${RELEASE_SHA}, but this run started from ${GITHUB_SHA}."
@@ -85,10 +88,22 @@ if [[ "${MODE}" != "dry-run" || "${RELEASE_TAG}" == maxtext-v* ]] && [[ "${RELEA
   exit 1
 fi
 
-# On real publishes, fail fast before manual approval if this version is already published on PyPI.
+# On real publishes, fail fast before manual approval if this version is already published on PyPI. Promotions only
+# apply to a published version, and release runs start them right after the upload, so they wait up to 2 minutes for
+# PyPI to show the version (as publish_readthedocs.sh does).
 if [[ "${MODE}" != "dry-run" ]]; then
-  HTTP_STATUS=$(curl -sS --retry 3 --retry-delay 5 -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/maxtext/${PACKAGE_VERSION}/json")
-  if [[ "${HTTP_STATUS}" == "200" ]]; then
+  for attempt in {1..24}; do
+    HTTP_STATUS=$(curl -sS --retry 3 --retry-delay 5 -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/maxtext/${PACKAGE_VERSION}/json")
+    if [[ "${MODE}" != "promote" || "${HTTP_STATUS}" == "200" || "${attempt}" -eq 24 ]]; then
+      break
+    fi
+    echo "maxtext ${PACKAGE_VERSION} is not on PyPI yet (HTTP ${HTTP_STATUS}); checking again in 5 seconds."
+    sleep 5
+  done
+  if [[ "${MODE}" == "promote" && "${HTTP_STATUS}" != "200" ]]; then
+    echo "Error: maxtext ${PACKAGE_VERSION} is not on PyPI (HTTP ${HTTP_STATUS}); only published releases can be promoted."
+    exit 1
+  elif [[ "${MODE}" != "promote" && "${HTTP_STATUS}" == "200" ]]; then
     echo "Error: maxtext ${PACKAGE_VERSION} already exists on PyPI."
     exit 1
   fi
