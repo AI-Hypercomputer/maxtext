@@ -1,6 +1,6 @@
 ---
 name: lean-translation-verify
-description: Run Lean 4 formal translation verification between a local MaxText (JAX) module and its HuggingFace (PyTorch) counterpart using tools/lean_verify.
+description: Run Lean 4 formal translation verification between a MaxText (JAX) module or full model and its HuggingFace (PyTorch) counterpart using tools/lean_verify.
 ---
 
 # Lean 4 Translation Verification for MaxText
@@ -20,7 +20,9 @@ export LTV_REPLAY_PYTHONPATH="$PWD/src:$PWD"
 export LTV_MAXTEXT_ROOT="$PWD"
 ```
 
-## 1. Initialize a Single-Module Run
+## 1. Initialize a Run
+
+### Option A: Single Module (local or uncommitted)
 
 Point `tools/lean_verify/auto_config.py` at any local (even uncommitted) MaxText `file.py:ClassName`:
 
@@ -32,6 +34,25 @@ python3 tools/lean_verify/auto_config.py \
 ```
 
 `auto_config.py` automatically locates the matching HuggingFace `transformers` counterpart (pass `--hf <rel_path>:<Symbol>` or `--hf-root <dir>` to override), hashes the local working-tree files, and runs `workflow/driver.py init`.
+
+
+### Option B: Full Model (call-graph inventory)
+
+Create an inventory config pointing at the MaxText model YAML and HuggingFace model directory, then run `inventory.py` and `driver.py init`:
+
+```bash
+make -C tools/lean_verify inventory \
+  CONFIG=/tmp/<model>_inv_cfg.json \
+  OUT=/tmp/<model>_inv \
+  RUN_CONFIG=/tmp/<model>_inv/run_config.json
+
+python3 tools/lean_verify/workflow/driver.py init \
+  --config /tmp/<model>_inv/run_config.json \
+  --run /tmp/lean_run_<model> \
+  --lean "${LEAN:-lean}"
+```
+
+`inventory.py` statically closes the import/call graph across both repositories and writes `UNITS.tsv`, `ITEMS.tsv`, `MATRIX.tsv`, `SOURCES.json`, and the pinned `run_config.json`.
 
 ## 2. Drive the Stage Machine to Completion
 
