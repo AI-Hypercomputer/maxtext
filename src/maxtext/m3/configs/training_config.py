@@ -193,6 +193,13 @@ class TransformConfig(_FrozenConfig):
           " (requires scan_layers=True and non-'none' remat_policy)."
       ),
   )
+  prefetch_fsdp_defer_grad_reduce_scatter: bool = Field(
+      False,
+      description=(
+          "With prefetch_fsdp_weights and shard_mode='explicit', defer each layer's weight-gradient"
+          " reduce-scatter to the next layer's backward step (extra HBM for one layer of unreduced grads)."
+      ),
+  )
 
   @model_validator(mode="after")
   def _validate_prefetch_remat(self) -> "TransformConfig":
