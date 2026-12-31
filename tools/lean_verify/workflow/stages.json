@@ -1,0 +1,388 @@
+{
+ "_doc": "Stage machine. kind: agent (a role produces out/ files in a prepared workspace) or mech (the driver does it). deps: stages whose current PASS this stage builds on. sees: what the driver places in the role's workspace. blind_to: what the role must not read (checked in the workspace and in the tool log). outputs: files the role must hand in (under out/). See docs/STAGE_MACHINE.md.",
+ "order": [
+  "scope",
+  "hf",
+  "mt",
+  "statement",
+  "freeze",
+  "replay",
+  "prove",
+  "triage",
+  "fix",
+  "replay_fixed",
+  "prove_fixed",
+  "mutants",
+  "numeric",
+  "testgap",
+  "coverage_feedback",
+  "rounding",
+  "report",
+  "done"
+ ],
+ "stages": {
+  "scope": {
+   "kind": "agent",
+   "role": "scope",
+   "deps": [],
+   "sees": [
+    "sources:hf",
+    "sources:mt",
+    "lean:Basic",
+    "skill",
+    "inventory",
+    "previous:scope",
+    "sources:hub"
+   ],
+   "blind_to": [],
+   "outputs": [
+    "SCOPE.json",
+    "COVERAGE.tsv",
+    "Interface.lean",
+    "Samples.lean"
+   ]
+  },
+  "hf": {
+   "kind": "agent",
+   "role": "hf_transcriber",
+   "deps": [
+    "scope"
+   ],
+   "sees": [
+    "sources:hf",
+    "lean:Basic",
+    "lean:Interface",
+    "scope:SCOPE.json",
+    "skill",
+    "sources:hub"
+   ],
+   "blind_to": [
+    "sources:mt",
+    "stage:mt",
+    "ws:mt"
+   ],
+   "outputs": [
+    "HF.lean",
+    "NOTES.md"
+   ]
+  },
+  "mt": {
+   "kind": "agent",
+   "role": "mt_transcriber",
+   "deps": [
+    "scope"
+   ],
+   "sees": [
+    "sources:mt",
+    "lean:Basic",
+    "lean:Interface",
+    "scope:SCOPE.json",
+    "skill"
+   ],
+   "blind_to": [
+    "sources:hf",
+    "stage:hf",
+    "ws:hf"
+   ],
+   "outputs": [
+    "MT.lean",
+    "NOTES.md"
+   ]
+  },
+  "statement": {
+   "kind": "agent",
+   "role": "statement_writer",
+   "deps": [
+    "scope"
+   ],
+   "sees": [
+    "lean:Basic",
+    "lean:Interface",
+    "scope:SCOPE.json",
+    "skill"
+   ],
+   "blind_to": [
+    "sources:hf",
+    "sources:mt",
+    "stage:hf",
+    "stage:mt",
+    "ws:hf",
+    "ws:mt"
+   ],
+   "outputs": [
+    "Statement.lean"
+   ]
+  },
+  "freeze": {
+   "kind": "mech",
+   "deps": [
+    "hf",
+    "mt",
+    "statement"
+   ]
+  },
+  "prove": {
+   "kind": "agent",
+   "role": "prover",
+   "deps": [
+    "freeze"
+   ],
+   "sees": [
+    "lean:Basic",
+    "lean:Interface",
+    "lean:HF",
+    "lean:MT",
+    "lean:Statement",
+    "lean:Bind",
+    "scope:SCOPE.json",
+    "skill"
+   ],
+   "blind_to": [
+    "sources:hf",
+    "sources:mt",
+    "ws:hf",
+    "ws:mt"
+   ],
+   "outputs": [
+    "Proofs.lean",
+    "OUTCOME.json",
+    "STUCK.json"
+   ]
+  },
+  "triage": {
+   "kind": "agent",
+   "role": "triage",
+   "deps": [
+    "prove"
+   ],
+   "when": "any_unit_not_proved",
+   "sees": [
+    "sources:hf",
+    "sources:mt",
+    "lean:Basic",
+    "lean:Interface",
+    "lean:HF",
+    "lean:MT",
+    "lean:Statement",
+    "lean:Bind",
+    "lean:Proofs",
+    "stage:prove",
+    "scope:SCOPE.json",
+    "skill"
+   ],
+   "blind_to": [],
+   "outputs": [
+    "TRIAGE.json"
+   ]
+  },
+  "fix": {
+   "kind": "agent",
+   "role": "mt_transcriber",
+   "deps": [
+    "triage"
+   ],
+   "when": "has_findings",
+   "sees": [
+    "sources:mt-patched",
+    "lean:Basic",
+    "lean:Interface",
+    "lean:MT",
+    "scope:SCOPE.json",
+    "skill"
+   ],
+   "blind_to": [
+    "sources:hf",
+    "stage:hf",
+    "ws:hf"
+   ],
+   "outputs": [
+    "MTFixed.lean"
+   ]
+  },
+  "prove_fixed": {
+   "kind": "agent",
+   "role": "prover",
+   "deps": [
+    "fix"
+   ],
+   "when": "has_findings",
+   "sees": [
+    "lean:Basic",
+    "lean:Interface",
+    "lean:HF",
+    "lean:MT",
+    "lean:Statement",
+    "lean:Bind",
+    "lean:Proofs",
+    "lean:MTFixed",
+    "lean:BindFixed",
+    "scope:SCOPE.json",
+    "skill"
+   ],
+   "blind_to": [
+    "sources:hf",
+    "sources:mt",
+    "ws:hf",
+    "ws:mt"
+   ],
+   "outputs": [
+    "ProofsFixed.lean"
+   ],
+   "optional_outputs": [
+    "STUCK.json"
+   ]
+  },
+  "numeric": {
+   "kind": "agent",
+   "role": "numeric",
+   "deps": [
+    "prove_fixed"
+   ],
+   "when": "has_findings",
+   "sees": [
+    "sources:hf",
+    "sources:mt",
+    "stage:triage",
+    "scope:SCOPE.json",
+    "tools",
+    "skill"
+   ],
+   "blind_to": [],
+   "outputs": [
+    "NUMERIC.json"
+   ]
+  },
+  "testgap": {
+   "kind": "agent",
+   "role": "testgap",
+   "deps": [
+    "numeric"
+   ],
+   "when": "has_findings",
+   "sees": [
+    "sources:hf",
+    "sources:mt",
+    "stage:triage",
+    "stage:numeric",
+    "scope:SCOPE.json",
+    "tools",
+    "skill"
+   ],
+   "blind_to": [],
+   "outputs": [
+    "TESTGAP.json"
+   ]
+  },
+  "report": {
+   "kind": "mech",
+   "deps": [
+    "prove",
+    "triage",
+    "prove_fixed",
+    "numeric",
+    "testgap",
+    "replay",
+    "replay_fixed",
+    "mutants",
+    "coverage_feedback",
+    "rounding"
+   ]
+  },
+  "done": {
+   "kind": "mech",
+   "deps": [
+    "report"
+   ]
+  },
+  "replay": {
+   "kind": "agent",
+   "role": "replay",
+   "deps": [
+    "freeze"
+   ],
+   "sees": [
+    "sources:hf",
+    "sources:mt",
+    "lean:Basic",
+    "lean:Interface",
+    "lean:HF",
+    "lean:MT",
+    "scope:SCOPE.json",
+    "tools",
+    "skill"
+   ],
+   "blind_to": [],
+   "outputs": [
+    "replay_adapter.py"
+   ],
+   "_doc": "Faithfulness: the frozen Lean models run as executables (Float) beside the real code on inputs generated after the freeze."
+  },
+  "replay_fixed": {
+   "kind": "mech",
+   "deps": [
+    "fix",
+    "replay"
+   ],
+   "when": "has_findings",
+   "_doc": "Replay of the fixed MaxText model against the patched real code, with the replay stage's adapter."
+  },
+  "mutants": {
+   "kind": "mech",
+   "deps": [
+    "prove",
+    "prove_fixed"
+   ],
+   "_doc": "Broken copies: every live mutant of each model must falsify the statement on the scope's samples."
+  },
+  "coverage_feedback": {
+   "kind": "agent",
+   "role": "coverage",
+   "deps": [
+    "testgap",
+    "mutants"
+   ],
+   "sees": [
+    "sources:hf",
+    "sources:mt",
+    "lean:Basic",
+    "lean:Interface",
+    "lean:HF",
+    "lean:MT",
+    "scope:SCOPE.json",
+    "scope:COVERAGE.tsv",
+    "tools",
+    "skill"
+   ],
+   "blind_to": [],
+   "outputs": [
+    "COVERAGE_FEEDBACK.json"
+   ],
+   "_doc": "Existing unit tests replayed through the Lean models: which reachable paths and inputs they never exercise, as proposed tests."
+  },
+  "rounding": {
+   "kind": "agent",
+   "role": "rounding",
+   "deps": [
+    "prove",
+    "prove_fixed"
+   ],
+   "when": "rounding_enabled",
+   "sees": [
+    "sources:hf",
+    "sources:mt",
+    "lean:Basic",
+    "lean:Interface",
+    "lean:HF",
+    "lean:MT",
+    "scope:SCOPE.json",
+    "tools",
+    "skill"
+   ],
+   "blind_to": [],
+   "outputs": [
+    "ROUNDING.json"
+   ],
+   "_doc": "Optional: real-number instantiation and floating-point error bounds or an a-posteriori certificate for selected units."
+  }
+ }
+}
