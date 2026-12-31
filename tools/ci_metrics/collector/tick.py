@@ -509,7 +509,7 @@ class Tick:
       self.report.attempts_written += 1
       self.report.jobs_written += len(jobs)
 
-    run_tests = self._harvest_tests(listed, run_id, attempts_jobs[newest])
+    run_tests = self._harvest_tests(listed, run_id, attempts_jobs[newest], attempt=newest)
     if run_tests is not None:
       self._append(month, rows.KIND_SUITE, self._suite_rows(newest_payload, run_tests))
       self._append(month, rows.KIND_TEST, self._kept_test_rows(newest_payload, run_tests))
@@ -529,7 +529,7 @@ class Tick:
             break
         if attempt_payload is None:
           continue
-        failed_tests = self._harvest_tests(listed, run_id, attempts_jobs[attempt_num])
+        failed_tests = self._harvest_tests(listed, run_id, attempts_jobs[attempt_num], attempt=attempt_num)
         if failed_tests is not None:
           self._append(month, rows.KIND_TEST, self._kept_test_rows(attempt_payload, failed_tests))
 
@@ -768,7 +768,9 @@ class Tick:
         and not self._artifacts_expired(listed)
     )
 
-  def _harvest_tests(self, listed: dict[str, Any], run_id: int, jobs: Sequence[dict[str, Any]]) -> junit.RunTests | None:
+  def _harvest_tests(
+      self, listed: dict[str, Any], run_id: int, jobs: Sequence[dict[str, Any]], attempt: int | None = None
+  ) -> junit.RunTests | None:
     """Reads and parses the run's JUnit artifacts, or says why it did not."""
     if listed.get("path") != runs.CI_PIPELINE_PATH:
       return None
@@ -790,8 +792,9 @@ class Tick:
       self.report.runs_tests_skipped += 1
       return junit.unread_run_tests(run_id, flavors)
 
+    attempt_num = int(listed.get("run_attempt") or 1) if attempt is None else attempt
     try:
-      found = junit.read_run_tests(self.client, run_id, flavors=flavors, source=self.inbox)
+      found = junit.read_run_tests(self.client, run_id, flavors=flavors, source=self.inbox, attempt=attempt_num)
     except (junit.JUnitError, github.GitHubError) as error:
       self.report.runs_tests_failed += 1
       self.report.note_problem(f"run {run_id}: the test artifacts could not be read ({error}); its tests are lost.")

@@ -134,7 +134,7 @@ parse_merged_artifact_zip(data, artifact_name="<merged artifact>") -> dict[tuple
 # Through the client
 list_test_artifacts(client, run_id) -> list[ArtifactRef]
 read_artifact_suites(client, ref) -> dict[str, SuiteResult]
-read_run_tests(client, run_id, flavors=None, source=None) -> RunTests  # prefers merged-test-results-<run_id> when present
+read_run_tests(client, run_id, flavors=None, source=None, attempt=1) -> RunTests  # prefers merged-test-results-<run_id>-<attempt> when present
 
 # Where read_run_tests gets each zip: source.fetch(run_id, ref, max_bytes, run_bound) -> bytes | None
 class ArtifactSource(Protocol)

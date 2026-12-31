@@ -292,7 +292,21 @@ class SkipTestsTest(TickTestCase):
     self.read_run_tests.return_value = junit.RunTests(run_id=self.run["id"])
     subject._harvest_tests(self.run, self.run["id"], self.jobs)
     self.read_run_tests.assert_called_once()
+    self.assertEqual(self.read_run_tests.call_args.kwargs["attempt"], int(self.run.get("run_attempt") or 1))
     self.assertEqual(subject.report.runs_tests_skipped, 0)
+
+  def test_collect_run_passes_each_attempt_number_when_harvesting_tests(self):
+    subject = self.make_tick(BudgetClient(1000))
+    subject.now = self.created + timedelta(hours=1)
+    self.read_run_tests.side_effect = None
+    self.read_run_tests.return_value = junit.RunTests(run_id=self.run["id"])
+    attempt1 = dict(self.run, run_attempt=1, conclusion="failure")
+    attempt2 = dict(self.run, run_attempt=2, conclusion="success")
+    with mock.patch.object(tick.runs, "list_attempts", return_value=[attempt1, attempt2]):
+      with mock.patch.object(tick.runs, "resolve_pull_request", return_value=None):
+        with mock.patch.object(tick.runs, "get_jobs", return_value=self.jobs):
+          subject._collect_run(attempt2, attempt2["id"])
+    self.assertEqual([call.kwargs["attempt"] for call in self.read_run_tests.call_args_list], [2, 1])
 
   def test_a_collected_run_stores_suites_with_no_counts_and_no_tests(self):
     subject = self.make_skipping_tick()

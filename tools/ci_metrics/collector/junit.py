@@ -28,7 +28,7 @@ from xml.etree import ElementTree
 
 # Artifact naming, e.g. test-results-cpu-post-training-unit-3-33468578834
 ARTIFACT_PREFIX = "test-results-"
-# Single merged artifact uploaded by track_performance.yml, e.g. merged-test-results-33468578834
+# Single merged artifact uploaded by track_performance.yml, e.g. merged-test-results-33468578834-1
 MERGED_ARTIFACT_PREFIX = "merged-test-results-"
 # Per-worker XML filename inside a merged artifact, e.g. test-results-cpu-unit-1of4.xml or test-results-cpu-unit-1.xml
 _SHARD_XML = re.compile(r"^test-results-(.+)-(\d+)(?:of\d+)?\.xml$", re.IGNORECASE)
@@ -156,7 +156,7 @@ class ArtifactRef:
 
 @dataclass
 class MergedArtifactRef:
-  """One `merged-test-results-<run_id>` artifact containing all shard XMLs of a workflow run."""
+  """One `merged-test-results-<run_id>-<attempt>` artifact containing all shard XMLs of a run attempt."""
 
   name: str
   artifact_id: int
@@ -164,16 +164,17 @@ class MergedArtifactRef:
   size_in_bytes: int
   download_url: str
   run_id: int
+  attempt: int = 1
   created_at: str | None = None
   expires_at: str | None = None
   # The SHA-256 of the zip as lowercase hex, from the listing's `sha256:<hex>`; None when absent or malformed.
   digest: str | None = None
 
   @classmethod
-  def from_api(cls, payload: dict, run_id: int) -> MergedArtifactRef | None:
-    """Builds a merged-artifact reference when `payload` names `merged-test-results-<run_id>`."""
+  def from_api(cls, payload: dict, run_id: int, attempt: int = 1) -> MergedArtifactRef | None:
+    """Builds a merged-artifact reference when `payload` names `merged-test-results-<run_id>-<attempt>`."""
     name = str(payload.get("name", ""))
-    if name != f"{MERGED_ARTIFACT_PREFIX}{run_id}":
+    if name != f"{MERGED_ARTIFACT_PREFIX}{run_id}-{attempt}":
       return None
     return cls(
         name=name,
@@ -182,6 +183,7 @@ class MergedArtifactRef:
         size_in_bytes=int(payload.get("size_in_bytes", 0)),
         download_url=str(payload.get("archive_download_url", "")),
         run_id=run_id,
+        attempt=attempt,
         created_at=payload.get("created_at"),
         expires_at=payload.get("expires_at"),
         digest=_sha256_hex(payload.get("digest")),
@@ -599,7 +601,7 @@ def _shard_for_merged_file(file_name: str) -> tuple[str, int, str] | None:
 def _parse_merged_zip(
     data: bytes, artifact_name: str, run_xml_left: int | None
 ) -> tuple[dict[tuple[str, int], dict[str, SuiteResult]], int]:
-  """Reads a `merged-test-results-<run_id>` zip, grouping JUnit files by `(parent_flavor, worker)` and `suite_id`."""
+  """Reads a `merged-test-results-<run_id>-<attempt>` zip, grouping JUnit files by `(parent_flavor, worker)`."""
   try:
     archive = zipfile.ZipFile(io.BytesIO(data))
   except Exception as exc:
@@ -634,7 +636,7 @@ def _parse_merged_zip(
 def parse_merged_artifact_zip(
     data: bytes, artifact_name: str = "<merged artifact>"
 ) -> dict[tuple[str, int], dict[str, SuiteResult]]:
-  """Reads every shard JUnit file inside a `merged-test-results-<run_id>` zip."""
+  """Reads every shard JUnit file inside a `merged-test-results-<run_id>-<attempt>` zip."""
   return _parse_merged_zip(data, artifact_name, None)[0]
 
 
@@ -656,9 +658,9 @@ def _list_artifact_payloads(client: GitHubClientLike, run_id: int) -> list[dict]
   return validated
 
 
-def _find_merged_artifact(payloads: Iterable[dict], run_id: int) -> MergedArtifactRef | None:
-  """Picks the best `merged-test-results-<run_id>` entry (preferring non-expired entries with a digest)."""
-  candidates = [ref for payload in payloads if (ref := MergedArtifactRef.from_api(payload, run_id)) is not None]
+def _find_merged_artifact(payloads: Iterable[dict], run_id: int, attempt: int = 1) -> MergedArtifactRef | None:
+  """Picks the best `merged-test-results-<run_id>-<attempt>` entry (preferring non-expired with a digest)."""
+  candidates = [ref for payload in payloads if (ref := MergedArtifactRef.from_api(payload, run_id, attempt)) is not None]
   if not candidates:
     return None
   for candidate in candidates:
@@ -878,7 +880,7 @@ def _try_read_merged(
     refs: list[ArtifactRef],
     suites: dict[str, SuiteEntry],
 ) -> RunTests | None:
-  """Reads `merged-test-results-<run_id>` if available from `zips`; returns None to fall back to per-worker zips."""
+  """Reads `merged-test-results-<run_id>-<attempt>` from `zips`; returns None to fall back to per-worker zips."""
   if merged.expired:
     return None
   max_bytes = min(MAX_ARTIFACT_BYTES, MAX_RUN_ARTIFACT_BYTES)
@@ -924,11 +926,12 @@ def read_run_tests(
     run_id: int,
     flavors: Iterable[str] | None = None,
     source: ArtifactSource | None = None,
+    attempt: int = 1,
 ) -> RunTests:
-  """Reads every test result of one workflow run, the zips from `source` (default: downloads from GitHub)."""
+  """Reads every test result of one workflow run attempt, the zips from `source` (default: downloads from GitHub)."""
   payloads = _list_artifact_payloads(client, run_id)
   refs = [ref for payload in payloads if (ref := ArtifactRef.from_api(payload)) is not None]
-  merged = _find_merged_artifact(payloads, run_id)
+  merged = _find_merged_artifact(payloads, run_id, attempt)
   zips = source if source is not None else GitHubDownloads(client)
 
   suites: dict[str, SuiteEntry] = {}

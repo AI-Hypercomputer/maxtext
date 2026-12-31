@@ -120,9 +120,11 @@ class InboxTestCase(unittest.TestCase):
     path.write_bytes(data)
     return path
 
-  def read(self, *entries: dict[str, Any], flavors: list[str] | None = None) -> junit.RunTests:
+  def read(self, *entries: dict[str, Any], flavors: list[str] | None = None, attempt: int = 1) -> junit.RunTests:
     """Reads the run through the inbox, with the given artifacts listing."""
-    return junit.read_run_tests(ListingOnlyClient(list(entries)), RUN_ID, flavors=flavors or [FLAVOR], source=self.inbox)
+    return junit.read_run_tests(
+        ListingOnlyClient(list(entries)), RUN_ID, flavors=flavors or [FLAVOR], source=self.inbox, attempt=attempt
+    )
 
   def set_limits(self, **limits: int) -> None:
     """Replaces size limits of `junit` until the test ends."""
@@ -362,10 +364,12 @@ def merged_listing_entry(
     digest: str | None = "auto",
     size: int | None = None,
     expired: bool = False,
+    attempt: int = 1,
+    name: str | None = None,
 ) -> dict[str, Any]:
-  """Builds one artifacts-endpoint entry for `merged-test-results-<RUN_ID>`."""
+  """Builds one artifacts-endpoint entry for `merged-test-results-<RUN_ID>-<attempt>`."""
   entry: dict[str, Any] = {
-      "name": f"merged-test-results-{RUN_ID}",
+      "name": name if name is not None else f"merged-test-results-{RUN_ID}-{attempt}",
       "id": artifact_id,
       "expired": expired,
       "size_in_bytes": len(data) if size is None else size,
@@ -477,7 +481,7 @@ class MergedZipInboxTest(InboxTestCase):
     self.put(merged)
 
     self.set_limits(MAX_ARTIFACT_BYTES=len(merged) - 1)
-    with self.assertRaisesRegex(junit.JUnitError, r"merged-test-results-\d+: the zip is .* so it was not read"):
+    with self.assertRaisesRegex(junit.JUnitError, r"merged-test-results-\d+-\d+: the zip is .* so it was not read"):
       self.read(merged_listing_entry(merged))
 
     self.set_limits(MAX_ARTIFACT_BYTES=len(merged) + 100, MAX_XML_BYTES=1000)
@@ -510,6 +514,47 @@ class MergedZipInboxTest(InboxTestCase):
     assert result is not None
     self.assertEqual(result.collected, 2)
     self.assertEqual(downloaded, ["https://api.github.com/repos/o/r/actions/artifacts/999/zip"])
+
+  def test_rerun_attempt_ignores_stale_attempt_1_merged_zip_and_falls_back(self):
+    stale_attempt1 = zip_of({"test-results-tpu-unit-1of1.xml": junit_xml(1.0, failed=True)})
+    fresh_worker = zip_of({"results.xml": junit_xml(2.0, failed=False)})
+    self.put(stale_attempt1)
+    self.put(fresh_worker)
+
+    # Attempt 2 has attempt 1's merged zip (and a legacy un-suffixed name) still listed,
+    # no merged-test-results-<run_id>-2, and fresh per-worker results.
+    run = self.read(
+        merged_listing_entry(stale_attempt1, artifact_id=901, attempt=1),
+        merged_listing_entry(stale_attempt1, artifact_id=902, name=f"merged-test-results-{RUN_ID}"),
+        listing_entry(1, fresh_worker),
+        attempt=2,
+    )
+
+    result = run.result_for(FLAVOR)
+    self.assertIsNotNone(result)
+    assert result is not None
+    self.assertEqual((result.collected, result.failed), (1, 0))
+    self.assertEqual(result.tests[0].duration, 2.0)
+
+  def test_reads_matching_attempt_merged_zip_when_multiple_attempts_exist(self):
+    attempt1_merged = zip_of({"test-results-tpu-unit-1of1.xml": junit_xml(1.5, failed=True)})
+    attempt2_merged = zip_of({"test-results-tpu-unit-1of1.xml": junit_xml(2.5, failed=False)})
+    self.put(attempt1_merged)
+    self.put(attempt2_merged)
+    entries = (
+        merged_listing_entry(attempt1_merged, artifact_id=901, attempt=1),
+        merged_listing_entry(attempt2_merged, artifact_id=902, attempt=2),
+        listing_entry(1, b"w1"),
+    )
+
+    run2 = self.read(*entries, attempt=2)
+    run1 = self.read(*entries, attempt=1)
+    res2, res1 = run2.result_for(FLAVOR), run1.result_for(FLAVOR)
+    self.assertIsNotNone(res2)
+    self.assertIsNotNone(res1)
+    assert res2 is not None and res1 is not None
+    self.assertEqual((res2.collected, res2.failed, res2.tests[0].duration), (1, 0, 2.5))
+    self.assertEqual((res1.collected, res1.failed, res1.tests[0].duration), (1, 1, 1.5))
 
 
 if __name__ == "__main__":
