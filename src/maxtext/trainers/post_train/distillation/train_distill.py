@@ -513,7 +513,11 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
 
     optimizer.update(student, grads)
 
-    model.training_step.set_value(current_step + 1)
+    # Advance the schedule step only on optimizer update steps so gradient
+    # accumulation micro-steps share the same schedule position and match
+    # trainer._train_steps across checkpoint restores.
+    next_step = jnp.where(is_update_step, current_step + 1, current_step)
+    model.training_step.set_value(next_step)
 
     if tunix_expects_grad_norm:
       return loss, aux, grad_norm
