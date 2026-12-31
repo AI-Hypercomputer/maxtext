@@ -64,6 +64,13 @@ Step-by-step guides for running inference of MaxText models on vLLM.
 
 Score allowed answers with MaxText on vLLM, including a Qwen3.5-9B example with LoRA weights.
 ```
+
+```{grid-item-card} 🎬 Diffusion Models (Experimental)
+:link: tutorials/diffusion
+:link-type: doc
+
+Convert, sample, and pre-train video diffusion models (Wan 2.1 / 2.2) using MaxText's experimental M3 layout on single-host TPU VMs and multi-host GKE clusters.
+```
 ````
 
 ```{toctree}
@@ -77,4 +84,5 @@ tutorials/diloco_pretraining.md
 tutorials/post_training_index.md
 tutorials/inference.md
 tutorials/decision_models.md
+tutorials/diffusion.md
 ```
