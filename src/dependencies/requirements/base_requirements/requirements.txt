@@ -51,7 +51,7 @@ tiktoken
 tokamax>=0.0.16,!=0.1.0
 # transformers 5.27.0 fails the m3 torch-parity tests (glm5_next and qwen4_exp
 # reference models); 5.25.x is the newest line they pass with.
-transformers>=5.8.0,<5.26
+transformers>=5.27.1,<5.28
 uvloop
 qwix>=0.1.10
 coverage
