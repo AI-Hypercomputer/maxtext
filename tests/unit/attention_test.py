@@ -1623,6 +1623,19 @@ class BlockCausalMaskTest(unittest.TestCase):
 
   def _capture_splash_mask(self, op, query, q_axis="context"):
     """Runs `tpu_flash_attention` far enough to see which mask it built."""
+    if op.config.use_tokamax_splash:
+      with (
+          mock.patch.object(AttentionOp, "_logical_to_mesh_axes", side_effect=_stub_mesh_axes(q_axis)),
+          mock.patch.object(
+              attention_op.tokamax_splash_kernel,
+              "make_splash_mha",
+              side_effect=RuntimeError("mask captured"),
+          ) as make_splash_mha,
+          self.assertRaisesRegex(RuntimeError, "mask captured"),
+      ):
+        op.tpu_flash_attention(query, query, query, decoder_segment_ids=None)
+      return make_splash_mha.call_args.kwargs["mask"]
+
     with (
         mock.patch.object(AttentionOp, "_logical_to_mesh_axes", side_effect=_stub_mesh_axes(q_axis)),
         mock.patch.object(
@@ -1669,6 +1682,21 @@ class BlockCausalMaskTest(unittest.TestCase):
         self.assertEqual(max_utils.reordered_cp_size(op.config, op.mesh), reorder_size)
         selected_mask = self._capture_splash_mask(op, query, q_axis=q_axis)
         self.assertIsInstance(selected_mask, expected_mask_type)
+
+    tokamax_op = self._make_flash_op(
+        attention_type=AttentionType.GLOBAL,
+        use_tokamax_splash=True,
+        use_max_logit_estimate=False,
+        context_parallel_load_balance=True,
+        mesh_shape={"context": 4},
+    )
+    tokamax_mask = self._capture_splash_mask(tokamax_op, query, q_axis="context")
+    self.assertIs(type(tokamax_mask), attention_op.tokamax_splash_mask.CausalMask)
+    self.assertEqual(tokamax_mask.q_sequence.dtype, np.int32)
+    np.testing.assert_array_equal(
+        tokamax_mask.q_sequence,
+        attention_op._load_balanced_q_sequence((8, 8), 4),  # pylint: disable=protected-access
+    )
 
   def test_tpu_splash_skips_load_balancing_when_flag_is_off(self):
     """With the flag off the loader never reorders, so neither may the kernel."""
