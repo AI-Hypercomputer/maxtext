@@ -435,7 +435,9 @@ PASSTHROUGH_PRIMITIVES = frozenset(
 
 
 class ResidualLayout(
-    collections.namedtuple("_ResidualLayout", ["treedef", "src", "saved_avals", "saved_offload_mask"], defaults=((),))
+    collections.namedtuple(
+        "_ResidualLayout", ["treedef", "src", "saved_avals", "saved_offload_mask", "saved_origins"], defaults=((), ())
+    )
 ):
   """Describes how each leaf of a layer's `jax.vjp` residual pytree is reconstructed in backward."""
 
@@ -505,24 +507,46 @@ def vjp_residual_layout(f, carry, w, layer_state, consts, *, diff_kw_mask=None, 
   tags = [("y", i) for i in range(len(y_leaves))] + [("w", i) for i in range(len(w_leaves))]
   tags += [("s", i) for i in range(len(s_leaves))] + [("c", i) for i in range(len(c_leaves))]
   origin = dict(zip(jaxpr.invars, tags))
-  for eqn in jaxpr.eqns:
-    if is_passthrough(eqn):
-      sv, ov = eqn.invars[0], eqn.outvars[0]
-      if not is_literal(sv) and sv in origin and sv.aval.shape == ov.aval.shape and sv.aval.dtype == ov.aval.dtype:
-        origin[ov] = origin[sv]
-
+  prod = {v: ("in", i) for i, v in enumerate(jaxpr.invars)} | {v: ("const", i) for i, v in enumerate(jaxpr.constvars)}
   host_space = getattr(getattr(getattr(jax, "memory", None), "Space", None), "Host", None)
-  src, saved_avals, saved_offload_mask = [], [], []
+
+  def is_host(av):
+    return (host_space is not None and getattr(av, "memory_space", None) == host_space) or getattr(
+        getattr(av, "sharding", None), "memory_kind", None
+    ) == "pinned_host"
+
+  core_idx = 0
+  for eqn in jaxpr.eqns:
+    sv = eqn.invars[0] if len(eqn.invars) == 1 and len(eqn.outvars) == 1 else None
+    ov = eqn.outvars[0] if sv is not None else None
+    same_aval = (
+        sv is not None and not is_literal(sv) and sv.aval.shape == ov.aval.shape and sv.aval.dtype == ov.aval.dtype
+    )
+    is_host_put = same_aval and eqn.primitive.name == "device_put" and is_host(ov.aval)
+    is_remat_nop = is_host_put or (same_aval and eqn.primitive.name == "reduce_precision" and is_passthrough(eqn))
+    if (same_aval and is_passthrough(eqn)) or is_host_put:
+      if sv in origin:
+        origin[ov] = origin[sv]
+    if is_remat_nop:
+      if sv in prod:
+        prod[ov] = prod[sv]
+      continue
+    for j, outv in enumerate(eqn.outvars):
+      prod[outv] = ("op", core_idx, eqn.primitive.name, j)
+    core_idx += 1
+  src, saved_avals, saved_offload_mask, saved_origins, lit_idx = [], [], [], [], 0
   for v in jaxpr.outvars:
     s = None if is_literal(v) else origin.get(v)
     src.append(s)
     if s is None:
       saved_avals.append(v.aval)
-      is_host = (host_space is not None and getattr(v.aval, "memory_space", None) == host_space) or getattr(
-          getattr(v.aval, "sharding", None), "memory_kind", None
-      ) == "pinned_host"
-      saved_offload_mask.append(bool(is_host))
-  return ResidualLayout(treedef_box[0], tuple(src), tuple(saved_avals), tuple(saved_offload_mask))
+      saved_offload_mask.append(is_host(v.aval))
+      if is_literal(v):
+        saved_origins.append(("lit", lit_idx, v.aval.shape, v.aval.dtype))
+        lit_idx += 1
+      else:
+        saved_origins.append(prod.get(v))
+  return ResidualLayout(treedef_box[0], tuple(src), tuple(saved_avals), tuple(saved_offload_mask), tuple(saved_origins))
 
 
 def split_residuals(vjp_fn, layout: ResidualLayout):
@@ -558,8 +582,8 @@ def slice_range(tree, start: int, end: int):
 
 def keep_layer_inputs_on_device(remat_policy):
   """Returns `remat_policy` with `decoder_layer_input` saved on device instead of offloaded."""
-  if remat_policy is None:
-    return None
+  if remat_policy is None or remat_policy is jax.checkpoint_policies.nothing_saveable:
+    return remat_policy
 
   def policy(prim, *args, **params):
     decision = remat_policy(prim, *args, **params)
