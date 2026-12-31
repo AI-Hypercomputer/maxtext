@@ -51,7 +51,7 @@ TPU auto-initializes multi-host; use the legacy `base.yml` form or call
 `setup_model` is where infrastructure is composed, in the order every m3
 driver follows:
 
-    construct -> pipeline -> scan -> remat -> quantize -> named scopes -> host offload -> optimizer
+    construct -> pipeline -> scan -> remat -> fsdp_prefetch -> quantize -> named scopes -> host offload -> optimizer
 
 Each transform is a function from `maxtext.m3.infra`. Named scopes apply unless
 `TrainingConfig.transforms.named_scopes` is False (always, for `pyconfig`); the
