@@ -242,19 +242,26 @@ def routed_experts(params, x, weights, indices, config):
   return ds_moe.routed_experts(params, x, weights, indices, config)
 
 
-def attention(query, key, value, segment_ids, config):
+def attention(query, key, value, segment_ids, config, kv_segment_ids=None, offset=0):
   """The attention kernel call: `maxtext.experimental.mpmd.jax.deepseek.attention.attention_op`.
 
   GQA: the dot-product and splash kernels map query head h to kv head
   h // (num_query_heads / num_kv_heads) themselves; the fp32 'reference'
   stand-in is MHA-only, so it gets the kv heads repeated in exactly that
-  order (`jnp.repeat`), which is the definition of GQA.
+  order (`jnp.repeat`), which is the definition of GQA -- read off the
+  operands' head counts, so a caller's slice of the heads (each its query
+  heads' own kv heads) repeats as the whole does.
+
+  `kv_segment_ids` / `offset`: the keys' own segment ids and the queries'
+  position along the keys (attention_op's), for keys that are not the
+  queries' own tokens: context parallelism's earlier chunks of a sequence,
+  gathered ahead of a row's own (qwen35.attention_cp's kv_gather).
   """
   if config.attention_kernel == "reference" and key.shape[2] != query.shape[2]:
     rep = query.shape[2] // key.shape[2]
     key = jnp.repeat(key, rep, axis=2)
     value = jnp.repeat(value, rep, axis=2)
-  return ds_attention.attention_op(query, key, value, segment_ids, config)
+  return ds_attention.attention_op(query, key, value, segment_ids, config, kv_segment_ids, offset)
 
 
 def gdn_core(core, query, key, value, g, beta, config, segment_ids=None):

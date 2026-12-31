@@ -1365,6 +1365,13 @@ class ScopesTest(unittest.TestCase):
     self.assertEqual(
         xprof.scope_of(ev(0, 1, "x", tf_op="a/transpose(jvp(ep_all_gather))/p:")), "transpose(ep_all_gather)"
     )
+    # the Qwen3.5 family's context-parallel collectives (cp_group), a batch-split half's tag beneath
+    for sc in ("cp_gdn_halo", "cp_gdn_state", "cp_ulysses_qkv", "cp_ulysses_out", "cp_kv_gather"):
+      self.assertEqual(xprof.scope_of(ev(0, 1, "x", tf_op=f"jit(fwd_c1)/shard_map/{sc}/mb1/ppermute:")), sc)
+      self.assertEqual(
+          xprof.scope_of(ev(0, 1, "x", tf_op=f"jit(bwd_c1)/shard_map/transpose(jvp({sc}))/mb0/all_to_all:")),
+          f"transpose({sc})",
+      )
 
 
 class CostsTest(unittest.TestCase):

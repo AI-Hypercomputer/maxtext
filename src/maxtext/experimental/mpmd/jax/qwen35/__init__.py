@@ -22,9 +22,16 @@
     layers.py     zero-centred / plain RMSNorm (both `norm_numerics`)
     gdn.py        Gated DeltaNet: causal conv, chunked gated delta rule with a
                   custom-VJP unit-lower-triangular inverse, the layer
+    gdn_cp.py     the Gated DeltaNet on context-parallel rows: the conv's halo
+                  and the recurrent state chained in from the earlier chunks of
+                  the sequence (MaxText's gdn_cp), for the MPMD pipeline's --cp
     attention.py  gated full attention + MaxText's two rotary embeddings, by
                   use_mrope: the text mRoPE (Qwen3.5's ymls) and the partial
                   RoPE (PartialRotaryEmbedding: Qwen3.8-2.4T's)
+    attention_cp.py  the gated attention on context-parallel rows: Ulysses'
+                  head exchange, or the earlier chunks' keys and values
+                  gathered in front of a row's own (kv_gather), for the MPMD
+                  pipeline's --cp
     moe.py        softmax-top-k router, routed experts, sigmoid-gated shared expert
     model.py      decoder layer, 4-layer block scan with block/layer remat,
                   forward, parameter avals

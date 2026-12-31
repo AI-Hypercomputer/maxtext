@@ -1775,8 +1775,23 @@ def cmd_roofline(tr, args):
 
 
 # `ds_ep.py` runs its FSDP, EP and grad-norm collectives under these
-# `jax.named_scope`s, and names each grouped-matmul kernel.
-SCOPES = ("fsdp_all_gather", "fsdp_reduce_scatter", "ep_all_gather", "ep_reduce_scatter", "grad_norm_all_reduce")
+# `jax.named_scope`s, and names each grouped-matmul kernel; the Qwen3.5
+# family's context-parallel layers run their CP group's collectives (cp_group)
+# under the last five: the Gated DeltaNet's conv halo and state chain
+# (qwen35.gdn_cp), the gated attention's Ulysses exchanges or kv gather
+# (qwen35.attention_cp).
+SCOPES = (
+    "fsdp_all_gather",
+    "fsdp_reduce_scatter",
+    "ep_all_gather",
+    "ep_reduce_scatter",
+    "grad_norm_all_reduce",
+    "cp_gdn_halo",
+    "cp_gdn_state",
+    "cp_ulysses_qkv",
+    "cp_ulysses_out",
+    "cp_kv_gather",
+)
 CONTAINERS = ("while", "conditional", "call")
 
 

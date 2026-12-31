@@ -40,11 +40,19 @@ what the walk leaves out).
 
 It needs a TPU backend in this process (any TPU VM, e.g. a v6e-4): the
 Pallas kernels pick interpret mode from `jax.default_backend()`, and a CPU
-backend would compile those, not the TPU ones.  `--batch-split` on Lineage's
-layers (ds_ep_pipeline's default impl for DeepSeek-V3; a Qwen3.5-family
-model's batch split is ds_ep.split_layers) needs Lineage importable
-(ds_ep_lineage.import_lineage; checked first): its programs import it when they
-trace -- but for `--transfers-only`, which compiles none of them.
+backend would compile those, not the TPU ones.  `--plan-only` stops before
+anything lowers -- the plan built over the topology's devices and checked,
+printed and recorded -- so it runs on the CPU backend of any host with
+libtpu (JAX_PLATFORMS=cpu; libtpu's compile-only topology opens no TPU):
+
+    JAX_PLATFORMS=cpu python3 -m maxtext.experimental.mpmd.jax.ds_ep_aot --plan-only --topology tpu7x-4x4x4 \
+        --num-slices 8 --stages 8 --layout slices ...
+
+`--batch-split` on Lineage's layers (ds_ep_pipeline's default impl for
+DeepSeek-V3; a Qwen3.5-family model's batch split is ds_ep.split_layers) needs
+Lineage importable (ds_ep_lineage.import_lineage; checked first): its programs
+import it when they trace -- but for `--transfers-only`, which compiles none of
+them.
 
 `--num-slices N` compiles for N slices of the topology (MaxText's
 compile_topology_num_slices), e.g. one stage per slice on 2 x v5p-128 under
@@ -738,6 +746,14 @@ def main(argv=None):
       "refused there), --transport native or ppermute, and the plan the Pathways client makes (no stage's "
       "collectives synchronous: the Pathways servers' compiler offloads them on chip (0,0,0)'s sub-meshes too)",
   )
+  ap.add_argument(
+      "--plan-only",
+      action="store_true",
+      help="build and check the plan as the compile would -- the topology's stage meshes, the pipeline over them, "
+      "what the run refuses at startup -- print it (and write --json) and stop before anything lowers: no TPU "
+      "backend needed, so a host with libtpu but no TPU in use (JAX_PLATFORMS=cpu) checks a plan before a TPU "
+      "compiles it",
+  )
   a = ap.parse_args(argv)
   if a.num_slices < 1:
     sys.exit(f"--num-slices must be at least 1, not {a.num_slices}")
@@ -761,10 +777,11 @@ def main(argv=None):
   # compile-only topology devices (every read fails, "PjRtCompiler must be
   # constructed with a Client", and recompiles), so it would only grow.
   jax.config.update("jax_enable_compilation_cache", False)
-  if jax.default_backend() != "tpu":
+  if jax.default_backend() != "tpu" and not a.plan_only:
     sys.exit(
         f"ds_ep_aot needs a TPU backend in this process (Pallas kernels choose interpret mode from "
-        f"jax.default_backend(), here {jax.default_backend()!r}); run it on a TPU VM"
+        f"jax.default_backend(), here {jax.default_backend()!r}); run it on a TPU VM (or check the plan alone: "
+        "--plan-only)"
     )
   # --batch-split on Lineage's layers: its programs import it (--transfers-only compiles none of them)
   if not a.transfers_only and (why := dsp.lineage_missing(a)) is not None:
@@ -843,7 +860,7 @@ def main(argv=None):
       flush=True,
   )
   print(f"LIBTPU_INIT_ARGS={flags!r}", flush=True)
-  if "--xla_max_concurrent_async_collective_permutes=" not in flags:  # the one every launcher adds
+  if not a.plan_only and "--xla_max_concurrent_async_collective_permutes=" not in flags:  # the one every launcher adds
     warnings.warn(
         "LIBTPU_INIT_ARGS is not the run's flag set, which changes what compiles (run "
         "src/maxtext/experimental/mpmd/jax/ds_ep_aot.sh: the libtpu flag set MPMD_FLAG_SET names, plus the MPMD one)",
@@ -890,6 +907,17 @@ def main(argv=None):
     )
   if local is not None:
     p.local = q.local = local
+  if a.plan_only:
+    print(f"--plan-only: the plan for stages {sorted(p.local)} checked; nothing lowered or compiled", flush=True)
+    if a.json:
+      dsp.resolved_config(a, p)
+      # a local path or gs://, as the compile's record below
+      err = dsp.write_json(
+          a.json, {"config": vars(a), "summary": p.summary(), "plan_only": True, "compiled_on_first_slice": moved}
+      )
+      if err is not None:
+        sys.exit(f"ds_ep_aot: --json {a.json}: not written ({pathways.storage_error(err)})")
+    return []
   if a.transfers_only:
     if not boundary_copies(p):
       sys.exit(
