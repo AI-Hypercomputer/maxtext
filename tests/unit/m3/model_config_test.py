@@ -908,14 +908,25 @@ class ModelConfigTest(parameterized.TestCase):
     self.assertIsNotNone(q38_scanned.decoder.cycles)
     self.assertEqual(executor_kinds(q38_scanned), {"gmm_v2"})
 
+    # Families with lifted `num_vocab_tiling > 1` guards construct cleanly with `TrainingConfig(num_vocab_tiling=2)`.
+    for model_name in ("llama3.1-8b", "qwen3-30b-a3b", "deepseek3-tiny"):
+      cfg = m3_test_utils.tiny_model_config(model_name)
+      mesh = _single_device_mesh(model_name)
+      with self.subTest(model=model_name, supported="num_vocab_tiling"):
+        nnx.eval_shape(
+            lambda c=cfg, m=mesh: m3_models.create_model(
+                c, m, rngs=nnx.Rngs(0), train_cfg=TrainingConfig(num_vocab_tiling=2)
+            )
+        )
+
     # All four MoE families enforce unsupported `train_cfg` runtime guards at construction.
     for model_name in ("qwen3-30b-a3b", "deepseek3-tiny", "qwen3.8-flash-next", "granite-3.0-1b-a400m"):
       cfg = m3_test_utils.tiny_model_config(model_name)
       mesh = _single_device_mesh(model_name)
-      for kw, pat in (
-          ({"num_vocab_tiling": 2}, "num_vocab_tiling"),
-          ({"routed_bias_update_rate": 0.005}, "routed_bias_update_rate"),
-      ):
+      guards: list[tuple[dict[str, object], str]] = [({"routed_bias_update_rate": 0.005}, "routed_bias_update_rate")]
+      if model_name in ("qwen3.8-flash-next", "granite-3.0-1b-a400m"):
+        guards.append(({"num_vocab_tiling": 2}, "num_vocab_tiling"))
+      for kw, pat in guards:
         with self.subTest(model=model_name, guard=pat):
           with self.assertRaisesRegex(ValueError, pat):
             nnx.eval_shape(

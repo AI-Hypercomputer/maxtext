@@ -171,7 +171,7 @@ class GraniteMoeSharding(m3_sharding.Sharding):
   ) -> m3_sharding.MeshAxes:
     """Translates logical axis names onto `('data', 'fsdp', 'tensor', 'expert')`."""
     match axis, tensor_type:
-      case "batch", m3_sharding.TensorType.ACTIVATION:
+      case ("batch" | "batch_sequence"), m3_sharding.TensorType.ACTIVATION:
         return ("data", "fsdp", "expert")
       case "embed", m3_sharding.TensorType.WEIGHT:
         return ("fsdp", "expert")
@@ -201,11 +201,11 @@ def _constrain_activation(
   if sharding is None:
     return x
   resolved_axes = list(axes)
-  if isinstance(sharding, GraniteMoeSharding) and "batch" in resolved_axes:
-    b_idx = resolved_axes.index("batch")
+  if isinstance(sharding, GraniteMoeSharding):
     batch_shards = sharding.dp_size * sharding.fsdp_size * sharding.ep_size
-    if batch_shards > 1 and x.shape[b_idx] % batch_shards != 0:
-      resolved_axes[b_idx] = None
+    for b_idx, ax_name in enumerate(resolved_axes):
+      if ax_name in ("batch", "batch_sequence") and batch_shards > 1 and x.shape[b_idx] % batch_shards != 0:
+        resolved_axes[b_idx] = None
   return sharding.constrain(x, name, tuple(resolved_axes))
 
 
@@ -1264,7 +1264,7 @@ class GraniteMoeModel(CausalLM):
     if raw_logits.ndim == 3:
       logits_axes: tuple[str, ...] = ("batch", "length", "vocab")
     elif raw_logits.ndim == 2:
-      logits_axes = ("batch", "vocab")
+      logits_axes = ("batch_sequence", "vocab")
     elif raw_logits.ndim == 1:
       logits_axes = ("vocab",)
     else:

@@ -27,8 +27,8 @@ Not implemented, and refused by name when a config asks for it: load-balance
 auxiliary loss (`load_balance_loss_weight`), shared experts (`shared_experts`),
 non-zero dropout (`dropout_rate`), unnormalized top-k routing
 (`norm_topk_prob=False`), disabled QK-norm (`use_qk_norm=False`), fused QKV
-(`fused_qkv`), final logits soft-capping (`final_logits_soft_cap`), vocab
-tiling (`num_vocab_tiling > 1`), and non-default RoPE (`rope_type != "default"`).
+(`fused_qkv`), final logits soft-capping (`final_logits_soft_cap`), and
+non-default RoPE (`rope_type != "default"`).
 """
 
 from collections.abc import Mapping
@@ -67,8 +67,6 @@ def unsupported_settings(config: Config) -> dict[str, Any]:
     unsupported["fused_qkv"] = config.fused_qkv
   if config.final_logits_soft_cap:
     unsupported["final_logits_soft_cap"] = config.final_logits_soft_cap
-  if config.num_vocab_tiling > 1:
-    unsupported["num_vocab_tiling"] = config.num_vocab_tiling
   rope_type = getattr(config.rope_type, "value", config.rope_type)
   if str(rope_type).lower() != "default":
     unsupported["rope_type"] = rope_type
@@ -344,8 +342,8 @@ class Qwen3MoeDecoder(nnx.Module):
       pre_axes: tuple[str, ...] = ("batch", "length", "embed")
       logits_axes: tuple[str, ...] = ("batch", "length", "vocab")
     elif y.ndim == 2:
-      pre_axes = ("batch", "embed")
-      logits_axes = ("batch", "vocab")
+      pre_axes = ("batch_sequence", "embed")
+      logits_axes = ("batch_sequence", "vocab")
     elif y.ndim == 1:
       pre_axes = ("embed",)
       logits_axes = ("vocab",)
@@ -401,8 +399,6 @@ class Qwen3MoeModel(CausalLM):
     if train_cfg is not None:
       if moe is None:
         moe = train_cfg.moe
-      if train_cfg.num_vocab_tiling > 1:
-        raise ValueError(f"m3 Qwen3-MoE does not implement {{'num_vocab_tiling': {train_cfg.num_vocab_tiling}}} yet.")
       if train_cfg.routed_bias_update_rate > 0:
         raise ValueError(
             f"m3 Qwen3-MoE does not implement {{'routed_bias_update_rate': {train_cfg.routed_bias_update_rate}}} yet."

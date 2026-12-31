@@ -16,6 +16,7 @@
 
 from collections.abc import Mapping
 import dataclasses
+import re
 import types
 from typing import Any
 from unittest import mock
@@ -30,6 +31,7 @@ from jax.sharding import PartitionSpec as P
 from maxtext.layers import quantizations as legacy_quantizations
 from maxtext.m3 import models as m3_models
 from maxtext.m3.configs.moe_config import MoEConfig
+from maxtext.m3.configs.training_config import TrainingConfig
 from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.infra import offload as m3_offload
@@ -842,13 +844,20 @@ class RealModelsCausalLMContractTest(parameterized.TestCase):
     self.assertTrue(all(isinstance(v, bool) for v in mask_leaves))
     self.assertTrue(all(mask_leaves))
 
-  def test_qwen3_vocab_tiling_gradient_parity(self):
-    """Verifies real `Qwen3Model` matches untiled masked CE loss and gradients under `num_vocab_tiling=2`."""
+  @parameterized.parameters("qwen3", "llama3", "qwen3_moe", "deepseek_v3")
+  def test_vocab_tiling_gradient_parity(self, family: str):
+    """Verifies real m3 models construct with `num_vocab_tiling=2` and match untiled masked CE loss & grads."""
     mesh = create_mesh(devices=jax.devices()[:1])
-    model, vocab_size = _build_tiny_m3_model("qwen3", mesh)
+    preset, extra = _FAMILY_TO_PRESET[family]
+    cfg = m3_test_utils.tiny_model_config(preset, compute_dtype="float32", param_dtype="float32", **extra)
+    moe = MoEConfig(kernel="ragged_dot") if cfg.uses_moe_executor() else None
+    model = m3_models.create_model(cfg, mesh, moe=moe, train_cfg=TrainingConfig(num_vocab_tiling=2), rngs=nnx.Rngs(0))
     model.mesh = mesh
+    vocab_size = int(cfg.vocab_size)
     seq_len = 8
-    tiling_cfg = m3_test_utils.tiny_config("qwen3-0.6b", vocab_size=vocab_size, num_vocab_tiling=2)
+    tiling_cfg = m3_test_utils.tiny_config(preset, vocab_size=vocab_size, num_vocab_tiling=2)
+    # Also verify legacy pyconfig construction accepts `num_vocab_tiling=2` without raising.
+    nnx.eval_shape(lambda: m3_models.create_model(tiling_cfg, mesh, moe=moe, rngs=nnx.Rngs(0)))
     inputs = jax.random.randint(jax.random.key(3), (1, seq_len), 1, vocab_size, dtype=jnp.int32)
     targets = jnp.roll(inputs, shift=-1, axis=-1)
     positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (1, seq_len))
@@ -875,11 +884,98 @@ class RealModelsCausalLMContractTest(parameterized.TestCase):
 
     np.testing.assert_allclose(float(val_t), float(val_u), rtol=1e-4, atol=1e-4)
     pure_t = nnx.to_pure_dict(grad_t)
-    self.assertGreater(float(jnp.max(jnp.abs(pure_t["token_embedder"]["embedding"]))), 0.0)
+    head_grad = (
+        pure_t["token_embedder"]["embedding"] if family == "qwen3" else pure_t["decoder"]["logits_dense"]["kernel"]
+    )
+    self.assertGreater(float(jnp.max(jnp.abs(head_grad))), 0.0)
     self.assertGreater(float(jnp.max(jnp.abs(pure_t["decoder"]["decoder_norm"]["scale"]))), 0.0)
     layer_grads = jax.tree.leaves(pure_t["decoder"]["layers"])
     self.assertTrue(any(float(jnp.max(jnp.abs(g))) > 0.0 for g in layer_grads))
     for g_u, g_t in zip(jax.tree.leaves(nnx.to_pure_dict(grad_u)), jax.tree.leaves(pure_t), strict=True):
+      np.testing.assert_allclose(np.asarray(g_t), np.asarray(g_u), rtol=1e-4, atol=1e-4)
+
+  @parameterized.parameters("qwen3", "llama3")
+  def test_2d_apply_output_head_preserves_batch_and_context_sharding(self, family: str):
+    """Regression test: 2D `apply_output_head` preserves `(fsdp, context)` sharding under CP + vocab tiling."""
+    if len(jax.devices()) < 4:
+      self.skipTest(f"Requires >= 4 devices, got {len(jax.devices())}")
+    mesh = create_mesh(ici={"fsdp": 2, "context": 2}, devices=jax.devices()[:4])
+    preset, extra = _FAMILY_TO_PRESET[family]
+    cfg = m3_test_utils.tiny_model_config(preset, compute_dtype="float32", param_dtype="float32", **extra)
+    model = m3_models.create_model(cfg, mesh, rngs=nnx.Rngs(0))
+    model.mesh = mesh
+    vocab_size = int(cfg.vocab_size)
+    emb_dim = int(cfg.hidden_size)
+    batch_size, seq_len = 2, 8
+    tile_tokens = (batch_size * seq_len) // 2  # num_vocab_tiling=2 -> 8 tokens across fsdp=2 * context=2 = 4 shards.
+    tiling_cfg = m3_test_utils.tiny_config(
+        preset,
+        vocab_size=vocab_size,
+        num_vocab_tiling=2,
+        ici_fsdp_parallelism=2,
+        ici_context_parallelism=2,
+        per_device_batch_size=0.5,
+        max_target_length=seq_len,
+    )
+
+    tile_shd = NamedSharding(mesh, P(("fsdp", "context"), None))
+    batch_shd = NamedSharding(mesh, P("fsdp", "context"))
+    h_tile = jax.device_put(jax.random.normal(jax.random.key(0), (tile_tokens, emb_dim), jnp.float32), tile_shd)
+
+    gd, params, rest = nnx.split(model, nnx.Param, ...)
+
+    @jax.jit
+    def _project_tile(p, h):
+      m = nnx.merge(gd, p, rest)
+      return m.apply_output_head(h)
+
+    with jax.set_mesh(mesh):
+      compiled_proj = _project_tile.lower(params, h_tile).compile()
+      logits_tile = compiled_proj(params, h_tile)
+      hlo_text = compiled_proj.as_text() or ""
+
+    # Output tile stays 4-way sharded over (fsdp=2, context=2): (8, V) -> (2, V) per device, no activation all-gather.
+    self.assertEqual(logits_tile.sharding.shard_shape((tile_tokens, vocab_size)), (tile_tokens // 4, vocab_size))
+    self.assertNotIn(tile_tokens, (emb_dim, vocab_size))
+    self.assertNotIn(tile_tokens // 2, (emb_dim, vocab_size))
+    self.assertIsNone(
+        re.search(
+            rf"=[^=\n]*f32\[(?:{tile_tokens // 2}|{tile_tokens}),(?:{emb_dim}|{vocab_size})\]"
+            r"[^=\n]*\ball-gather(?:-start)?\(",
+            hlo_text,
+        ),
+        f"Unexpected activation/logit all-gather replicating 2D tile across context:\n{hlo_text}",
+    )
+
+    inputs = jax.device_put(
+        jax.random.randint(jax.random.key(4), (batch_size, seq_len), 1, vocab_size, dtype=jnp.int32), batch_shd
+    )
+    targets = jax.device_put(jnp.roll(inputs, shift=-1, axis=-1), batch_shd)
+    positions = jax.device_put(jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch_size, seq_len)), batch_shd)
+    seg = jax.device_put(jnp.ones((batch_size, seq_len), dtype=jnp.int32).at[:, -1].set(0), batch_shd)
+    data = {"targets": targets, "targets_segmentation": seg}
+
+    def _untiled_ce(p):
+      m = nnx.merge(gd, p, rest)
+      logits = m(inputs, positions, seg, return_logits=True, deterministic=True).logits
+      assert logits is not None
+      ce = optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), targets)
+      return jnp.sum(ce * (seg != 0).astype(jnp.float32))
+
+    def _tiled_ce(p):
+      m = nnx.merge(gd, p, rest)
+      hidden = m(inputs, positions, seg, return_logits=False, deterministic=True).hidden_states
+      total_loss, _ = vocabulary_tiling.vocab_tiling_nnx_loss(m, hidden, data, tiling_cfg, is_train=True)
+      return total_loss
+
+    with jax.set_mesh(mesh):
+      val_u, grad_u = jax.jit(jax.value_and_grad(_untiled_ce))(params)
+      val_t, grad_t = jax.jit(jax.value_and_grad(_tiled_ce))(params)
+
+    np.testing.assert_allclose(float(val_t), float(val_u), rtol=1e-4, atol=1e-4)
+    for g_u, g_t in zip(
+        jax.tree.leaves(nnx.to_pure_dict(grad_u)), jax.tree.leaves(nnx.to_pure_dict(grad_t)), strict=True
+    ):
       np.testing.assert_allclose(np.asarray(g_t), np.asarray(g_u), rtol=1e-4, atol=1e-4)
 
   def test_qwen3_vl_multimodal_trainable_mask_respects_freeze_vision_encoder_params(self):

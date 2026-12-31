@@ -554,8 +554,10 @@ class DefaultSharding(Sharding):
   shards over `("fsdp", "fsdp_transpose", "expert")` (staying off `context`).
 
   Activations shard `batch` over `("data", "fsdp", "fsdp_transpose", "expert")`,
-  `length` over `context` (all-gather K/V in natural token order), and
-  `norm_length` (the residual stream and RMSNorm inputs) over
+  `length` over `context` (all-gather K/V in natural token order),
+  `batch_sequence` (flattened `(batch * seq_len)` tiles for vocabulary-tiled
+  output heads) over `("data", "fsdp", "fsdp_transpose", "context", "expert")`,
+  and `norm_length` (the residual stream and RMSNorm inputs) over
   `("context", "tensor_sequence")`. When `tensor_sequence` is used in place of
   `tensor` (`tensor == 1` and `tensor_sequence > 1`, Megatron sequence
   parallelism), TP `all-reduce`s on residual projections are replaced with
@@ -581,6 +583,8 @@ class DefaultSharding(Sharding):
     match axis, tensor_type:
       case "batch", TensorType.ACTIVATION:
         return ("data", "fsdp", "fsdp_transpose", "expert")
+      case "batch_sequence", TensorType.ACTIVATION:
+        return ("data", "fsdp", "fsdp_transpose", "context", "expert")
       case "embed", TensorType.WEIGHT:
         return ("fsdp", "fsdp_transpose", "context", "expert")
       case "embed", TensorType.ACTIVATION:
@@ -641,7 +645,7 @@ class ServingSharding(Sharding):
 
   def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType) -> MeshAxes:
     match axis, tensor_type:
-      case "batch", TensorType.ACTIVATION:
+      case ("batch" | "batch_sequence"), TensorType.ACTIVATION:
         return ("data", "attn_dp", "attn_dp_expert")
       case ("heads" | "vocab"), _:
         return ("model", "expert", "dcp")
