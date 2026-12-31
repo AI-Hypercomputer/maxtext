@@ -672,9 +672,10 @@ class MultiTokenPredictionBlock(nnx.Module):
       rolled_target_ids = roll_and_mask_by_segment(rolled_target_ids, rolled_segment_ids)
       rolled_target_mask = roll_and_mask_by_segment(rolled_target_mask, rolled_segment_ids)
       rolled_position_id = roll_and_mask_by_segment(rolled_position_id, rolled_segment_ids)
-      # Roll segment_ids itself for the next iteration (using plain roll).
+      # Roll segment_ids within segment boundaries so boundary positions become 0
+      # instead of pulling in the next document's segment ID on layers k >= 2.
       if rolled_segment_ids is not None:
-        rolled_segment_ids = roll_and_mask(rolled_segment_ids)
+        rolled_segment_ids = roll_and_mask_by_segment(rolled_segment_ids, rolled_segment_ids)
 
       embedding_kwargs = {} if main_token_embeddings is None else {"decoder_input_embeddings": rolled_token_embeddings}
       target_token_embedding = self.decoder._apply_embedding(

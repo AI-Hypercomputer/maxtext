@@ -450,6 +450,135 @@ class MultiTokenPredictionBlockTest(unittest.TestCase):
     expected_weights = jnp.array([5, 4], dtype=jnp.float32) * self.batch_size
     np.testing.assert_array_equal(weights, expected_weights)
 
+  def test_multilayer_packed_short_segments_zero_later_layers(self):
+    """Packed length-2 documents have 0 valid targets at MTP depth k=2."""
+    packed_seg = jnp.repeat(jnp.array([[1, 1, 2, 2, 3, 3, 0, 0]], dtype=jnp.int32), self.batch_size, axis=0)
+    packed_pos = jnp.repeat(jnp.array([[0, 1, 0, 1, 0, 1, 0, 0]], dtype=jnp.int32), self.batch_size, axis=0)
+
+    _ = self.test_model(
+        main_hidden_state=self.main_hidden_state,
+        input_ids=self.input_ids,
+        target_ids=self.target_ids,
+        target_mask=packed_seg,
+        position_ids=packed_pos,
+        decoder_segment_ids=packed_seg,
+        model_mode=MODEL_MODE_TRAIN,
+        deterministic=True,
+    )
+    state = nnx.state(self.test_model).mtp_block
+    expected_weights = jnp.array([3.0, 0.0], dtype=jnp.float32) * self.batch_size
+    np.testing.assert_array_equal(state.weights[...], expected_weights)
+    self.assertEqual(float(state.losses[...][1]), 0.0)
+
+  def test_multilayer_packed_segments_isolate_documents(self):
+    """Multi-layer packed MTP must not leak tokens, masks, or gradients across documents."""
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="mtp_multilayer_packed_isolation_test",
+        skip_jax_distributed_system=True,
+        packing=True,
+        mtp_num_layers=3,
+        mtp_eval_target_module=2,
+        base_emb_dim=16,
+        base_mlp_dim=32,
+        base_num_query_heads=4,
+        base_num_kv_heads=4,
+        head_dim=8,
+        max_target_length=8,
+        vocab_size=64,
+        attention="dot_product",
+        enable_dropout=False,
+        dtype="float32",
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    rngs = nnx.Rngs(params=0, dropout=0)
+    shared_emb = embeddings.Embed(
+        num_embeddings=cfg.vocab_size,
+        num_features=cfg.base_emb_dim,
+        config=cfg,
+        mesh=mesh,
+        rngs=rngs,
+    )
+
+    class _SpyDecoder:
+      """Mock decoder that records rolled input_ids and runs real embeddings."""
+
+      def __init__(self, config):
+        self.config = config
+        self.model_mode = MODEL_MODE_TRAIN
+        self.seen_input_ids = []
+
+      def _apply_embedding(self, shared_embedding, input_ids, _position_ids, _deterministic, model_mode):
+        del model_mode
+        self.seen_input_ids.append(np.asarray(input_ids))
+        return shared_embedding(input_ids)
+
+      def apply_output_head(
+          self, shared_embedding, hidden_state, _deterministic, model_mode, normalize_y=True, reduce_mhc=True
+      ):
+        del model_mode, normalize_y, reduce_mhc
+        return shared_embedding.attend(hidden_state)
+
+    decoder = _SpyDecoder(cfg)
+    block = multi_token_prediction.MultiTokenPredictionBlock(
+        config=cfg,
+        mesh=mesh,
+        transformer_layer_module=NNXDecoderLayer,
+        decoder=decoder,
+        rngs=rngs,
+    )
+
+    input_ids = jnp.array([[10, 11, 12, 20, 21, 22, 0, 0]], dtype=jnp.int32)
+    target_ids = jnp.array([[11, 12, 13, 21, 22, 23, 0, 0]], dtype=jnp.int32)
+    seg_ids = jnp.array([[1, 1, 1, 2, 2, 2, 0, 0]], dtype=jnp.int32)
+    pos_ids = jnp.array([[0, 1, 2, 0, 1, 2, 0, 0]], dtype=jnp.int32)
+    main_h = jax.random.normal(jax.random.PRNGKey(0), (1, 8, cfg.base_emb_dim), dtype=jnp.float32)
+
+    with jax.set_mesh(mesh):
+      block(
+          shared_emb,
+          main_h,
+          input_ids,
+          target_ids,
+          seg_ids,
+          position_ids=pos_ids,
+          decoder_segment_ids=seg_ids,
+          model_mode=MODEL_MODE_TRAIN,
+          deterministic=True,
+      )
+    state = nnx.state(block)
+    np.testing.assert_array_equal(state.weights[...], jnp.array([4.0, 2.0, 0.0], dtype=jnp.float32))
+    np.testing.assert_array_equal(decoder.seen_input_ids[1], np.array([[12, 0, 0, 22, 0, 0, 0, 0]], dtype=np.int32))
+    np.testing.assert_array_equal(decoder.seen_input_ids[2], np.zeros((1, 8), dtype=np.int32))
+    np.testing.assert_array_equal(
+        np.asarray(state.mtp_mask[...])[0],
+        np.array([[True, False, False, True, False, False, False, False]]),
+    )
+
+    # Perturbing only Doc 2 targets must not change gradients wrt Doc 1 hidden states.
+    target_ids_perturbed = target_ids.at[:, 3:6].set(jnp.array([[51, 52, 53]], dtype=jnp.int32))
+    gdef, params = nnx.split(block)
+
+    def _loss_fn(h, tgts):
+      b_copy = nnx.merge(gdef, params)
+      b_copy(
+          shared_emb,
+          h,
+          input_ids,
+          tgts,
+          seg_ids,
+          position_ids=pos_ids,
+          decoder_segment_ids=seg_ids,
+          model_mode=MODEL_MODE_TRAIN,
+          deterministic=True,
+      )
+      return jnp.sum(b_copy.losses[...])
+
+    with jax.set_mesh(mesh):
+      grad_orig = jax.grad(_loss_fn, argnums=0)(main_h, target_ids)
+      grad_pert = jax.grad(_loss_fn, argnums=0)(main_h, target_ids_perturbed)
+    np.testing.assert_allclose(np.asarray(grad_orig[:, :3, :]), np.asarray(grad_pert[:, :3, :]), atol=1e-6)
+
 
 class TestRollAndMask(unittest.TestCase):
   """Test class for utility functions supporting Roll and Mask."""
@@ -980,6 +1109,24 @@ class TestRollAndMaskBySegment(unittest.TestCase):
     self.assertNotEqual(result[0, 2].item(), 1, "segment ID 3 must NOT be used as mask weight")
     self.assertEqual(result[0, 4].item(), 0, "cross-segment boundary should be 0")
     self.assertEqual(result[0, 7].item(), 0, "tail should be 0")
+
+  def test_iterative_multilayer_segment_roll(self):
+    """Rolling segment_ids with roll_and_mask_by_segment prevents cross-doc leakage for k >= 2."""
+    x = self._make_data([10, 11, 12, 20, 21, 22, 0, 0])
+    seg = self._make_data([1, 1, 1, 2, 2, 2, 0, 0])
+
+    x1 = multi_token_prediction.roll_and_mask_by_segment(x, seg)
+    seg1 = multi_token_prediction.roll_and_mask_by_segment(seg, seg)
+    self.assertTrue(jnp.array_equal(x1, self._make_data([11, 12, 0, 21, 22, 0, 0, 0])))
+    self.assertTrue(jnp.array_equal(seg1, self._make_data([1, 1, 0, 2, 2, 0, 0, 0])))
+
+    x2 = multi_token_prediction.roll_and_mask_by_segment(x1, seg1)
+    seg2 = multi_token_prediction.roll_and_mask_by_segment(seg1, seg1)
+    self.assertTrue(jnp.array_equal(x2, self._make_data([12, 0, 0, 22, 0, 0, 0, 0])))
+    self.assertTrue(jnp.array_equal(seg2, self._make_data([1, 0, 0, 2, 0, 0, 0, 0])))
+
+    x3 = multi_token_prediction.roll_and_mask_by_segment(x2, seg2)
+    self.assertTrue(jnp.array_equal(x3, self._make_data([0, 0, 0, 0, 0, 0, 0, 0])))
 
 
 class TestMakePackedSegmentIds(unittest.TestCase):
