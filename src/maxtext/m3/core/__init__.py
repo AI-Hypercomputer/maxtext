@@ -16,7 +16,6 @@
 
 Modules:
   * `rope.py` — rotary positional embedding (base implementation).
-  * `checkpoint.py` — legacy decoder layer-name translation.
   * `sharding.py` — `Sharding` ABC, `DefaultSharding` rules, mesh creation.
   * `kernels.py` — `AttentionKernel` and `SplashConfig` attention kernel dispatch.
   * `moe.py` — `MoEExecutor` routed-expert runtime and load-balance loss.

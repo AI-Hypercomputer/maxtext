@@ -14,6 +14,7 @@
 
 """TrainStateNNX checkpoint tests."""
 
+import contextlib
 import pathlib
 import shutil
 import tempfile
@@ -28,8 +29,10 @@ import jax
 import jax.numpy as jnp
 from maxtext.common import checkpointing
 from maxtext.common import train_state_nnx
+from maxtext.optimizers import optimizers
 import optax
 import orbax.checkpoint as ocp
+from orbax.checkpoint import v1 as ocp_v1
 
 
 class MockModel(nnx.Module):
@@ -666,6 +669,178 @@ class TestLinenCheckpointFormatConverters(unittest.TestCase):
     out = train_state_nnx._cast_step(sds, jnp.int32)  # pylint: disable=protected-access
     self.assertIsInstance(out, jax.ShapeDtypeStruct)
     self.assertEqual(out.dtype, jnp.int32)
+
+  def test_wrapped_partition_state_resumes_train_py_moments(self):
+    def labels(params):
+      return jax.tree_util.tree_map_with_path(
+          lambda path, _: "frozen" if any(getattr(k, "key", None) == "bias" for k in path) else "trainable",
+          params,
+      )
+
+    adam_pax = optimizers.adam_pax(optax.constant_schedule(1e-2), 0.9, 0.999, 1e-8, 0.0, 0.0)
+    for name, base in (("adamw", optax.adamw(1e-2)), ("adam_pax", adam_pax)):
+      with self.subTest(optimizer=name), tempfile.TemporaryDirectory() as tmpdir:
+        partitioned = optax.multi_transform({"trainable": base, "frozen": optax.set_to_zero()}, labels)
+        tx = optimizers.skip_step_on_spikes(partitioned, interval=4, scaling_factor=2.0)
+        model = MockModel(nnx.Rngs(0))
+        state = train_state_nnx.TrainStateNNX(model, nnx.Optimizer(model, tx, wrt=nnx.Param))
+        state.apply_gradients(nnx.grad(lambda m: jnp.sum(m(jnp.ones((1, 2)))))(model))
+        pure = nnx.state(state).to_pure_dict()
+        # Older train.py binaries store nested chains as dicts and moments without a params collection.
+        old_items = {
+            "params": {"params": pure["model"]},
+            "step": jnp.int32(1),
+            "opt_state": pure["optimizer"]["opt_state"],
+        }
+        saved = train_state_nnx.to_checkpoint_dict_for_save(state)
+        self.assertEqual(jax.tree.structure(saved), jax.tree.structure(old_items))
+        with contextlib.closing(ocp_v1.training.Checkpointer(tmpdir)) as cp:
+          cp.save_checkpointables(1, {"items": _replicate_for_orbax(old_items)}, force=True)
+        abstract = jax.eval_shape(lambda s=state: nnx.state(s))
+        restored, _ = checkpointing.load_state_if_possible(None, None, "", str(pathlib.Path(tmpdir) / "1"), 1, abstract)
+        actual = restored["items"].to_pure_dict()["optimizer"]
+        self.assertEqual(int(actual["step"]), 1)
+        expected = old_items["opt_state"]["inner_state"]["inner_states"]["trainable"]["inner_state"]
+        got = actual["opt_state"]["inner_state"]["inner_states"]["trainable"]["inner_state"]
+        if name == "adamw":
+          expected, got = expected[0], got[0]
+        for moment in ("mu", "nu"):
+          kernel = expected[moment]["linear"]["kernel"]
+          self.assertTrue(jnp.all(kernel != 0))
+          self.assertTrue(jnp.array_equal(got[moment]["linear"]["kernel"], kernel))
+
+  def test_emergency_save_matches_unscanned_restore_target(self):
+    model = nnx.Module()
+    model.decoder = nnx.Module()
+    model.decoder.layers = nnx.Sequential(MockModel(nnx.Rngs(0)))
+    state = train_state_nnx.TrainStateNNX(model, nnx.Optimizer(model, optax.adam(1e-2), wrt=nnx.Param))
+    cfg = SimpleNamespace(enable_multi_tier_checkpointing=False, checkpoint_storage_target_data_file_size_bytes=1 << 20)
+    # Use the v0 Composite(state=...) save/restore path with a local manager instead of a multi-host deployment.
+    options = ocp.CheckpointManagerOptions(enable_async_checkpointing=False)
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        contextlib.closing(ocp.CheckpointManager(tmpdir, options=options)) as cp,
+    ):
+      emergency = mock.Mock(spec=checkpointing.EmergencyCheckpointManager, wraps=cp)
+      checkpointing.save_checkpoint(emergency, 1, _replicate_for_orbax(nnx.state(state)), config=cfg, force=True)
+      abstract = jax.eval_shape(lambda: nnx.state(state))
+      restored, _ = checkpointing.load_state_if_possible(emergency, None, "", "", 1, abstract, step=1)
+      kernel = restored["model"]["decoder"]["layers"]["layers"][0]["linear"]["kernel"]
+      self.assertTrue(jnp.array_equal(kernel[...], model.decoder.layers.layers[0].linear.kernel[...]))
+
+  def test_unscanned_sequential_orbax_round_trip_uses_canonical_layers_i(self):
+    class _RoutingBias(nnx.Variable):  # pylint: disable=abstract-method
+      pass
+
+    class _Block(nnx.Module):
+
+      def __init__(self, rngs):
+        self.linear = nnx.Linear(2, 2, use_bias=False, rngs=rngs)
+        self.stat = nnx.BatchStat(jnp.array([1.0, 2.0]))
+        self.routing_bias = _RoutingBias(jnp.zeros((2,)))
+
+    class _Model(nnx.Module):
+
+      def __init__(self, rngs, use_sequential: bool = True):
+        block = _Block(rngs)
+        self.decoder = nnx.Module()
+        self.decoder.layers = nnx.Sequential(block) if use_sequential else nnx.List([block])
+
+    tx = optax.adam(1e-2)
+    cfg = SimpleNamespace(
+        enable_checkpointing=True,
+        checkpoint_period=1,
+        async_checkpointing=False,
+        dataset_type="synthetic",
+        enable_diloco=False,
+        scan_layers=False,
+        enable_autocheckpoint=False,
+        enable_continuous_checkpointing=False,
+        enable_single_replica_ckpt_restoring=False,
+        colocated_python_checkpointing=False,
+        lora=None,
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      mgr = checkpointing.create_orbax_checkpoint_manager(
+          tmpdir, enable_checkpointing=True, use_async=False, save_interval_steps=1
+      )
+      model = _Model(nnx.Rngs(0), use_sequential=True)
+      state = train_state_nnx.TrainStateNNX(model, nnx.Optimizer(model, tx, wrt=nnx.Param))
+      grads = nnx.grad(lambda m: jnp.sum(m.decoder.layers.layers[0].linear.kernel[...] ** 2))(state.model)
+      state.apply_gradients(grads)
+      orig_block = state.model.decoder.layers.layers[0]
+      orig_block.stat[...] = jnp.array([7.0, 8.0])
+      orig_block.routing_bias[...] = jnp.array([3.0, 4.0])
+
+      with mock.patch.object(checkpointing.multihost_utils, "reached_preemption_sync_point", return_value=False):
+        self.assertTrue(checkpointing.save_checkpoint(mgr, 1, nnx.state(state), config=cfg, force=True))
+
+      # On-disk keys must be canonical `decoder/layers_0` across params, opt_state, and nnx_aux.
+      items_meta = mgr.checkpointables_metadata(1).metadata["items"]
+      self.assertIn("layers_0", items_meta["params"]["params"]["decoder"])
+      self.assertNotIn("layers", items_meta["params"]["params"]["decoder"])
+      self.assertIn("layers_0", items_meta["opt_state"][0]["mu"]["params"]["decoder"])
+      self.assertIn("layers_0", items_meta["nnx_aux"]["model"]["decoder"])
+
+      # Restore back into both `nnx.Sequential` and `nnx.List` models via `load_state_if_possible`.
+      for use_sequential in (True, False):
+        fresh_model = _Model(nnx.Rngs(9), use_sequential=use_sequential)
+        fresh_state = train_state_nnx.TrainStateNNX(fresh_model, nnx.Optimizer(fresh_model, tx, wrt=nnx.Param))
+        abstract = jax.eval_shape(lambda s=fresh_state: nnx.state(s))
+        restored, _ = checkpointing.load_state_if_possible(
+            mgr,
+            data_iterator=None,
+            load_parameters_from_path="",
+            load_full_state_from_path="",
+            checkpoint_storage_concurrent_gb=1,
+            abstract_unboxed_pre_state=abstract,
+            enable_single_replica_ckpt_restoring=False,
+            maxtext_config=cfg,
+        )
+        nnx.update(fresh_state, restored["items"])
+        fresh_block = (
+            fresh_state.model.decoder.layers.layers[0] if use_sequential else fresh_state.model.decoder.layers[0]
+        )
+        self.assertTrue(jnp.array_equal(fresh_block.linear.kernel[...], orig_block.linear.kernel[...]))
+        self.assertTrue(jnp.array_equal(fresh_block.stat[...], orig_block.stat[...]))
+      mgr.close()
+
+      # Params-only loads request the mirrored custom collection, not batch stats or optimizer state.
+      abstract_params = jax.eval_shape(lambda: nnx.state(model, (nnx.Param, _RoutingBias)))
+      params = checkpointing.load_params_from_path(str(pathlib.Path(tmpdir) / "1"), abstract_params, 1)
+      block = params["decoder"]["layers"]["layers"][0]
+      self.assertTrue(jnp.array_equal(block["linear"]["kernel"][...], orig_block.linear.kernel[...]))
+      self.assertTrue(jnp.array_equal(block["routing_bias"][...], orig_block.routing_bias[...]))
+
+      # Also restore an older checkpoint written directly in `decoder/layers/0` (`nnx.List`) form.
+      legacy_dir = pathlib.Path(tmpdir) / "list_ckpt"
+      list_model = _Model(nnx.Rngs(3), use_sequential=False)
+      list_state = train_state_nnx.TrainStateNNX(list_model, nnx.Optimizer(list_model, tx, wrt=nnx.Param))
+      raw_list_items = train_state_nnx.to_checkpoint_dict(list_state)
+      cp = ocp_v1.training.Checkpointer(str(legacy_dir))
+      cp.save_checkpointables(0, {"items": raw_list_items}, force=True)
+      cp.close()
+
+      seq_model = _Model(nnx.Rngs(4), use_sequential=True)
+      seq_state = train_state_nnx.TrainStateNNX(seq_model, nnx.Optimizer(seq_model, tx, wrt=nnx.Param))
+      abstract_seq = jax.eval_shape(lambda: nnx.state(seq_state))
+      restored_full, _ = checkpointing.load_state_if_possible(
+          None,
+          data_iterator=None,
+          load_parameters_from_path="",
+          load_full_state_from_path=str(legacy_dir / "0"),
+          checkpoint_storage_concurrent_gb=1,
+          abstract_unboxed_pre_state=abstract_seq,
+          enable_single_replica_ckpt_restoring=False,
+          maxtext_config=cfg,
+      )
+      nnx.update(seq_state, restored_full["items"])
+      self.assertTrue(
+          jnp.array_equal(
+              seq_state.model.decoder.layers.layers[0].linear.kernel[...],
+              list_state.model.decoder.layers[0].linear.kernel[...],
+          )
+      )
 
 
 if __name__ == "__main__":
