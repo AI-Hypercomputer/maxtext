@@ -174,7 +174,17 @@ class FetchTest(unittest.TestCase):
     self.assertEqual((self.out / "101" / "attempt-1.done").read_bytes(), b"")
     self.assertEqual(self.downloads(), [f"{API}/artifacts/1/zip", f"{API}/artifacts/2/zip"])
     self.assertEqual(
-        counts, {"since": "2026-12-17 06:05 UTC", "runs": 2, "left": 0, "zips": 2, "bytes": 6, "stopped": False}
+        counts,
+        {
+            "since": "2026-12-17 06:05 UTC",
+            "runs": 2,
+            "merged_runs": 0,
+            "fallback_runs": 1,
+            "left": 0,
+            "zips": 2,
+            "bytes": 6,
+            "stopped": False,
+        },
     )
     self.assertEqual(os.listdir(self.out.parent), ["out"])  # The partial downloads are gone.
     query = self.query("/workflows/ci_pipeline.yml/runs")
@@ -200,7 +210,8 @@ class FetchTest(unittest.TestCase):
     self.fetch()
     self.assert_files(["101/attempt-1.done", f"101/{zip_name(b'good')}"])
     self.assertEqual(self.downloads(), [f"{API}/artifacts/1/zip"])
-    self.assertEqual(self.log.count("::warning::"), 4)
+    # 4 unusable per-worker artifacts + 1 per-fetch warning because no run had a merged zip.
+    self.assertEqual(self.log.count("::warning::"), 5)
 
   def test_digest_mismatch_skips_the_zip(self):
     self.github.add_run(101, minutes_ago=30)
@@ -306,6 +317,154 @@ class FetchTest(unittest.TestCase):
       with contextlib.redirect_stdout(io.StringIO()) as log:
         self.assertEqual(fetch.main(["--repo", REPO, "--out", str(self.out.parent / "again")]), 1)
     self.assertIn("answered HTTP 403", log.getvalue())
+
+  def test_prefers_merged_artifact_over_per_worker_zips(self):
+    self.github.add_run(101, minutes_ago=30)
+    self.github.add_artifact(101, 1, "test-results-cpu-unit-1-101", b"worker1")
+    self.github.add_artifact(101, 2, "test-results-cpu-unit-2-101", b"worker2")
+    self.github.add_artifact(101, 3, "merged-test-results-101-1", b"all-workers")
+    self.github.add_artifact(101, 4, "merged-test-results-1011-1", b"other-run")
+    self.github.add_artifact(101, 5, "merged-test-results-101", b"no-attempt")
+    counts = self.fetch()
+    self.assert_files(["101/attempt-1.done", f"101/{zip_name(b'all-workers')}"])
+    self.assertEqual(self.downloads(), [f"{API}/artifacts/3/zip"])
+    self.assertEqual(
+        (counts["runs"], counts["merged_runs"], counts["fallback_runs"], counts["zips"], counts["bytes"]),
+        (1, 1, 0, 1, len(b"all-workers")),
+    )
+    self.assertEqual(self.log, "")
+
+  def test_rerun_attempt_ignores_stale_merged_artifact_from_earlier_attempt(self):
+    # Attempt 2 where attempt 1 uploaded merged-test-results-101-1 (and track_performance did not re-run):
+    # must ignore attempt 1's merged zip and fall back to attempt 2's per-worker zips.
+    self.github.add_run(101, minutes_ago=40, attempt=2)
+    self.github.add_artifact(101, 1, "merged-test-results-101-1", b"stale-attempt-1")
+    self.github.add_artifact(101, 2, "merged-test-results-101", b"stale-no-attempt")
+    self.github.add_artifact(101, 3, "test-results-cpu-unit-1-101", b"fresh-attempt-2")
+    # Attempt 2 where track_performance did upload merged-test-results-102-2: must pick attempt 2's zip.
+    self.github.add_run(102, minutes_ago=30, attempt=2)
+    self.github.add_artifact(102, 4, "merged-test-results-102-1", b"stale-102-attempt-1")
+    self.github.add_artifact(102, 5, "merged-test-results-102-2", b"fresh-102-attempt-2")
+    self.github.add_artifact(102, 6, "test-results-cpu-unit-1-102", b"worker-102")
+    counts = self.fetch()
+    self.assert_files(
+        [
+            "101/attempt-2.done",
+            f"101/{zip_name(b'fresh-attempt-2')}",
+            "102/attempt-2.done",
+            f"102/{zip_name(b'fresh-102-attempt-2')}",
+        ]
+    )
+    self.assertEqual(self.downloads(), [f"{API}/artifacts/3/zip", f"{API}/artifacts/5/zip"])
+    self.assertEqual((counts["runs"], counts["merged_runs"], counts["fallback_runs"]), (2, 1, 1))
+
+  def test_falls_back_to_per_worker_zips_when_merged_is_unusable(self):
+    self.github.add_run(101, minutes_ago=40)
+    self.github.add_artifact(101, 1, "merged-test-results-101-1", b"exp", expired=True)
+    self.github.add_artifact(101, 2, "test-results-cpu-unit-1-101", b"w1")
+    self.github.add_run(102, minutes_ago=30)
+    self.github.add_artifact(102, 3, "merged-test-results-102-1", b"nodig", digest=None)
+    self.github.add_artifact(102, 4, "test-results-cpu-unit-1-102", b"w2")
+    self.github.add_run(103, minutes_ago=20)
+    self.github.add_artifact(103, 5, "merged-test-results-103-1", b"big", size_in_bytes=fetch.MAX_ARTIFACT_BYTES + 1)
+    self.github.add_artifact(103, 6, "test-results-cpu-unit-1-103", b"w3")
+    self.fetch()
+    self.assert_files(
+        [
+            "101/attempt-1.done",
+            f"101/{zip_name(b'w1')}",
+            "102/attempt-1.done",
+            f"102/{zip_name(b'w2')}",
+            "103/attempt-1.done",
+            f"103/{zip_name(b'w3')}",
+        ]
+    )
+    self.assertEqual(self.downloads(), [f"{API}/artifacts/2/zip", f"{API}/artifacts/4/zip", f"{API}/artifacts/6/zip"])
+    # 3 unusable merged artifacts + 1 per-fetch warning because no run used a merged zip.
+    self.assertEqual(self.log.count("::warning::"), 4)
+    self.assertIn("None of the 3 run(s) with test results had a merged-test-results artifact", self.log)
+
+  def test_falls_back_to_per_worker_zips_when_merged_download_fails(self):
+    self.github.add_run(101, minutes_ago=30)
+    self.github.add_artifact(101, 1, "merged-test-results-101-1", b"gone")
+    self.github.add_artifact(101, 2, "test-results-cpu-unit-1-101", b"fallback1")
+    self.github.add_run(102, minutes_ago=20)
+    self.github.add_artifact(102, 3, "merged-test-results-102-1", b"corrupt", digest="sha256:" + "0" * 64)
+    self.github.add_artifact(102, 4, "test-results-cpu-unit-1-102", b"fallback2")
+    self.github.failures = [(f"{API}/artifacts/1/zip", http_error(f"{API}/artifacts/1/zip", 410))]
+    self.fetch()
+    self.assert_files(
+        [
+            "101/attempt-1.done",
+            f"101/{zip_name(b'fallback1')}",
+            "102/attempt-1.done",
+            f"102/{zip_name(b'fallback2')}",
+        ]
+    )
+    self.assertEqual(
+        self.downloads(),
+        [f"{API}/artifacts/1/zip", f"{API}/artifacts/2/zip", f"{API}/artifacts/3/zip", f"{API}/artifacts/4/zip"],
+    )
+    self.assertIn("HTTP 410", self.log)
+    self.assertIn("not the listed digest", self.log)
+
+  def test_merged_artifact_name_does_not_match_track_performance_download_pattern(self):
+    # A re-run of track_performance downloads `pattern: test-results-*-<run_id>`; the merged upload
+    # must use a distinct prefix (including run_attempt so re-runs never fetch a stale attempt-1 zip),
+    # and must gate on `success()` (never `!cancelled()`) so a failed download never uploads partial XMLs.
+    track = (_SCRIPTS_DIR.parent / "workflows" / "track_performance.yml").read_text(encoding="utf-8")
+    dl = re.search(r"pattern:\s*(\S+)", track).group(1)
+    up = re.search(r"name:\s*(merged-test-results-.+)", track).group(1).strip()
+    self.assertFalse(up.startswith(dl.split("*")[0]))
+    self.assertEqual(up, "merged-test-results-${{ github.run_id }}-${{ github.run_attempt }}")
+    step = re.search(r"- name: Upload merged test results\n(.*?)\n\s*- name:", track, re.DOTALL).group(1)
+    if_line = re.search(r"^\s*if:\s*(.+)$", step, re.MULTILINE).group(1)
+    self.assertIn("success()", if_line)
+    self.assertNotIn("!cancelled()", if_line)
+
+  def test_summary_and_warning_for_merged_and_fallback_runs(self):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    # 1. Mixed fetch (1 merged + 1 fallback + 1 empty): summary breaks down counts and emits no warning.
+    self.github.add_run(101, minutes_ago=40, now=now)
+    self.github.add_artifact(101, 1, "merged-test-results-101-1", b"merged")
+    self.github.add_run(102, minutes_ago=30, now=now)
+    self.github.add_artifact(102, 2, "test-results-cpu-unit-1-102", b"worker")
+    self.github.add_run(103, minutes_ago=20, now=now)  # No test artifacts at all.
+    summary = self.out.parent / "summary_mixed"
+    env = {"GITHUB_TOKEN": TOKEN, "GITHUB_STEP_SUMMARY": str(summary)}
+    with mock.patch.dict(os.environ, env), mock.patch.object(fetch, "build_opener", return_value=self.github):
+      with contextlib.redirect_stdout(io.StringIO()) as log:
+        self.assertEqual(fetch.main(["--repo", REPO, "--hours", "23", "--out", str(self.out / "mixed")]), 0)
+    self.assertIn("3 runs done (1 via merged zip, 1 via per-worker fallback)", summary.read_text(encoding="utf-8"))
+    self.assertNotIn("::warning::", log.getvalue())
+
+    # 2. All-fallback fetch (2 per-worker fallback runs, 0 merged): emits exactly 1 warning for the fetch.
+    fallback_gh = FakeGitHub()
+    fallback_gh.add_run(201, minutes_ago=30, now=now)
+    fallback_gh.add_artifact(201, 1, "test-results-cpu-unit-1-201", b"w1")
+    fallback_gh.add_run(202, minutes_ago=20, now=now)
+    fallback_gh.add_artifact(202, 2, "test-results-cpu-unit-1-202", b"w2")
+    with (
+        mock.patch.dict(os.environ, {"GITHUB_TOKEN": TOKEN}),
+        mock.patch.object(fetch, "build_opener", return_value=fallback_gh),
+    ):
+      with contextlib.redirect_stdout(io.StringIO()) as log:
+        self.assertEqual(fetch.main(["--repo", REPO, "--hours", "23", "--out", str(self.out / "fallback")]), 0)
+    self.assertIn("2 runs done (0 via merged zip, 2 via per-worker fallback)", log.getvalue())
+    self.assertEqual(log.getvalue().count("::warning::"), 1)
+    self.assertIn("None of the 2 run(s) with test results had a merged-test-results artifact", log.getvalue())
+
+    # 3. Empty-only fetch (runs with no test artifacts at all): does not emit a false-alarm warning.
+    empty_gh = FakeGitHub()
+    empty_gh.add_run(301, minutes_ago=20, now=now)
+    with (
+        mock.patch.dict(os.environ, {"GITHUB_TOKEN": TOKEN}),
+        mock.patch.object(fetch, "build_opener", return_value=empty_gh),
+    ):
+      with contextlib.redirect_stdout(io.StringIO()) as log:
+        self.assertEqual(fetch.main(["--repo", REPO, "--hours", "23", "--out", str(self.out / "empty")]), 0)
+    self.assertIn("1 runs done (0 via merged zip, 0 via per-worker fallback)", log.getvalue())
+    self.assertNotIn("::warning::", log.getvalue())
 
   def test_main_reports_a_fetch_that_stopped_early(self):
     self.github.failures = [(f"{API}/workflows/", http_error(API, 403, {"x-ratelimit-remaining": "0"}))]

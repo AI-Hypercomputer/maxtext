@@ -17,7 +17,10 @@
 Used by the fetch job of `.github/workflows/ci_pulse_test_results.yml`. For each
 `ci_pipeline.yml` run that finished since the last successful scheduled run of
 that workflow started (minus 15 minutes, and at most `--hours` back), it downloads
-the `test-results-*` artifacts and writes, for the upload job to copy to the bucket:
+the `merged-test-results-<run_id>-<run_attempt>` artifact uploaded by `track_performance.yml`
+when available (falling back to the per-worker `test-results-*` artifacts when
+`track_performance` was skipped or the merged zip is unusable) and writes, for
+the upload job to copy to the bucket:
 
 * `<out>/<run_id>/<sha256>.zip`: an artifact's zip, byte for byte as GitHub
   serves it, named after its SHA-256 (the artifact's digest without `sha256:`).
@@ -183,24 +186,45 @@ def recent_runs(github, now, since):
   return sorted(runs.values(), key=lambda run: run["updated_at"])
 
 
-def select(run_id, artifacts):
-  """Returns the run's test-results zips as (artifact, SHA-256) pairs, warning about the unusable ones."""
-  name = re.compile(rf"test-results-.+-{run_id}")
+def _usable_digest(run_id, artifact):
+  """Returns the artifact's SHA-256 hex if it can be downloaded, else None after warning."""
+  digest = DIGEST.fullmatch(str(artifact.get("digest")))
+  size = artifact.get("size_in_bytes")
+  if artifact.get("expired"):
+    warn(f"Run {run_id}: skipping {artifact['name']!r}: it has expired.")
+  elif not digest:
+    warn(f"Run {run_id}: skipping {artifact['name']!r}: it has no SHA-256 digest.")
+  elif not isinstance(size, int) or size > min(MAX_ARTIFACT_BYTES, MAX_RUN_ARTIFACT_BYTES):
+    warn(f"Run {run_id}: skipping {artifact['name']!r}: its size {size!r} is over the limit.")
+  else:
+    return digest.group(1)
+  return None
+
+
+def select(run_id, artifacts, pattern):
+  """Returns usable artifacts whose name matches `pattern` as (artifact, SHA-256) pairs."""
   kept = []
   for artifact in artifacts:
-    if not name.fullmatch(str(artifact.get("name"))):
+    if not pattern.fullmatch(str(artifact.get("name"))):
       continue
-    digest = DIGEST.fullmatch(str(artifact.get("digest")))
-    size = artifact.get("size_in_bytes")
-    if artifact.get("expired"):
-      warn(f"Run {run_id}: skipping {artifact['name']!r}: it has expired.")
-    elif not digest:
-      warn(f"Run {run_id}: skipping {artifact['name']!r}: it has no SHA-256 digest.")
-    elif not isinstance(size, int) or size > MAX_ARTIFACT_BYTES:
-      warn(f"Run {run_id}: skipping {artifact['name']!r}: its size {size!r} is over the limit.")
-    else:
-      kept.append((artifact, digest.group(1)))
+    sha256 = _usable_digest(run_id, artifact)
+    if sha256:
+      kept.append((artifact, sha256))
   return kept
+
+
+def _fetch_artifact(github, run_id, artifact, sha256, run_dir, partial_dir, counts):
+  """Downloads and verifies one artifact zip into `run_dir`; returns True on success."""
+  partial = partial_dir / f"{artifact['id']}.zip"
+  size, actual = github.download(artifact["id"], partial)
+  if size is not None and actual == sha256:
+    os.replace(partial, run_dir / f"{sha256}.zip")
+    counts["zips"] += 1
+    counts["bytes"] += size
+    return True
+  problem = actual if size is None else f"its SHA-256 {actual} is not the listed digest"
+  warn(f"Run {run_id}: skipping {artifact['name']!r}: {problem}.")
+  return False
 
 
 def fetch_run(github, run, out, partial_dir, counts):
@@ -213,24 +237,23 @@ def fetch_run(github, run, out, partial_dir, counts):
     artifacts = []
   elif data["total_count"] > 100:
     artifacts += github.get(f"actions/runs/{run_id}/artifacts", per_page=100, page=2)["artifacts"]
-  kept = select(run_id, artifacts)
-  run_bytes = sum(artifact["size_in_bytes"] for artifact, _ in kept)
-  if run_bytes > MAX_RUN_ARTIFACT_BYTES:
-    warn(f"Run {run_id} has {run_bytes:,} bytes of test results, over the limit; copying none.")
-    kept = []
 
   run_dir = out / str(run_id)
   run_dir.mkdir()
-  for artifact, sha256 in kept:
-    partial = partial_dir / f"{artifact['id']}.zip"
-    size, actual = github.download(artifact["id"], partial)
-    if size is not None and actual == sha256:
-      os.replace(partial, run_dir / f"{sha256}.zip")
-      counts["zips"] += 1
-      counts["bytes"] += size
-    else:
-      problem = actual if size is None else f"its SHA-256 {actual} is not the listed digest"
-      warn(f"Run {run_id}: skipping {artifact['name']!r}: {problem}.")
+  merged = select(run_id, artifacts, re.compile(rf"merged-test-results-{run_id}-{attempt}"))
+  if merged and _fetch_artifact(github, run_id, *merged[0], run_dir, partial_dir, counts):
+    counts["merged_runs"] += 1
+  else:
+    kept = select(run_id, artifacts, re.compile(rf"test-results-.+-{run_id}"))
+    run_bytes = sum(artifact["size_in_bytes"] for artifact, _ in kept)
+    if run_bytes > MAX_RUN_ARTIFACT_BYTES:
+      warn(f"Run {run_id} has {run_bytes:,} bytes of test results, over the limit; copying none.")
+      kept = []
+    zips_before = counts["zips"]
+    for artifact, sha256 in kept:
+      _fetch_artifact(github, run_id, artifact, sha256, run_dir, partial_dir, counts)
+    if counts["zips"] > zips_before:
+      counts["fallback_runs"] += 1
   (run_dir / f"attempt-{attempt}.done").touch()
   counts["runs"] += 1
 
@@ -238,7 +261,16 @@ def fetch_run(github, run, out, partial_dir, counts):
 def fetch(github, out, now, hours):
   """Fetches the runs since lookback_start() into the new folder `out`; returns counts for the summary."""
   out.mkdir(parents=True)
-  counts = {"since": None, "runs": 0, "left": 0, "zips": 0, "bytes": 0, "stopped": False}
+  counts = {
+      "since": None,
+      "runs": 0,
+      "merged_runs": 0,
+      "fallback_runs": 0,
+      "left": 0,
+      "zips": 0,
+      "bytes": 0,
+      "stopped": False,
+  }
   try:
     since = lookback_start(github, now, hours)
     counts["since"] = since.strftime("%Y-%m-%d %H:%M UTC")
@@ -252,6 +284,11 @@ def fetch(github, out, now, hours):
   except StopFetching as error:
     counts["stopped"] = True
     warn(f"Stopped early: {error}. What is done is still copied; then the run fails, so the next run fetches the rest.")
+  if counts["fallback_runs"] and not counts["merged_runs"]:
+    warn(
+        f"None of the {counts['fallback_runs']} run(s) with test results had a merged-test-results artifact; "
+        "all fell back to per-worker zips."
+    )
   return counts
 
 
@@ -277,7 +314,8 @@ def main(argv=None):
   files = sum(1 for path in args.out.rglob("*") if path.is_file())
   outcome = "Nothing to copy." if not files else "Not copying them (dry run)." if args.dry_run else "Copying them."
   line = (
-      f"CI Pulse test results since {counts['since'] or 'an unknown start'}: {counts['runs']} runs done, "
+      f"CI Pulse test results since {counts['since'] or 'an unknown start'}: {counts['runs']} runs done "
+      f"({counts['merged_runs']} via merged zip, {counts['fallback_runs']} via per-worker fallback), "
       f"{counts['left']} left for a later run; {counts['zips']} zips ({counts['bytes']:,} bytes) and {counts['runs']} "
       f"markers. {outcome}"
   )

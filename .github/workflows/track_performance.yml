@@ -50,6 +50,23 @@ jobs:
           pattern: test-results-*-${{ github.run_id }}
           merge-multiple: true
 
+      - name: Upload merged test results
+        # Re-uploads the merged XMLs as one zip so ci_pulse_test_results.yml fetches 1 artifact per run
+        # instead of one per worker shard. Uses a non-`test-results-*` name so a re-run's Download step
+        # above (`pattern: test-results-*-<run_id>`) never pulls an earlier attempt's merged zip back in,
+        # and includes `github.run_attempt` so a re-run never fetches a stale attempt-1 merged zip.
+        # Only an optimization (ci_pulse_test_results.yml falls back to per-worker zips), so a transient
+        # upload failure must not fail PR CI.
+        if: ${{ success() && hashFiles('test-results/**/*.xml') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: merged-test-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/**/*.xml
+          retention-days: 1
+          if-no-files-found: ignore
+          overwrite: true
+
       - name: Fetch per-test baseline from gh-pages
         continue-on-error: true
         run: |
