@@ -144,6 +144,8 @@ MaxText implements an exact, paper-aligned version of DeepSeek V4's load balanci
 
 `use_batch_split_schedule` (experimental): If enabled, split batch into micro-batches to hide communications that yields performance benefits.
 
+`batch_split_use_megablox` (experimental, default: `False`): Runs the batch-split schedule's unquantized routed-expert matmuls with the Megablox GMM kernel and the MoE tile sizes (`wi_tile_*`, `wo_tile_*`) instead of `jax.lax.ragged_dot`. Requires `use_batch_split_schedule=True` (refused without it), and is refused with `quantization` (quantized runs use Megablox already).
+
 #### TransformerEngine MoEBlock
 
 `te_moe_block`: If enabled, uses TransformerEngine's fused expert-parallel MoEBlock for routing, dispatch, grouped GEMMs, and combining expert outputs. It requires `sparse_matmul=True`, `prefuse_moe_weights=True`, and TransformerEngine JAX with expert-parallel MoE support (TE 2.19+).

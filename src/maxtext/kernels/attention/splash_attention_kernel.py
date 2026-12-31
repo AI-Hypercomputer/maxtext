@@ -2476,10 +2476,19 @@ def _make_splash_attention(
     q_seq_shards: int,
     residual_checkpoint_name: str | None = None,
     interpret: bool = False,
+    host_mask_info: bool = False,
 ):
-  """Creates a SplashAttentionKernel."""
+  """Creates a SplashAttentionKernel.
+
+  With `host_mask_info` a static mask's block information stays in NumPy arrays: the kernel then holds no JAX array,
+  and building it runs no JAX operation, so a function traced apart from the one that built it (a custom VJP's
+  backward, say) can close over it.
+  """
   if len(mask.shape) != 3:
     raise ValueError(f"Unexpected mask shape: {mask.shape}")
+  if host_mask_info and isinstance(mask, jax.Array):
+    raise ValueError("host_mask_info needs a static mask: a jax.Array mask's block information is computed by JAX.")
+  to_array = np.asarray if host_mask_info else jnp.array
 
   if isinstance(mask, np.ndarray):
     mask = mask_lib.MultiHeadMask([mask_lib.NumpyMask(head_mask) for head_mask in mask])
@@ -2500,7 +2509,7 @@ def _make_splash_attention(
       head_shards=head_shards,
       q_seq_shards=q_seq_shards,
   )
-  fwd_mask_info = tree_util.tree_map(jnp.array, fwd_mask_info)
+  fwd_mask_info = tree_util.tree_map(to_array, fwd_mask_info)
 
   dq_mask_info = None
   dkv_mask_info = None
@@ -2517,7 +2526,7 @@ def _make_splash_attention(
           q_seq_shards=q_seq_shards,
       )
       assert (mask_function_fwd is None) == (mask_function_dq is None)
-      dq_mask_info = tree_util.tree_map(jnp.array, dq_mask_info)
+      dq_mask_info = tree_util.tree_map(to_array, dq_mask_info)
     bq_dkv, bkv_dkv = block_sizes.block_q_dkv, block_sizes.block_kv_dkv
     dkv_mask_info, mask_function_dkv = process_mask_dvk_fn(
         mask,  # pyrefly: ignore[bad-argument-type]
@@ -2529,7 +2538,7 @@ def _make_splash_attention(
     )
     assert (mask_function_fwd is None) == (mask_function_dkv is None)
 
-    dkv_mask_info = tree_util.tree_map(jnp.array, dkv_mask_info)
+    dkv_mask_info = tree_util.tree_map(to_array, dkv_mask_info)
 
   return SplashAttentionKernel(
       fwd_mask_info,

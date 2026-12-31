@@ -22,6 +22,7 @@ describe the same program.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import contextlib
 import dataclasses
 from typing import Any
 
@@ -31,8 +32,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from maxtext.experimental.mpmd.partir import batch_split as batch_split_lib
 from maxtext.experimental.mpmd.partir import config as config_lib
 from maxtext.experimental.mpmd.partir import hparams as hparams_lib
+from maxtext.experimental.mpmd.partir import mesh_utils
 from maxtext.experimental.mpmd.partir import models
 from maxtext.experimental.mpmd.partir import pipeline as pipeline_lib
 from maxtext.experimental.mpmd.partir import train_step as train_step_lib
@@ -165,17 +168,26 @@ class Runnable:
     Returns:
       The ``MpmdLowered`` program, to compile on Pathways.
     """
-    lowered = (
-        pipeline_lib.shardy_mpmd()
-        .jit(
-            self.train_step,
-            mpmd_config=self.plan.mpmd_config,
-            in_shardings=self.in_shardings,
-            out_shardings=self.out_shardings,
-            donate_argnums=(0,),
-        )
-        .lower(self.state, self.batch)
-    )
+    args = (self.state, self.batch)
+    context = contextlib.nullcontext()
+    if mesh_utils.is_explicit_mesh(self.plan.layer_mesh):
+      # mpmd.jit types its trace from each argument's own sharding, not from in_shardings: abstract state has none,
+      # and the batch sits on one device. Under explicit sharding every array's type carries its sharding, so lower
+      # on shapes that carry in_shardings, under stage 0's mesh, whose abstract mesh every stage's matches.
+      args = jax.tree.map(lambda x, sh: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh), args, self.in_shardings)
+      context = jax.set_mesh(self.plan.layer_mesh)
+    with context:
+      lowered = (
+          pipeline_lib.shardy_mpmd()
+          .jit(
+              self.train_step,
+              mpmd_config=self.plan.mpmd_config,
+              in_shardings=self.in_shardings,
+              out_shardings=self.out_shardings,
+              donate_argnums=(0,),
+          )
+          .lower(*args)
+      )
     return pipeline_lib.pin_ifrt_transfers_to_producers(lowered)
 
   def describe(self) -> str:
@@ -262,19 +274,30 @@ def build(
   )
 
   fsdp_size = plan.topology.fsdp_size
+  # Their weights rest as MaxText's batch-split layer gathers them (`models.leaf_shardings`' fsdp_only).
+  batch_split_units = batch_split_lib.unit_names(maxtext_config)
+
+  def _build_context(mesh):
+    # Under explicit sharding the layers resolve some shardings when they are built: under the logical axis rules the
+    # MPMD step runs them under (`models.build_context`). The SPMD reference runs without those rules.
+    if mode is train_step_lib.ExecutionMode.MPMD:
+      return models.build_context(maxtext_config, mesh, batch_size // hparams.num_microbatches)
+    return contextlib.nullcontext()
+
   if abstract:
 
     def _init_abstract():
-      model = models.PipelinedTransformer(
-          config=maxtext_config,
-          # `layer_mesh`, not `sharding_mesh`: building DeepSeek's MLA
-          # attention reads `mesh.devices` to choose an attention kernel,
-          # which an abstract mesh cannot answer.
-          mesh=plan.layer_mesh,
-          rngs=nnx.Rngs(hparams.seed),
-          remat_policy=hparams.mpmd_remat_policy,
-          stage_layer_counts=hparams.stage_layer_counts,
-      )
+      with _build_context(plan.layer_mesh):
+        model = models.PipelinedTransformer(
+            config=maxtext_config,
+            # `layer_mesh`, not `sharding_mesh`: building DeepSeek's MLA
+            # attention reads `mesh.devices` to choose an attention kernel,
+            # which an abstract mesh cannot answer.
+            mesh=plan.layer_mesh,
+            rngs=nnx.Rngs(hparams.seed),
+            remat_policy=hparams.mpmd_remat_policy,
+            stage_layer_counts=hparams.stage_layer_counts,
+        )
       gdef, params = model.split()
       st = train_step_lib.create_train_state(params, hparams.learning_rate)
       return (
@@ -335,9 +358,15 @@ def build(
       def _shard_unit(unit_name: str, unit_params: nnx.State) -> nnx.State:
         stage_mesh_name = plan.name_to_mesh[unit_name]
         stage_mesh = plan.topology.meshes[stage_mesh_name]
-        return shard_tree_on_fsdp(stage_mesh, unit_params, fsdp_size, device_put=True)
+        return shard_tree_on_fsdp(
+            stage_mesh, unit_params, fsdp_size, device_put=True, fsdp_only=unit_name in batch_split_units
+        )
 
       unit_shard_fn = _shard_unit
+    elif hparams.batch_split:
+      # MaxText's batch-split layer cannot run on one device (`batch_split.SINGLE_DEVICE_LIMITATION`), so its
+      # reference is one SPMD program over stage 0's devices, sharded as a stage is (`parity._run_reference`).
+      init_mesh = plan.layer_mesh
     else:
       # In SPMD reference mode (`parity.py`), `spmd_state` and `spmd_batch` are
       # unsharded single-device arrays on device 0. Using a 1-device mesh with
@@ -345,19 +374,22 @@ def build(
       # (such as Qwen3.5 GatedDeltaNet or Splash Attention) executes on that
       # same single device rather than demanding a multi-device stage mesh.
       single_dev = np.asarray(plan.layer_mesh.devices).flat[:1].reshape((1,) * len(plan.layer_mesh.axis_names))
-      init_mesh = jax.sharding.Mesh(single_dev, plan.layer_mesh.axis_names)
+      init_mesh = jax.sharding.Mesh(single_dev, plan.layer_mesh.axis_names, axis_types=plan.layer_mesh.axis_types)
 
-    graphdef, params = models.PipelinedTransformer.init_split(
-        config=maxtext_config,
-        mesh=init_mesh,
-        rngs=nnx.Rngs(hparams.seed),
-        unit_shard_fn=unit_shard_fn,
-        remat_policy=hparams.mpmd_remat_policy,
-        stage_layer_counts=hparams.stage_layer_counts,
-    )
+    with _build_context(init_mesh):
+      graphdef, params = models.PipelinedTransformer.init_split(
+          config=maxtext_config,
+          mesh=init_mesh,
+          rngs=nnx.Rngs(hparams.seed),
+          unit_shard_fn=unit_shard_fn,
+          remat_policy=hparams.mpmd_remat_policy,
+          stage_layer_counts=hparams.stage_layer_counts,
+      )
     state = train_step_lib.create_train_state(params, hparams.learning_rate)
 
-  state_shardings = shard_tree_on_fsdp(plan.sharding_mesh, state, fsdp_size, device_put=False)
+  state_shardings = shard_tree_on_fsdp(
+      plan.sharding_mesh, state, fsdp_size, device_put=False, fsdp_only_units=batch_split_units
+  )
   batch_shardings = shard_tree_on_fsdp(plan.sharding_mesh, batch, fsdp_size, device_put=False)
 
   train_step = train_step_lib.make_train_step(

@@ -28,12 +28,16 @@ from typing import Any
 
 from maxtext.common.common_types import DecoderBlockType
 from maxtext.common.common_types import get_weight_dtype
-from maxtext.common.common_types import ShardMode
 from maxtext.configs import pyconfig
 from maxtext.layers import quantizations
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
+from maxtext.experimental.mpmd.partir import batch_split as batch_split_lib
 from maxtext.experimental.mpmd.partir import hparams as hparams_lib
+
+# The remat policies Shardy MPMD lowers DeepSeek's layers with under --shard_mode=explicit and a zero-bubble schedule
+# (`_check_buildable`): those that save nothing but the layers' output projections.
+EXPLICIT_ZERO_BUBBLE_DEEPSEEK_POLICIES = ("full", "save_out_proj")
 
 # Settings that make a run reproducible and self-contained. They are applied to
 # every config this module produces, so an MPMD run and its SPMD reference can
@@ -145,6 +149,7 @@ def build_maxtext_config(
       f"remat_policy={maxtext_remat_policy}",
       f"learning_rate={hparams.learning_rate}",
       f"init_weights_seed={hparams.seed}",
+      f"shard_mode={hparams.shard_mode}",
   ]
   if hparams.emb_dim > 0:
     argv.append(f"base_emb_dim={hparams.emb_dim}")
@@ -207,6 +212,20 @@ def build_maxtext_config(
   if decoder_block == "deepseek" and hparams.first_num_dense_layers >= 0:
     argv.append(f"first_num_dense_layers={hparams.first_num_dense_layers}")
 
+  if hparams.batch_split:
+    # MaxText's DeepSeek batch-split schedule (`batch_split`): it also makes MaxText build the routed experts with
+    # `expert_only` kernel axes, whose expert dimension `models.leaf_shardings` partitions over `expert`. Its routed
+    # experts' matmuls run on Megablox: Shardy MPMD legalizes CHLO before partitioning, which expands the
+    # jax.lax.ragged_dot the schedule uses otherwise into a dense matmul over every local expert.
+    argv += [
+        "use_batch_split_schedule=true",
+        f"batch_split_factor={batch_split_lib.BATCH_SPLIT_FACTOR}",
+        "batch_split_use_megablox=true",
+    ]
+  else:
+    # Off unless asked for, even where the model config turns it on (deepseek3-671b-batchsplit).
+    argv.append("use_batch_split_schedule=false")
+
   argv += [f"{key}={value}" for key, value in hparams_lib.float32_gmm_tiles(hparams).items()]
   argv += list(hparams.maxtext_overrides)
   if overrides:
@@ -231,8 +250,8 @@ def _check_buildable(cfg: Any, hparams: hparams_lib.Hparams) -> None:
     ValueError: For an unsupported decoder block (or one other than the
       hyperparameters derived their settings for), a model MaxText builds with
       its m3 backend, tied embeddings, a learned position embedding,
-      hyper-connections outside the deepseek block, quantization, explicit
-      sharding, an output-head setting the MPMD model does not mirror, or a
+      hyper-connections outside the deepseek block, quantization, an
+      output-head setting the MPMD model does not mirror, or a
       setting that adds to MaxText's model or loss what the MPMD step leaves
       out (:data:`_LEFT_OUT`).
   """
@@ -263,16 +282,12 @@ def _check_buildable(cfg: Any, hparams: hparams_lib.Hparams) -> None:
       "mhc_expansion_rate": cfg.mhc_expansion_rate > 1 and cfg.decoder_block != DecoderBlockType.DEEPSEEK,
       # Every layer is built unquantized (`models._NNXDecoderLayerFactory`).
       "quantization": bool(cfg.quantization),
-      # The stage meshes, the pre-gather and the deferred reduce-scatter assume
-      # MaxText's auto sharding mode.
-      "shard_mode": cfg.shard_mode != ShardMode.AUTO,
       # The MPMD step pre-gathers FSDP weights its own way (`models.pregather_params`).
       "prefetch_fsdp_weights": cfg.prefetch_fsdp_weights,
       # The output head (`models.OutputHead`): `logits_dense` with ("embed",
       # "vocab") kernel axes in the weight dtype, its logits cast to float32 by
       # the loss, as MaxText's default head.
       "lm_head_fsdp_as_vocab_tp": cfg.lm_head_fsdp_as_vocab_tp,
-      "lm_head_weight_grad_in_kernel_order": bool(cfg.lm_head_weight_grad_in_kernel_order),
       "tie_lm_head_cotangents": cfg.tie_lm_head_cotangents,
       "cast_logits_to_fp32": not cfg.cast_logits_to_fp32,
       "weight_dtype": (
@@ -286,6 +301,45 @@ def _check_buildable(cfg: Any, hparams: hparams_lib.Hparams) -> None:
         f"{name}: the MPMD model does not build {', '.join(f'{key}={cfg.get_keys()[key]}' for key in settings)};"
         " leave these settings at MaxText's defaults."
     )
+  if batch_split_lib.enabled(cfg):
+    batch_split_lib.check_config(cfg, name)
+  runs_routed_moe = (
+      cfg.num_experts > 1
+      # A batch-split layer is MaxText's own MoE layer, which reads no sparse_matmul.
+      and not batch_split_lib.enabled(cfg)
+      and (cfg.decoder_block != DecoderBlockType.DEEPSEEK or cfg.num_decoder_layers > max(cfg.first_num_dense_layers, 0))
+  )
+  if hparams.shard_mode == "explicit" and hparams.expert > 1 and runs_routed_moe and not cfg.sparse_matmul:
+    # MaxText's dense-matmul MoE contracts the expert-sharded weights against activations whose batch the expert axis
+    # shards too, so under sharding in types its einsum names `expert` on two dims of the result.
+    raise ValueError(
+        f"{name}: --shard_mode=explicit with --expert={hparams.expert} and sparse_matmul=false: MaxText's dense-matmul"
+        " MoE (RoutedMoE.dense_matmul) does not trace under sharding in types when the expert axis also shards the"
+        " batch, as it does here. Use sparse_matmul=true (the default), --expert=1 or --shard_mode=auto."
+    )
+  if hparams.shard_mode == "explicit" and hparams.remat and hparams.pipeline_schedule.startswith("ZERO_BUBBLE_"):
+    # Shardy MPMD segfaults partitioning these programs (jaxlib 0.12.0.1, Shardy 38ab99f4; one hangs): sharding in types,
+    # checkpointed layers and the backward split into B_a and B_w, with Llama-3.1's RoPE scaling (a jax.vmap of a
+    # piecewise function of the frequencies) under any remat policy, or with DeepSeek's layers under any policy that
+    # saves more than their output projections. Leave out any one of the four and it lowers, as every other decoder
+    # block does under every policy.
+    schedule = f"--shard_mode=explicit with a zero-bubble schedule ({hparams.pipeline_schedule})"
+    crash = "crashes Shardy MPMD (a segmentation fault while it partitions the program)"
+    # As MaxText picks its RoPE (`Attention.init_rotary_embedding`); `rope_type` is a `RopeType`, a str enum.
+    if cfg.rope_use_scale and (cfg.model_name.startswith("llama3.1") or cfg.rope_type.lower().startswith("llama3.1")):
+      raise ValueError(
+          f"{name}: {schedule} and --remat {crash} on Llama-3.1's RoPE scaling. Use 1F1B or GPipe, --shard_mode=auto,"
+          " no --remat, or another RoPE (--maxtext_overrides=rope_use_scale=false)."
+      )
+    if (
+        cfg.decoder_block == DecoderBlockType.DEEPSEEK
+        and hparams.remat_policy not in EXPLICIT_ZERO_BUBBLE_DEEPSEEK_POLICIES
+    ):
+      raise ValueError(
+          f"{name}: {schedule} and --remat_policy={hparams.remat_policy} {crash} on DeepSeek's layers. Use"
+          f" --remat_policy={' or '.join(EXPLICIT_ZERO_BUBBLE_DEEPSEEK_POLICIES)}, 1F1B or GPipe, --shard_mode=auto, or"
+          " no --remat."
+      )
   left_out = [key for key, (is_set, _, _) in _LEFT_OUT.items() if is_set(cfg)]
   if left_out:
     # A model config can set them (qwen3-235b-a22b's load_balance_loss_weight), so the hint is an override.
@@ -318,13 +372,18 @@ def describe(config: Any, hparams: hparams_lib.Hparams) -> str:
       f"fsdp per stage        : {hparams.fsdp}",
       f"expert per stage      : {hparams.expert}",
       (
-          f"moe_dispatch          : {hparams.moe_dispatch}"
+          "moe_dispatch          : all-gather over expert (MaxText's batch-split layer)"
+          if hparams.batch_split
+          else f"moe_dispatch          : {hparams.moe_dispatch}"
           f" (ragged_buffer_factor={hparams.ragged_buffer_factor},"
           f" num_moe_token_chunks={hparams.num_moe_token_chunks})"
       ),
       f"num_microbatches      : {hparams.num_microbatches}",
-      f"remat_policy (MPMD)   : {hparams.mpmd_remat_policy}",
+      f"remat_policy (MPMD)   : {hparams.mpmd_remat_policy}"
+      + (" (not the batch-split layers, which keep their own residuals)" if hparams.batch_split else ""),
       f"pipeline_schedule     : {hparams.pipeline_schedule}",
+      f"shard_mode            : {hparams.shard_mode}",
+      f"batch_split           : {hparams.batch_split}",
   ]
   if hparams.maxtext_overrides:
     lines.append(f"maxtext_overrides     : {' '.join(hparams.maxtext_overrides)}")

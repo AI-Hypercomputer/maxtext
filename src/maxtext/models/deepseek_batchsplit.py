@@ -33,6 +33,7 @@ from typing import Sequence
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from maxtext.kernels import attention, sort_activations, megablox
 from maxtext.layers import quantizations
@@ -102,6 +103,23 @@ def merge(x, split_factor=2):
     return x[0]
   x = jnp.stack(x, axis=1)
   return jnp.reshape(x, (-1,) + x.shape[2:])
+
+
+def split_freqs(yarn_freqs, *, mesh, cfg, activation_pspec):
+  """Splits the YaRN frequencies into microbatches exactly as the activations they rotate are split.
+
+  Each device splits its own rows, inside a shard_map, so that every microbatch keeps `activation_pspec`'s batch
+  sharding. A global reshape gives the same rows but can type them otherwise: when a device holds as many rows as
+  microbatches, jax drops a trailing size-1 mesh axis from the split dimension's sharding (`('data', 'fsdp')` for
+  `('data', 'fsdp', 'expert')` with one expert shard), and explicit sharding then refuses to multiply the halves.
+  """
+  freqs_pspec = jax.sharding.PartitionSpec(*activation_pspec, None)
+  return jax.shard_map(
+      functools.partial(split, split_factor=cfg.batch_split_factor),
+      mesh=mesh,
+      in_specs=freqs_pspec,
+      out_specs=[freqs_pspec] * cfg.batch_split_factor,
+  )(yarn_freqs)
 
 
 def extract_layer_weights(all_weights, layer_idx, layer_axis):
@@ -521,6 +539,9 @@ def init_splash_kernel(config):
       attn_logits_soft_cap=None,
       residual_checkpoint_name="context",
       save_residuals=True,
+      # The custom VJPs' forward and backward functions close over the kernel: arrays traced here would leak into a
+      # function traced apart from this one (Shardy MPMD's named computations, which jax.vjp re-traces).
+      host_mask_info=True,
   )
 
 
@@ -651,8 +672,14 @@ def batch_split_layer(
     *,
     mesh,
     cfg,
+    regather_weights_in_bwd=False,
 ):
-  """Processes a single layer with batch-split schedule."""
+  """Processes a single layer with batch-split schedule.
+
+  With `regather_weights_in_bwd` the backward pass all-gathers the weights again, as `scan_batch_split_layers` does,
+  instead of keeping the forward's gathered copy as a residual: one more all-gather, against a gathered copy held from
+  each forward to its backward (one a microbatch in flight, in a pipeline).
+  """
   all_weights = fetch_weights(params, cfg.dtype)
   activation_pspec = jax.sharding.PartitionSpec(
       ("data", "fsdp", "expert"),
@@ -709,7 +736,7 @@ def batch_split_layer(
     return outputs, (
         res,
         unroute_res,
-        ws,
+        weights if regather_weights_in_bwd else ws,
         yarn_freqs,
     )
 
@@ -720,6 +747,8 @@ def batch_split_layer(
         ws,
         yarn_freqs,
     ) = res
+    if regather_weights_in_bwd:
+      ws = gather_weights(ws, mesh)
 
     g[1] = unroute_ubatch_remat_and_bwd_shard_mapped(
         unroute_res["selected_experts"],
@@ -752,7 +781,7 @@ def batch_split_layer(
       in_specs=activation_pspec,
       out_specs=[activation_pspec] * cfg.batch_split_factor,
   )(inputs)
-  yarn_freqs = split(yarn_freqs, split_factor=cfg.batch_split_factor)
+  yarn_freqs = split_freqs(yarn_freqs, mesh=mesh, cfg=cfg, activation_pspec=activation_pspec)
   outputs = process_layer(inputs, all_weights, yarn_freqs)
   outputs = jax.shard_map(
       functools.partial(merge, split_factor=cfg.batch_split_factor),
@@ -1083,7 +1112,7 @@ def scan_batch_split_layers(
       in_specs=activation_pspec,
       out_specs=[activation_pspec] * cfg.batch_split_factor,
   )(inputs)
-  yarn_freqs = split(yarn_freqs, split_factor=cfg.batch_split_factor)
+  yarn_freqs = split_freqs(yarn_freqs, mesh=mesh, cfg=cfg, activation_pspec=activation_pspec)
   outputs = process_all_layers(inputs, all_weights, yarn_freqs)
   outputs = jax.shard_map(
       functools.partial(merge, split_factor=cfg.batch_split_factor),
@@ -1710,12 +1739,17 @@ def rms_norm(x, scale, *, epsilon, dtype, out_sharding=None):
 
 
 def initialize_yarn_mask(embedding_dims):
-  """Initializes YaRN mask."""
-  indices = jnp.arange(embedding_dims)
+  """Initializes YaRN mask.
+
+  Built with NumPy so that it is a compile-time constant: the custom VJPs' backward functions close over it, and a
+  traced array there would leak into a backward traced apart from its forward (Shardy MPMD's transposed named
+  computations).
+  """
+  indices = np.arange(embedding_dims)
   # [1, 0, 3, 2, 5, 4, ...]
-  swap_indices = jnp.where(indices % 2 == 0, indices + 1, indices - 1)
-  negation_mask = jnp.where(indices % 2 == 0, -1, 1)
-  identity = jnp.eye(embedding_dims, dtype=jnp.int32)
+  swap_indices = np.where(indices % 2 == 0, indices + 1, indices - 1)
+  negation_mask = np.where(indices % 2 == 0, -1, 1).astype(np.int32)
+  identity = np.eye(embedding_dims, dtype=np.int32)
   return identity[swap_indices] * negation_mask
 
 
@@ -2105,17 +2139,93 @@ def megablox_gmm_with_mask_bwd(dtype, qwix_rule, res, grad):
 megablox_gmm_with_mask.defvjp(megablox_gmm_with_mask_fwd, megablox_gmm_with_mask_bwd)
 
 
+def _padded_rows(rows, tiling):
+  """`rows` padded to a multiple of every m tile of a 9-entry Megablox `tiling` (forward, dlhs and drhs)."""
+  tile = math.lcm(tiling[0], tiling[3], tiling[6])
+  return -(-rows // tile) * tile
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4))
+def megablox_gmm_unquantized_with_mask(x, ws, group_sizes, dtype, tiling):
+  return megablox_gmm_unquantized_with_mask_fwd(x, ws, group_sizes, dtype, tiling)[0]
+
+
+def megablox_gmm_unquantized_with_mask_fwd(x, ws, group_sizes, dtype, tiling):
+  """Performs an unquantized Megablox GMM and masks unprocessed tokens.
+
+  The rows are padded to the m tiles, as `RoutedMoE` pads them for Megablox; the padding rows are in no group. Inside
+  the schedule's shard_maps (check_vma=True) the kernel's results vary over the axes its operands vary over.
+  """
+  rows = x.shape[0]
+  x = jnp.pad(x, ((0, _padded_rows(rows, tiling) - rows), (0, 0)))
+
+  def varying(t):
+    return tuple(sorted(jax.typeof(t).manual_axis_type.varying))
+
+  out, megablox_gmm_bwd = jax.vjp(
+      functools.partial(
+          megablox.gmm,
+          preferred_element_type=dtype,
+          tiling=tiling,
+          group_sizes=group_sizes,
+          lhs_vma_axes=varying(x),
+          rhs_vma_axes=varying(ws),
+      ),
+      x,
+      ws,
+  )
+  mask = jnp.arange(rows) < jnp.sum(group_sizes)
+  out = jnp.where(mask[:, None], out[:rows], 0.0)
+  return out, (mask, megablox_gmm_bwd)
+
+
+def megablox_gmm_unquantized_with_mask_bwd(dtype, tiling, res, grad):
+  """Dual of the unquantized Megablox GMM and masks gradients of unprocessed tokens."""
+  del dtype
+  mask, megablox_gmm_bwd = res
+  rows = grad.shape[0]
+  x_grad, ws_grad = megablox_gmm_bwd(jnp.pad(grad, ((0, _padded_rows(rows, tiling) - rows), (0, 0))))
+  x_grad = jnp.where(mask[:, None], x_grad[:rows], 0.0)
+  return x_grad, ws_grad, None
+
+
+megablox_gmm_unquantized_with_mask.defvjp(megablox_gmm_unquantized_with_mask_fwd, megablox_gmm_unquantized_with_mask_bwd)
+
+
+def megablox_tiling(config, weight):
+  """Megablox's 9-entry tiling for the routed experts' `weight` ("wi" or "wo") GMM, as `RoutedMoE` builds it."""
+
+  def tile(name):
+    return getattr(config, f"{weight}_tile_{name}")
+
+  # wi: [tokens, embed] x [embed, mlp]; wo: [tokens, mlp] x [mlp, embed].
+  contracting, output = ("embed_dim", "mlp_dim") if weight == "wi" else ("mlp_dim", "embed_dim")
+  return (
+      tile("fwd_batch_seq"),
+      tile(f"fwd_{contracting}"),
+      tile(f"fwd_{output}"),
+      tile("dlhs_batch_seq"),
+      tile(f"dlhs_{output}"),
+      tile(f"dlhs_{contracting}"),
+      tile("drhs_batch_seq"),
+      tile(f"drhs_{contracting}"),
+      tile(f"drhs_{output}"),
+  )
+
+
 def gmm(
     inputs,
     kernel,
     group_sizes,
     preferred_element_type,
     config,
+    weight="wi",
 ):
   """Performs a Grouped Matrix Multiplication (GMM).
 
   This function can use either a quantized Megablox kernel or a standard
-  jax.lax.ragged_dot for the GMM operation, based on the configuration.
+  jax.lax.ragged_dot for the GMM operation, based on the configuration, or with
+  `batch_split_use_megablox` an unquantized Megablox kernel.
 
   Args:
     inputs: The left-hand side operand of the GMM.
@@ -2124,6 +2234,8 @@ def gmm(
     preferred_element_type: The preferred element type for the computation.
     config: Configuration object containing model settings, including
       `use_qwix_quantization` and `merge_gating_gmm`.
+    weight: Which routed-expert weight `kernel` is, "wi" or "wo", for its tile
+      sizes under `batch_split_use_megablox`.
 
   Returns:
     The result of the grouped matrix multiplication.
@@ -2135,6 +2247,18 @@ def gmm(
         group_sizes=group_sizes,
         dtype=preferred_element_type,
         qwix_rule=quantizations.get_fp8_full_qwix_rule_w_sparsity(config)[-1],
+    )
+  elif config.batch_split_use_megablox:
+    # `gather_weights` hands the kernel over typed reduced over `data` and `fsdp`, which Megablox's custom VJP does not
+    # handle (its weight gradient would come back merely varying). Cast to varying, its gradient comes back varying,
+    # and JAX's transpose of the cast makes it unreduced, as the all-gather's transpose expects.
+    reduced = tuple(sorted(jax.typeof(kernel).manual_axis_type.reduced))
+    output = megablox_gmm_unquantized_with_mask(
+        inputs,
+        jax.lax.pcast(kernel, reduced, to="varying") if reduced else kernel,
+        group_sizes=group_sizes,
+        dtype=preferred_element_type,
+        tiling=megablox_tiling(config, weight),
     )
   else:
     output = ragged_dot_with_mask(
@@ -2174,6 +2298,7 @@ def compute_linear(layer_w0, layer_w1, wo, group_sizes, weights, *, dtype, confi
       group_sizes=group_sizes,
       preferred_element_type=dtype,
       config=config,
+      weight="wo",
   )
   layer_wo = gmm_fn(
       intermediate_layer,
