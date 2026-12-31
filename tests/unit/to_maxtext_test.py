@@ -15,6 +15,7 @@
 """Tests for to_maxtext.py"""
 
 import contextlib
+import dataclasses
 import json
 import os
 import struct
@@ -49,6 +50,7 @@ from maxtext.checkpoint_conversion.to_maxtext import (
     resolve_scale_key,
 )
 from maxtext.checkpoint_conversion.utils import dequantize
+from maxtext.checkpoint_conversion.utils import param_mapping
 from maxtext.checkpoint_conversion.utils.dequantize import dequantize_fp8_scale_inv
 from maxtext.checkpoint_conversion.utils import utils as conversion_utils
 from maxtext.checkpoint_conversion.utils.utils import (
@@ -1468,6 +1470,593 @@ class Glm5Fp8ScaleInvDequantTest(unittest.TestCase):
           )
           self.assertEqual(bf16_arr.dtype, ml_dtypes.bfloat16)
           np.testing.assert_allclose(bf16_arr.astype(np.float32), 1.5)
+
+
+class DeepSeekV4ToMaxTextTest(unittest.TestCase):
+  """Tests DeepSeek-V4 block-scale dequantization, unpaired-dtype guards, and `to_maxtext` wiring."""
+
+  def test_helpers_reexports_dequant_and_fallback(self):
+    # pylint: disable=protected-access
+    self.assertIs(param_mapping.dequantize_block_scaled, dequantize.dequantize_block_scaled)
+    self.assertIs(param_mapping._FP4_E2M1_VALUES, dequantize._FP4_E2M1_VALUES)
+    self.assertTrue(to_maxtext._is_tid2eid_key("Tid2EidVar-decoder-layers_0-table"))
+    self.assertTrue(to_maxtext._is_tid2eid_key(("Tid2EidVar-a", "Tid2EidVar-b")))
+    self.assertFalse(to_maxtext._is_tid2eid_key(("Tid2EidVar-a", "params-b")))
+    self.assertFalse(to_maxtext._is_tid2eid_key(()))
+    self.assertFalse(to_maxtext._is_tid2eid_key(b"Tid2EidVar-a"))
+    self.assertFalse(to_maxtext._is_tid2eid_key({"Tid2EidVar-a"}))
+    self.assertFalse(to_maxtext._is_tid2eid_key("params-decoder-layers_0-table"))
+
+    # JAX array UE8M0 bitcast, packed FP4, 0xFF -> NaN, and numeric uint8 compatibility in dequantize_block_scaled.
+    w_fp8 = np.full((4, 4), 1.5, dtype=jnp.float8_e4m3fn)
+    s_u8_2 = np.array([[128]], dtype=np.uint8)
+    jax_out = dequantize.dequantize_deepseek_v4_block_scaled((jnp.asarray(w_fp8), jnp.asarray(s_u8_2)))
+    self.assertEqual(jax_out.dtype, jnp.bfloat16)
+    np.testing.assert_allclose(np.asarray(jax_out, dtype=np.float32), 3.0)
+    v41_out = dequantize.dequantize_block_scaled((w_fp8, np.array([[2]], dtype=np.uint8)))
+    np.testing.assert_allclose(np.asarray(v41_out, dtype=np.float32), 3.0)
+    packed_fp4 = np.full((2, 2), np.uint8(0xA2), dtype=np.uint8).view(np.int8)
+    fp4_out = dequantize.dequantize_deepseek_v4_block_scaled((packed_fp4, s_u8_2))
+    self.assertEqual((fp4_out.shape, fp4_out.dtype), ((2, 4), jnp.bfloat16))
+    np.testing.assert_allclose(
+        np.asarray(fp4_out, dtype=np.float32), np.tile(np.array([2.0, -2.0], dtype=np.float32), (2, 2))
+    )
+    nan_out = dequantize.dequantize_deepseek_v4_block_scaled((w_fp8, np.array([[255]], dtype=np.uint8)))
+    self.assertTrue(np.isnan(np.asarray(nan_out, dtype=np.float32)).all())
+
+    # Empty-axis preservation and non-divisible tiled CPU dequantization.
+    empty_w = np.empty((0, 4), dtype=jnp.float8_e4m3fn)
+    empty_s = np.empty((0, 1), dtype=np.uint8)
+    empty_np = dequantize.dequantize_deepseek_v4_block_scaled((empty_w, empty_s))
+    self.assertEqual((empty_np.shape, empty_np.dtype), ((0, 4), jnp.bfloat16))
+    empty_jax = dequantize.dequantize_deepseek_v4_block_scaled((jnp.asarray(empty_w), jnp.asarray(empty_s)))
+    self.assertEqual((empty_jax.shape, empty_jax.dtype), ((0, 4), jnp.bfloat16))
+    with mock.patch.object(dequantize, "_FP8_DEQUANT_TILE_ELEMS", 4):
+      nd_w = np.ones((5, 5), dtype=jnp.float8_e4m3fn)
+      nd_s = np.array([[1, 2], [4, 8]], dtype=np.uint8)
+      nd_out = np.asarray(dequantize.dequantize_block_scaled((nd_w, nd_s)), dtype=np.float32)
+    expected_nd = np.repeat(np.repeat(nd_s.astype(np.float32), 3, axis=0)[:5], 3, axis=1)[:, :5]
+    np.testing.assert_array_equal(nd_out, expected_nd)
+
+    # Rank, zero-size, bounds, unused-scale, divisibility, dtype, and array-type validation.
+    for label, bad_w, bad_s, pattern in (
+        ("1d_weight", np.ones((4,), dtype=jnp.float8_e4m3fn), s_u8_2, "Expected 2D"),
+        ("3d_scale", w_fp8, np.full((1, 1, 1), 127, dtype=np.uint8), "Expected 2D"),
+        ("zero_scale", w_fp8, np.empty((0, 1), dtype=np.uint8), "out of bounds"),
+        (
+            "empty_mismatch",
+            np.empty((2 * 10**10 + 1, 0), dtype=jnp.float8_e4m3fn),
+            np.full((2, 1), 127, dtype=np.uint8),
+            "empty",
+        ),
+        ("empty_oversized", empty_w, np.empty((0, 5), dtype=np.uint8), "exceeds"),
+        ("oversized_scale", w_fp8, np.full((1, 5), 127, dtype=np.uint8), "out of bounds"),
+        ("unused_scale", np.ones((10, 4), dtype=jnp.float8_e4m3fn), np.full((6, 1), 127, dtype=np.uint8), "unused"),
+    ):
+      with self.subTest(bad_shape=label), self.assertRaisesRegex(ValueError, pattern):
+        dequantize.dequantize_block_scaled((bad_w, bad_s))
+      with self.subTest(bad_shape_ds4=label), self.assertRaisesRegex(ValueError, pattern):
+        dequantize.dequantize_deepseek_v4_block_scaled((bad_w, bad_s))
+    for label, bad_w, bad_s in (
+        ("partial_131", np.ones((131, 128), dtype=jnp.float8_e4m3fn), np.full((2, 1), 127, dtype=np.uint8)),
+        ("indivisible_3", np.ones((128, 128), dtype=jnp.float8_e4m3fn), np.full((3, 1), 127, dtype=np.uint8)),
+    ):
+      with self.subTest(non_divisible=label), self.assertRaisesRegex(ValueError, "not divisible"):
+        dequantize.dequantize_deepseek_v4_block_scaled((bad_w, bad_s))
+    for bad_w in (
+        np.ones((4, 4), dtype=np.float32),
+        np.ones((4, 4), dtype=ml_dtypes.bfloat16),
+        np.ones((4, 4), dtype=np.uint8),
+    ):
+      with self.subTest(bad_w_dtype=bad_w.dtype), self.assertRaisesRegex(ValueError, "float8_e4m3fn or int8"):
+        dequantize.dequantize_deepseek_v4_block_scaled((bad_w, s_u8_2))
+    for bad_s in (
+        np.ones((1, 1), dtype=np.float32),
+        np.ones((1, 1), dtype=np.int8),
+        np.ones((1, 1), dtype=jnp.float8_e4m3fn),
+    ):
+      with self.subTest(bad_s_dtype=bad_s.dtype), self.assertRaisesRegex(ValueError, "uint8 or float8_e8m0fnu"):
+        dequantize.dequantize_deepseek_v4_block_scaled((w_fp8, bad_s))
+    with self.assertRaisesRegex(TypeError, "matching NumPy or JAX"):
+      dequantize.dequantize_deepseek_v4_block_scaled((jnp.asarray(w_fp8), s_u8_2))
+    devices = jax.devices()
+    if len(devices) >= 4:
+      mesh_2x2 = jax.sharding.Mesh(np.array(devices[:4]).reshape(2, 2), ("x", "y"))
+      w_sh = jax.device_put(w_fp8, jax.sharding.NamedSharding(mesh_2x2, jax.sharding.PartitionSpec("x")))
+      s_sh = jax.device_put(
+          np.full((4, 1), 127, dtype=np.uint8), jax.sharding.NamedSharding(mesh_2x2, jax.sharding.PartitionSpec("y"))
+      )
+      with self.assertRaisesRegex(ValueError, "cannot be dequantized per shard"):
+        dequantize.dequantize_deepseek_v4_block_scaled((w_sh, s_sh))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      # Remote single-file download is cached across tensor_specs and get_tensor.
+      single_path = os.path.join(tmpdir, "model.safetensors")
+      _write_raw_safetensors(single_path, {"layers.0.attn.wq_a.weight": ("F32", np.ones((2, 2), dtype=np.float32))})
+      with (
+          mock.patch.object(to_maxtext, "list_repo_files", return_value=["model.safetensors"]),
+          mock.patch.object(to_maxtext, "hf_hub_download", return_value=single_path) as dl_spy,
+      ):
+        remote = to_maxtext.LazyHFLoader("org/repo", token=None)
+        self.assertEqual(remote.tensor_specs(), {"layers.0.attn.wq_a.weight": ((2, 2), np.dtype(np.float32))})
+        remote.get_tensor("layers.0.attn.wq_a.weight")
+        self.assertEqual(dl_spy.call_count, 1)
+
+      # When torch is installed without float8_e8m0fnu, is_ds41=True still falls back to read_safetensor_slice.
+      e8m0_dir = os.path.join(tmpdir, "e8m0")
+      os.makedirs(e8m0_dir)
+      e8m0_arr = np.array([[128]], dtype=np.uint8).view(ml_dtypes.float8_e8m0fnu)
+      _write_raw_safetensors(os.path.join(e8m0_dir, "model.safetensors"), {"s": ("F8_E8M0", e8m0_arr)})
+      fake_torch = types.SimpleNamespace(Tensor=type("_FakeTensor", (), {}))
+
+      @contextlib.contextmanager
+      def _attr_error_open(*_a, **_kw):
+        yield types.SimpleNamespace(get_tensor=mock.Mock(side_effect=AttributeError("no float8_e8m0fnu")))
+
+      ds4_loader = to_maxtext.LazyHFLoader(e8m0_dir, token=None, is_ds41=True)
+      plain_loader = to_maxtext.LazyHFLoader(e8m0_dir, token=None, is_ds41=False)
+      with (
+          mock.patch.object(to_maxtext, "torch", fake_torch),
+          mock.patch.object(to_maxtext, "safe_open", side_effect=_attr_error_open),
+      ):
+        got_e8m0 = ds4_loader.get_tensor("s")
+        self.assertEqual(got_e8m0.dtype, ml_dtypes.float8_e8m0fnu)
+        np.testing.assert_array_equal(got_e8m0.view(np.uint8), np.array([[128]], dtype=np.uint8))
+        with self.assertRaisesRegex(AttributeError, "no float8_e8m0fnu"):
+          plain_loader.get_tensor("s")
+    # pylint: enable=protected-access
+
+  def test_main_deepseek4_quantized_bf16_guards_and_lora(self):
+    default_mt_key = "params-decoder-layers_0-self_attention-wq_a-kernel"
+    base_cfg_dict = {"quantization_config": {"quant_method": "fp8", "scale_fmt": "ue8m0"}}
+    last_info_calls = []
+
+    def _run_main(
+        tmpdir,
+        name,
+        tensors=None,
+        *,
+        model_name="deepseek4-284b",
+        mt_key=default_mt_key,
+        target_shape=(4, 4),
+        save_dtype="bfloat16",
+        hf_source="layers.0.attn.wq_a.weight",
+        merge_mode=False,
+        lazy_load_tensors=True,
+        force_torch_none=True,
+        custom_hook=None,
+        model_dir=None,
+    ):
+      last_info_calls.clear()
+      if model_dir is None:
+        hf_dir = os.path.join(tmpdir, name)
+        os.makedirs(hf_dir)
+        _write_raw_safetensors(os.path.join(hf_dir, "model.safetensors"), tensors)
+      else:
+        hf_dir = model_dir
+      fake_hf_cfg = types.SimpleNamespace(to_dict=lambda: dict(base_cfg_dict))
+      seen = {}
+
+      def fake_map(cfg_dict, mt_cfg, scan, **kwargs):
+        del cfg_dict, mt_cfg, scan
+        seen["map_kwargs"] = kwargs
+        return {mt_key: hf_source}
+
+      def fake_hook(cfg_dict, mt_cfg, scan, **kwargs):
+        del cfg_dict, mt_cfg, scan
+        seen["hook_kwargs"] = kwargs
+
+        def _hook(value, shape):
+          seen["hook_input"] = value
+          return custom_hook(value, shape) if custom_hook is not None else value
+
+        return {mt_key: _hook}
+
+      fake_cfg = types.SimpleNamespace(
+          model_name=model_name,
+          base_output_directory=os.path.join(tmpdir, f"out_{name}"),
+          run_name="test",
+          hf_access_token=None,
+          hf_lora_adapter_path="/tmp/fake_lora" if merge_mode else "",
+          load_parameters_path="/tmp/fake_base" if merge_mode else "",
+          use_multimodal=False,
+          use_index_share=False,
+          scan_layers=False,
+          checkpoint_storage_use_ocdbt=False,
+          checkpoint_storage_use_zarr3=False,
+      )
+      orig_loader = to_maxtext.LazyHFLoader
+      orig_eager = to_maxtext.load_hf_dict_from_safetensors
+
+      def loader_spy(*args, **kwargs):
+        seen["is_ds41"] = kwargs.get("is_ds41")
+        return orig_loader(*args, **kwargs)
+
+      def eager_spy(*args, **kwargs):
+        seen["st_framework"] = kwargs.get("framework")
+        return orig_eager(*args, **kwargs)
+
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(to_maxtext.pyconfig, "initialize", return_value=fake_cfg))
+        stack.enter_context(mock.patch.object(to_maxtext.max_utils, "print_system_information"))
+        stack.enter_context(mock.patch.object(to_maxtext, "LazyHFLoader", side_effect=loader_spy))
+        if model_dir is None:
+          stack.enter_context(mock.patch.object(to_maxtext, "load_hf_dict_from_safetensors", side_effect=eager_spy))
+        stack.enter_context(
+            mock.patch.object(to_maxtext, "_setup_merge_mode_getter", side_effect=lambda g, *_a, **_kw: g)
+        )
+        stack.enter_context(mock.patch.dict(to_maxtext.HF_IDS, {model_name: hf_dir}))
+        stack.enter_context(mock.patch.dict(to_maxtext.HF_MODEL_CONFIGS, {model_name: fake_hf_cfg}))
+        stack.enter_context(mock.patch.dict(to_maxtext.PARAM_MAPPING, {model_name: fake_map}))
+        stack.enter_context(mock.patch.dict(to_maxtext.HOOK_FNS, {model_name: fake_hook}))
+        info_spy = stack.enter_context(
+            mock.patch.object(
+                to_maxtext,
+                "get_maxtext_model_info",
+                return_value=({mt_key: (0, target_shape)}, jax.tree_util.tree_structure([0])),
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(
+                to_maxtext,
+                "save_weights_to_checkpoint",
+                side_effect=lambda _d, params, *_a, **_kw: seen.__setitem__("saved", np.asarray(params[0])),
+            )
+        )
+        if force_torch_none or torch is None:
+          stack.enter_context(mock.patch.object(to_maxtext, "torch", None))
+        try:
+          to_maxtext.main(
+              ["", f"model_name={model_name}"],
+              lazy_load_tensors=lazy_load_tensors,
+              save_dtype=save_dtype,
+          )
+        finally:
+          last_info_calls.append(info_spy.call_count)
+      return seen
+
+    mini_hf_dict = {
+        **base_cfg_dict,
+        "num_hidden_layers": 4,
+        "n_routed_experts": 2,
+        "num_hash_layers": 3,
+        "compress_ratios": [0, 0, 4, 128],
+        "num_nextn_predict_layers": 1,
+    }
+    mini_cfg = types.SimpleNamespace(
+        model_name="deepseek4-284b",
+        scan_layers=True,
+        num_experts=2,
+        base_num_decoder_layers=4,
+        first_num_hash_layers=3,
+        compress_ratios=[0, 0, 4, 128],
+        mtp_num_layers=1,
+        param_scan_axis=1,
+        rope_type="default",
+        mhc_split_axis_contraction=False,
+        emb_dim=64,
+        mhc_expansion_rate=4,
+        base_num_query_heads=4,
+        head_dim=16,
+        q_lora_rank=16,
+        o_groups=2,
+        o_lora_rank=16,
+        indexer_n_heads=2,
+        indexer_head_dim=16,
+        use_indexer=True,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      w_arr = np.full((4, 4), 1.5, dtype=ml_dtypes.float8_e4m3fn)
+      s_arr = np.full((1, 1), 128, dtype=np.uint8)  # 2**(128 - 127) = 2.0
+      q_tensors = {
+          "layers.0.attn.wq_a.weight": ("F8_E4M3", w_arr),
+          "layers.0.attn.wq_a.scale": ("U8", s_arr),
+      }
+      torch_modes = (True,) if torch is None else (False, True)
+      for save_dtype, expected_dt in (("bfloat16", ml_dtypes.bfloat16), ("float32", np.float32)):
+        for lazy in (True, False):
+          for no_torch in torch_modes if save_dtype == "bfloat16" else (True,):
+            with self.subTest(save_dtype=save_dtype, lazy=lazy, force_torch_none=no_torch):
+              seen_q = _run_main(
+                  tmpdir,
+                  f"q_{save_dtype}_{lazy}_{no_torch}",
+                  q_tensors,
+                  save_dtype=save_dtype,
+                  lazy_load_tensors=lazy,
+                  force_torch_none=no_torch,
+              )
+              self.assertEqual(seen_q["map_kwargs"], {})
+              self.assertEqual(seen_q["hook_kwargs"], {"saving_to_hf": False})
+              self.assertEqual(seen_q["hook_input"].dtype, expected_dt)
+              np.testing.assert_allclose(seen_q["hook_input"].astype(np.float32), 3.0)
+              self.assertEqual(seen_q["saved"].dtype, expected_dt)
+              np.testing.assert_allclose(seen_q["saved"].astype(np.float32), 3.0)
+              if lazy:
+                self.assertTrue(seen_q["is_ds41"])
+              else:
+                self.assertEqual(seen_q["st_framework"], "flax" if no_torch else "pt")
+
+      # Paired I8 (packed FP4 0xA2 -> [1.0, -1.0]) + U8/F8_E8M0 (128 -> 2.0) end-to-end through the getter wrapper.
+      packed_fp4 = np.full((2, 2), np.uint8(0xA2), dtype=np.uint8).view(np.int8)
+      expected_fp4 = np.tile(np.array([2.0, -2.0], dtype=np.float32), (2, 2))
+      for scale_code, scale_arr in (
+          ("U8", np.array([[128]], dtype=np.uint8)),
+          ("F8_E8M0", np.array([[128]], dtype=np.uint8).view(ml_dtypes.float8_e8m0fnu)),
+      ):
+        fp4_tensors = {
+            "layers.0.attn.wq_a.weight": ("I8", packed_fp4),
+            "layers.0.attn.wq_a.scale": (scale_code, scale_arr),
+        }
+        for save_dtype, expected_dt in (("bfloat16", ml_dtypes.bfloat16), ("float32", np.float32)):
+          with self.subTest(fp4_scale=scale_code, save_dtype=save_dtype):
+            seen_fp4 = _run_main(
+                tmpdir,
+                f"fp4_{scale_code}_{save_dtype}",
+                fp4_tensors,
+                target_shape=(2, 4),
+                save_dtype=save_dtype,
+            )
+            self.assertEqual(seen_fp4["saved"].dtype, expected_dt)
+            np.testing.assert_allclose(seen_fp4["saved"].astype(np.float32), expected_fp4)
+
+      # Real MTP 2-tuple hook receives already-dequantized (e_proj, h_proj) and preserves `.T` orientation.
+      mtp_key = "params-mtp_block-mtp_layer_1-mtp_1_projection-kernel"
+      mtp_hook = to_maxtext.HOOK_FNS["deepseek4-284b"](mini_hf_dict, mini_cfg, scan_layers=False, saving_to_hf=False)[
+          mtp_key
+      ]
+      e_w = np.arange(1, 25, dtype=np.float32).reshape(4, 6).astype(ml_dtypes.float8_e4m3fn)
+      h_w = (np.arange(1, 25, dtype=np.float32) * 0.5).reshape(4, 6).astype(ml_dtypes.float8_e4m3fn)
+      e_s = np.array([[127, 128], [128, 127]], dtype=np.uint8)
+      h_s = np.array([[128, 127], [127, 128]], dtype=np.uint8)
+      mtp_tensors = {
+          "mtp.0.e_proj.weight": ("F8_E4M3", e_w),
+          "mtp.0.e_proj.scale": ("U8", e_s),
+          "mtp.0.h_proj.weight": ("F8_E4M3", h_w),
+          "mtp.0.h_proj.scale": ("U8", h_s),
+      }
+      seen_mtp = _run_main(
+          tmpdir,
+          "mtp_real",
+          mtp_tensors,
+          mt_key=mtp_key,
+          target_shape=(12, 4),
+          hf_source=("mtp.0.e_proj.weight", "mtp.0.h_proj.weight"),
+          custom_hook=mtp_hook,
+      )
+      e_exp = (e_w.astype(np.float32) * np.repeat(np.repeat([[1.0, 2.0], [2.0, 1.0]], 2, 0), 3, 1)).astype(
+          ml_dtypes.bfloat16
+      )
+      h_exp = (h_w.astype(np.float32) * np.repeat(np.repeat([[2.0, 1.0], [1.0, 2.0]], 2, 0), 3, 1)).astype(
+          ml_dtypes.bfloat16
+      )
+      np.testing.assert_allclose(seen_mtp["saved"][:6].astype(np.float32), e_exp.astype(np.float32).T)
+      np.testing.assert_allclose(seen_mtp["saved"][6:].astype(np.float32), h_exp.astype(np.float32).T)
+
+      # Pre-dequantized checkpoint supports LoRA merge; non-DS4 and DS4.1 keep their own `is_ds41` flag.
+      bf16_tensors = {"layers.0.attn.wq_a.weight": ("F32", np.ones((4, 4), dtype=np.float32))}
+      seen_bf16 = _run_main(tmpdir, "bf16", bf16_tensors, merge_mode=True)
+      self.assertEqual(seen_bf16["map_kwargs"], {})
+      seen_ds41 = _run_main(tmpdir, "ds41", q_tensors, model_name="deepseek4.1-flash")
+      self.assertTrue(seen_ds41["is_ds41"])
+      self.assertEqual(seen_ds41["hook_input"].dtype, ml_dtypes.float8_e4m3fn)
+      seen_other = _run_main(tmpdir, "other", bf16_tensors, model_name="qwen3-30b-a3b")
+      self.assertFalse(seen_other["is_ds41"])
+
+      for idx, bad_dtype in enumerate(("float8_e4m3fn", DType.FLOAT8_E4M3FN, "float16")):
+        with self.subTest(bad_dtype=bad_dtype), self.assertRaisesRegex(ValueError, "not supported"):
+          _run_main(tmpdir, f"bad_dt_{idx}", q_tensors, save_dtype=bad_dtype)
+
+      scale_inv_tensors = {
+          "layers.0.attn.wq_a.weight": ("F8_E4M3", w_arr),
+          "layers.0.attn.wq_a.weight_scale_inv": ("F32", np.ones((1, 1), dtype=np.float32)),
+      }
+      with self.assertRaisesRegex(ValueError, "deepseek_dequantize.py"):
+        _run_main(tmpdir, "scale_inv", scale_inv_tensors)
+      mixed_tensors = {**q_tensors, "layers.0.attn.wq_a.weight_scale_inv": ("F32", np.ones((1, 1), dtype=np.float32))}
+      with self.assertRaisesRegex(ValueError, "deepseek_dequantize.py"):
+        _run_main(tmpdir, "mixed_scales", mixed_tensors)
+
+      # Eager mode rejects incompatible checkpoints upfront before loading shards or building abstract model info.
+      eager_single = os.path.join(tmpdir, "eager_single")
+      os.makedirs(eager_single)
+      _write_raw_safetensors(os.path.join(eager_single, "model.safetensors"), q_tensors)
+      eager_idx = os.path.join(tmpdir, "eager_idx")
+      os.makedirs(eager_idx)
+      _write_raw_safetensors(os.path.join(eager_idx, "s.safetensors"), scale_inv_tensors)
+      eager_idx_json = os.path.join(eager_idx, "model.safetensors.index.json")
+      with open(eager_idx_json, "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {k: "s.safetensors" for k in scale_inv_tensors}}, f)
+      eager_xshard = os.path.join(tmpdir, "eager_xshard")
+      os.makedirs(eager_xshard)
+      _write_raw_safetensors(os.path.join(eager_xshard, "part1.safetensors"), q_tensors)
+      _write_raw_safetensors(os.path.join(eager_xshard, "part2.safetensors"), scale_inv_tensors)
+      for label, mdir, kwargs, pattern in (
+          ("single_bad_dtype", eager_single, {"save_dtype": "float8_e4m3fn"}, "not supported"),
+          ("single_merge", eager_single, {"merge_mode": True}, "Merging LoRA into a quantized DeepSeek-V4"),
+          ("indexed_scale_inv", eager_idx, {}, "deepseek_dequantize.py"),
+          ("xshard_mixed", eager_xshard, {}, "deepseek_dequantize.py"),
+      ):
+        with (
+            self.subTest(eager_upfront=label),
+            mock.patch.object(to_maxtext, "load_hf_dict_from_safetensors", side_effect=AssertionError("loaded eagerly")),
+            self.assertRaisesRegex(ValueError, pattern),
+        ):
+          _run_main(tmpdir, f"up_{label}", lazy_load_tensors=False, model_dir=mdir, **kwargs)
+        self.assertEqual(last_info_calls, [0])
+      with (
+          mock.patch.object(to_maxtext, "hf_hub_download", return_value=eager_idx_json) as idx_dl_spy,
+          mock.patch.object(to_maxtext, "load_hf_dict_from_safetensors", side_effect=AssertionError("loaded eagerly")),
+          self.assertRaisesRegex(ValueError, "deepseek_dequantize.py"),
+      ):
+        _run_main(tmpdir, "up_remote", lazy_load_tensors=False, model_dir="org/ds4-scale-inv")
+      self.assertEqual(idx_dl_spy.call_count, 1)
+      self.assertEqual(last_info_calls, [0])
+
+      # Paired mismatched weight/scale dtypes, unpaired 1-byte preserved dtypes, and unmapped dtypes raise ValueError.
+      with self.assertRaisesRegex(ValueError, "expected float8_e4m3fn or int8"):
+        _run_main(
+            tmpdir,
+            "bad_pair_w",
+            {
+                "layers.0.attn.wq_a.weight": ("BF16", np.ones((4, 4), dtype=ml_dtypes.bfloat16)),
+                "layers.0.attn.wq_a.scale": ("U8", s_arr),
+            },
+        )
+      bad_f32_scale = {
+          "layers.0.attn.wq_a.weight": ("F8_E4M3", w_arr),
+          "layers.0.attn.wq_a.scale": ("F32", np.ones((1, 1), dtype=np.float32)),
+      }
+      bad_f32_idx_dir = os.path.join(tmpdir, "bad_pair_s_idx")
+      os.makedirs(bad_f32_idx_dir)
+      _write_raw_safetensors(os.path.join(bad_f32_idx_dir, "model-00001-of-00001.safetensors"), bad_f32_scale)
+      with open(os.path.join(bad_f32_idx_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {k: "model-00001-of-00001.safetensors" for k in bad_f32_scale}}, f)
+      for label, kwargs in (
+          ("lazy_single", {"tensors": bad_f32_scale, "lazy_load_tensors": True}),
+          ("eager_single", {"tensors": bad_f32_scale, "lazy_load_tensors": False}),
+          ("lazy_indexed", {"model_dir": bad_f32_idx_dir, "lazy_load_tensors": True}),
+          ("eager_indexed", {"model_dir": bad_f32_idx_dir, "lazy_load_tensors": False}),
+      ):
+        with (
+            self.subTest(bad_f32_scale=label),
+            mock.patch.object(to_maxtext, "load_hf_dict_from_safetensors", side_effect=AssertionError("loaded eagerly")),
+            self.assertRaisesRegex(ValueError, r"expected uint8 or float8_e8m0fnu.*deepseek_dequantize\.py"),
+        ):
+          _run_main(tmpdir, f"bad_pair_s_{label}", **kwargs)
+        self.assertEqual(last_info_calls, [0])
+
+      # A valid uint8 scale followed by a float32 scale is still rejected upfront in eager and single-file lazy modes.
+      mixed_dtype_scales = {
+          "layers.0.attn.wq_a.weight": ("F8_E4M3", w_arr),
+          "layers.0.attn.wq_a.scale": ("U8", s_arr),
+          "layers.1.attn.wq_a.scale": ("F32", np.ones((1, 1), dtype=np.float32)),
+      }
+      mixed_idx_dir = os.path.join(tmpdir, "mixed_scale_dt_idx")
+      os.makedirs(mixed_idx_dir)
+      _write_raw_safetensors(os.path.join(mixed_idx_dir, "model-00001-of-00001.safetensors"), mixed_dtype_scales)
+      with open(os.path.join(mixed_idx_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {k: "model-00001-of-00001.safetensors" for k in mixed_dtype_scales}}, f)
+      for label, kwargs in (
+          ("lazy_single", {"tensors": mixed_dtype_scales, "lazy_load_tensors": True}),
+          ("eager_single", {"tensors": mixed_dtype_scales, "lazy_load_tensors": False}),
+          ("eager_indexed", {"model_dir": mixed_idx_dir, "lazy_load_tensors": False}),
+      ):
+        with (
+            self.subTest(mixed_scale_dt=label),
+            mock.patch.object(to_maxtext, "load_hf_dict_from_safetensors", side_effect=AssertionError("loaded eagerly")),
+            self.assertRaisesRegex(ValueError, r"layers\.1\.attn\.wq_a\.scale.*deepseek_dequantize\.py"),
+        ):
+          _run_main(tmpdir, f"mixed_scale_dt_{label}", **kwargs)
+        self.assertEqual(last_info_calls, [0])
+
+      unpaired_fp8 = {"layers.0.attn.wq_a.weight": ("F8_E4M3", w_arr)}
+      for dt in ("bfloat16", "float32"):
+        with self.subTest(unpaired_fp8_dt=dt), self.assertRaisesRegex(ValueError, "unpaired float8_e4m3fn"):
+          _run_main(tmpdir, f"unpaired_fp8_{dt}", unpaired_fp8, save_dtype=dt)
+      mtp_unpaired = {"mtp.0.e_proj.weight": ("F8_E4M3", w_arr), "mtp.0.h_proj.weight": ("F8_E4M3", w_arr)}
+      with self.assertRaisesRegex(ValueError, "unpaired float8_e4m3fn"):
+        _run_main(tmpdir, "mtp_unpaired", mtp_unpaired, hf_source=("mtp.0.e_proj.weight", "mtp.0.h_proj.weight"))
+
+      unpaired_e5m2 = {"layers.0.attn.wq_a.weight": ("F8_E5M2", np.ones((4, 4), dtype=ml_dtypes.float8_e5m2))}
+      unpaired_e8m0 = {"layers.0.attn.wq_a.weight": ("F8_E8M0", np.ones((4, 4), dtype=ml_dtypes.float8_e8m0fnu))}
+      unpaired_i8 = {"layers.0.attn.wq_a.weight": ("I8", np.ones((4, 4), dtype=np.int8))}
+      unpaired_u8 = {"layers.0.attn.wq_a.weight": ("U8", np.ones((4, 4), dtype=np.uint8))}
+      unmapped = {"layers.0.attn.wq_a.weight": ("C64", np.ones((4, 4), dtype=np.complex64))}
+      for label, raw_tensors, save_dtype, pattern in (
+          ("e5m2_bf16", unpaired_e5m2, "bfloat16", "unpaired float8_e5m2"),
+          ("e8m0_bf16", unpaired_e8m0, "bfloat16", "unpaired float8_e8m0fnu"),
+          ("i8_bf16", unpaired_i8, "bfloat16", "unpaired int8"),
+          ("u8_bf16", unpaired_u8, "bfloat16", "unpaired uint8"),
+          ("e5m2_fp8", unpaired_e5m2, "float8_e4m3fn", "unpaired float8_e5m2"),
+          ("i8_fp8", unpaired_i8, "float8_e4m3fn", "unpaired int8"),
+          ("unmapped_c64", unmapped, "bfloat16", "unsupported unmapped tensor dtype 'C64'"),
+      ):
+        with self.subTest(unpaired=label), self.assertRaisesRegex(ValueError, pattern):
+          _run_main(tmpdir, f"unpaired_{label}", raw_tensors, save_dtype=save_dtype)
+
+      # Unpaired F8_E4M3 is allowed when saving to float8_e4m3fn; Tid2EidVar- int8/uint8 upcast to float32 while
+      # FP8 Tid2EidVar- tensors and eager PyTorch FNUZ FP8 tensors are rejected.
+      seen_fp8_ok = _run_main(tmpdir, "fp8_ok", unpaired_fp8, save_dtype="float8_e4m3fn")
+      self.assertEqual(seen_fp8_ok["saved"].dtype, ml_dtypes.float8_e4m3fn)
+      tid_key = "Tid2EidVar-decoder-layers_0-tid2eid"
+      seen_tid_i8 = _run_main(tmpdir, "tid_i8", unpaired_i8, mt_key=tid_key)
+      self.assertEqual(seen_tid_i8["saved"].dtype, np.float32)
+      np.testing.assert_array_equal(seen_tid_i8["saved"], np.ones((4, 4), dtype=np.float32))
+      tid_u8_tensors = {"layers.0.attn.wq_a.weight": ("U8", np.full((4, 4), 255, dtype=np.uint8))}
+      for tid_save_dt in ("bfloat16", "float8_e4m3fn"):
+        seen_tid_u8 = _run_main(tmpdir, f"tid_u8_{tid_save_dt}", tid_u8_tensors, mt_key=tid_key, save_dtype=tid_save_dt)
+        self.assertEqual(seen_tid_u8["saved"].dtype, np.float32)
+        np.testing.assert_array_equal(seen_tid_u8["saved"], np.full((4, 4), 255.0, dtype=np.float32))
+      tid_i64_tensors = {"layers.0.attn.wq_a.weight": ("I64", np.full((4, 4), 383, dtype=np.int64))}
+      seen_tid_i64 = _run_main(tmpdir, "tid_i64_fp8", tid_i64_tensors, mt_key=tid_key, save_dtype="float8_e4m3fn")
+      self.assertEqual(seen_tid_i64["saved"].dtype, np.float32)
+      np.testing.assert_array_equal(seen_tid_i64["saved"], np.full((4, 4), 383.0, dtype=np.float32))
+      for label, raw_tensors, save_dtype, pattern in (
+          ("e4m3_bf16", unpaired_fp8, "bfloat16", "unpaired float8_e4m3fn"),
+          ("e4m3_fp8", unpaired_fp8, "float8_e4m3fn", "unpaired float8_e4m3fn"),
+          ("e5m2_bf16", unpaired_e5m2, "bfloat16", "unpaired float8_e5m2"),
+          ("e8m0_bf16", unpaired_e8m0, "bfloat16", "unpaired float8_e8m0fnu"),
+      ):
+        with self.subTest(tid_fp8=label), self.assertRaisesRegex(ValueError, pattern):
+          _run_main(tmpdir, f"tid_bad_{label}", raw_tensors, mt_key=tid_key, save_dtype=save_dtype)
+
+      if torch is not None:
+        t_bf16 = torch.ones((2, 2), dtype=torch.bfloat16)
+        self.assertEqual(_convert_tensor_to_numpy(t_bf16, "float32", is_ds41=True).dtype, np.float32)
+        for dt_name in ("float8_e4m3fnuz", "float8_e5m2fnuz"):
+          if hasattr(torch, dt_name):
+            t_fnuz = torch.ones((4, 4), dtype=torch.float32).to(getattr(torch, dt_name))
+            with (
+                self.subTest(eager_fnuz=dt_name),
+                mock.patch.object(
+                    to_maxtext, "load_hf_dict_from_safetensors", return_value={"layers.0.attn.wq_a.weight": t_fnuz}
+                ),
+                self.assertRaisesRegex(ValueError, f"(unpaired|unsupported unmapped).*{dt_name}"),
+            ):
+              _run_main(
+                  tmpdir,
+                  f"eager_{dt_name}",
+                  {"layers.0.attn.wq_a.weight": ("F32", np.ones((4, 4), dtype=np.float32))},
+                  lazy_load_tensors=False,
+                  force_torch_none=False,
+              )
+
+      with self.assertRaisesRegex(ValueError, "Merging LoRA into a quantized DeepSeek-V4"):
+        _run_main(tmpdir, "merge", q_tensors, merge_mode=True)
+      # pylint: disable=protected-access
+      disallow_spec = dataclasses.replace(
+          to_maxtext._DS4_BLOCK_DEQUANT_SPEC, disallow_paired_error=to_maxtext._DS4_MERGE_ERROR
+      )
+      disallow_getter = to_maxtext._block_dequantizing_getter(
+          mock.Mock(side_effect=AssertionError("fetched paired weight")),
+          lambda k: k == "w.scale",
+          "bfloat16",
+          lambda _k: np.dtype(ml_dtypes.float8_e4m3fn),
+          disallow_spec,
+      )
+      with self.assertRaisesRegex(ValueError, "Merging LoRA into a quantized DeepSeek-V4"):
+        disallow_getter("w.weight")
+      # pylint: enable=protected-access
+
+    # Real DeepSeek-V4 mapping stays unpaired (no include_block_scales) and standalone LoRA adapter works scanned.
+    self.assertEqual(
+        to_maxtext.PARAM_MAPPING["deepseek4-284b"](mini_hf_dict, mini_cfg, scan_layers=False)[default_mt_key],
+        "layers.0.attn.wq_a.weight",
+    )
+    lora_weights = {
+        "layers.0.attn.wq_a.lora_A.weight": np.ones((4, 16), dtype=np.float32),
+        "layers.3.attn.wq_a.lora_A.weight": np.ones((4, 16), dtype=np.float32),
+    }
+    with mock.patch.dict(
+        to_maxtext.HF_MODEL_CONFIGS,
+        {"deepseek4-284b": types.SimpleNamespace(to_dict=lambda: dict(mini_hf_dict))},
+    ):
+      adapter_tree = to_maxtext.convert_lora_to_maxtext_adapter(mini_cfg, lora_weights, save_dtype="bfloat16")
+    unrolled = adapter_tree["decoder"]["layers_0"]["self_attention"]["wq_a"]["kernel_lora_a"]["value"]
+    scanned = adapter_tree["decoder"]["scanned_blocks"]["layers_0"]["self_attention"]["wq_a"]["kernel_lora_a"]["value"]
+    self.assertEqual((unrolled.shape, unrolled.dtype), ((16, 4), ml_dtypes.bfloat16))
+    self.assertEqual((scanned.shape, scanned.dtype), ((16, 1, 4), ml_dtypes.bfloat16))
 
 
 if __name__ == "__main__":

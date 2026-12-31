@@ -72,7 +72,13 @@ import jax.numpy as jnp
 from maxtext.common.common_types import variable_collection_name
 from maxtext.configs import pyconfig
 from maxtext.configs.types import DType
-from maxtext.checkpoint_conversion.utils.dequantize import FP8_SCALE_INV_DTYPES, dequantize_fp8_scale_inv
+from maxtext.checkpoint_conversion.utils.dequantize import (
+    DS4_BLOCK_SCALE_DTYPES,
+    DS4_BLOCK_WEIGHT_DTYPES,
+    FP8_SCALE_INV_DTYPES,
+    dequantize_deepseek_v4_block_scaled,
+    dequantize_fp8_scale_inv,
+)
 from maxtext.checkpoint_conversion.utils.hf_model_configs import HF_MODEL_CONFIGS
 from maxtext.checkpoint_conversion.utils.param_mapping import HOOK_FNS, PARAM_MAPPING
 from maxtext.checkpoint_conversion.utils.tensor_handling import apply_hook_fns, nesting_depth, single_stack_axis, slice_shape, stacked_axes
@@ -241,11 +247,20 @@ class _BlockDequantSpec:
   dequant_desc: str
   weight_fetch_dtype: str | None = None
   scale_fetch_dtype: str | None = None
+  allow_unpaired_fp8_target: bool = False
+  disallow_paired_error: str | None = None
 
 
 def _fp8_scale_inv_scale_key(key: str) -> str | None:
   return f"{key}_scale_inv" if key.endswith(".weight") else None
 
+
+def _ds4_block_scale_key(key: str) -> str | None:
+  return f"{key[: -len('weight')]}scale" if key.endswith(".weight") else None
+
+
+_DS4_BLOCK_SCALED_SAVE_DTYPES = ("bfloat16", "float32", DType.BFLOAT16, DType.FLOAT32)
+_DS4_UNPAIRED_PRESERVED_DTYPES = (np.dtype(np.int8), np.dtype(np.uint8), *_FP8_NP_DTYPES)
 
 _FP8_SCALE_INV_DEQUANT_SPEC = _BlockDequantSpec(
     scale_key_fn=_fp8_scale_inv_scale_key,
@@ -259,6 +274,127 @@ _FP8_SCALE_INV_DEQUANT_SPEC = _BlockDequantSpec(
     weight_fetch_dtype="float8_e4m3fn",
     scale_fetch_dtype="float32",
 )
+_DS4_BLOCK_DEQUANT_SPEC = _BlockDequantSpec(
+    scale_key_fn=_ds4_block_scale_key,
+    dequantize_fn=lambda weight, scale: dequantize_deepseek_v4_block_scaled((weight, scale)),
+    allowed_weight_dtypes=DS4_BLOCK_WEIGHT_DTYPES,
+    allowed_scale_dtypes=DS4_BLOCK_SCALE_DTYPES,
+    unpaired_dtypes=_DS4_UNPAIRED_PRESERVED_DTYPES,
+    weight_dtype_desc="float8_e4m3fn or int8",
+    scale_dtype_desc=(
+        "uint8 or float8_e8m0fnu (dequantize float32 '*.scale' checkpoints with deepseek_dequantize.py first)"
+    ),
+    dequant_desc="block-scaled DeepSeek-V4 (weight, scale)",
+    allow_unpaired_fp8_target=True,
+)
+
+
+def _is_tid2eid_key(mt_key: Any) -> bool:
+  """Whether a MaxText parameter key (or sequence of keys) belongs to the `Tid2EidVar` collection."""
+  if isinstance(mt_key, str):
+    return mt_key.startswith("Tid2EidVar-")
+  return (
+      isinstance(mt_key, Sequence)
+      and bool(mt_key)
+      and all(isinstance(k, str) and k.startswith("Tid2EidVar-") for k in mt_key)
+  )
+
+
+_DS4_MERGE_ERROR = "Merging LoRA into a quantized DeepSeek-V4 checkpoint is not supported; dequantize first."
+_DS4_SCALE_INV_ERROR = "DeepSeek-V4 `*_scale_inv` FP8 checkpoints must be dequantized with deepseek_dequantize.py first."
+
+
+def _validate_ds4_scales(
+    keys: Iterable[Any],
+    save_dtype: Any,
+    is_merge_mode: bool,
+    *,
+    get_raw_dtype: Callable[[str], np.dtype | str | None] | None = None,
+    check_all_scale_dtypes: bool = False,
+) -> None:
+  """Rejects incompatible DeepSeek-V4 scale layouts, target dtypes, and LoRA merge combinations."""
+  has_block_scales = False
+  scale_keys_to_check: list[str] = []
+  for key in keys:
+    if not isinstance(key, str):
+      continue
+    if key.endswith("_scale_inv"):
+      raise ValueError(_DS4_SCALE_INV_ERROR)
+    if key.endswith(".scale"):
+      has_block_scales = True
+      if get_raw_dtype is not None:
+        scale_keys_to_check.append(key)
+  if not has_block_scales:
+    return
+  if save_dtype not in _DS4_BLOCK_SCALED_SAVE_DTYPES:
+    raise ValueError(
+        f"Converting a block-scaled DeepSeek-V4 checkpoint with save_dtype={save_dtype!r} is not supported; "
+        "use save_dtype='bfloat16' or 'float32'."
+    )
+  if is_merge_mode:
+    raise ValueError(_DS4_MERGE_ERROR)
+  if get_raw_dtype is not None:
+    for scale_key in scale_keys_to_check:
+      scale_dtype = get_raw_dtype(scale_key)
+      if scale_dtype is None:
+        continue
+      if scale_dtype not in DS4_BLOCK_SCALE_DTYPES:
+        raise ValueError(f"{scale_key}: expected {_DS4_BLOCK_DEQUANT_SPEC.scale_dtype_desc}, got {scale_dtype}.")
+      if not check_all_scale_dtypes:
+        break
+
+
+def _validate_eager_ds4_checkpoint(
+    model_id: str, save_dtype: Any, is_merge_mode: bool, *, token: Any = None, revision: str | None = None
+) -> None:
+  """Validates DeepSeek-V4 scale layout and local scale dtypes before eager SafeTensors loading."""
+  index_name = "model.safetensors.index.json"
+  if os.path.isdir(model_id):
+    if os.path.lexists(os.path.join(model_id, index_name)):
+      real_index = validate_local_shard_path(index_name, model_id)
+      weight_map = read_safetensors_index_weight_map(real_index, index_name, follow_symlinks=False)
+      _validate_ds4_scales(weight_map, save_dtype, is_merge_mode)
+      all_scale_keys = {k for k in weight_map if isinstance(k, str) and k.endswith(".scale")}
+      if not all_scale_keys:
+        return
+      unique_shards = sorted(
+          {validate_local_shard_path(weight_map[k], model_id, require_safetensors=True) for k in all_scale_keys}
+      )
+      seen_inodes: set[tuple[int, int]] = set()
+      for real_shard in unique_shards:
+        specs, file_id = read_safetensors_header_specs(
+            real_shard,
+            follow_symlinks=False,
+            lookup_cached=lambda fid: _SKIP_SHARD if (fid[0], fid[1]) in seen_inodes else None,
+            allowed_keys=all_scale_keys,
+        )
+        if specs is _SKIP_SHARD:
+          continue
+        seen_inodes.add((file_id[0], file_id[1]))
+        for key, (_, scale_dtype) in specs.items():
+          if scale_dtype not in DS4_BLOCK_SCALE_DTYPES:
+            raise ValueError(f"{key}: expected {_DS4_BLOCK_DEQUANT_SPEC.scale_dtype_desc}, got {scale_dtype}.")
+      return
+    has_block_scales = False
+    first_invalid: tuple[str, np.dtype | str] | None = None
+    for key, (_, dt) in _iter_local_safetensors_specs(model_id):
+      if key.endswith("_scale_inv"):
+        raise ValueError(_DS4_SCALE_INV_ERROR)
+      if key.endswith(".scale"):
+        has_block_scales = True
+        if first_invalid is None and dt not in DS4_BLOCK_SCALE_DTYPES:
+          first_invalid = (key, dt)
+    if has_block_scales:
+      _validate_ds4_scales((".scale",), save_dtype, is_merge_mode)
+      if first_invalid is not None:
+        key, scale_dtype = first_invalid
+        raise ValueError(f"{key}: expected {_DS4_BLOCK_DEQUANT_SPEC.scale_dtype_desc}, got {scale_dtype}.")
+    return
+  try:
+    index_path = hf_hub_download(repo_id=model_id, filename=index_name, token=token, revision=revision)
+  except (OSError, EntryNotFoundError):
+    return
+  _validate_ds4_scales(read_safetensors_index_weight_map(index_path, index_name), save_dtype, is_merge_mode)
 
 
 def _array_np_dtype(tensor: Any) -> np.dtype | str | None:
@@ -309,8 +445,8 @@ def _check_fp8_scale_inv_target_dtype(save_dtype: Any, keys_fn: Callable[[], Ite
       raise
 
 
-def _iter_local_safetensors_keys(model_id: str) -> Iterable[str]:
-  """Yields tensor keys from validated local unindexed shards, skipping duplicate inodes."""
+def _iter_local_safetensors_specs(model_id: str):
+  """Yields `(key, (shape, dtype))` from validated local unindexed shards, skipping duplicate inodes."""
   seen_inodes: set[tuple[int, int]] = set()
   for ckpt_path in sorted(pathlib.Path(model_id).rglob("[!.]*.safetensors")):
     rel_path = os.path.relpath(ckpt_path, model_id).replace(os.sep, "/")
@@ -323,7 +459,12 @@ def _iter_local_safetensors_keys(model_id: str) -> Iterable[str]:
     if specs is _SKIP_SHARD:
       continue
     seen_inodes.add((file_id[0], file_id[1]))
-    yield from specs
+    yield from specs.items()
+
+
+def _iter_local_safetensors_keys(model_id: str) -> Iterable[str]:
+  """Yields tensor keys from validated local unindexed shards, skipping duplicate inodes."""
+  return (key for key, _ in _iter_local_safetensors_specs(model_id))
 
 
 def _read_eager_checkpoint_keys(model_id: str, *, token: Any = None, revision: str | None = None) -> Iterable[str] | None:
@@ -357,10 +498,27 @@ def _block_dequantizing_getter(
       if isinstance(src_dtype, str):
         raise ValueError(f"{key}: unsupported unmapped tensor dtype {src_dtype!r}.")
       if src_dtype in spec.unpaired_dtypes:
+        eff_target = dtype if dtype is not None else save_dtype
+        if (
+            spec.allow_unpaired_fp8_target
+            and src_dtype == np.dtype(ml_dtypes.float8_e4m3fn)
+            and eff_target in ("float8_e4m3fn", DType.FLOAT8_E4M3FN)
+        ):
+          out = tensor_getter(key) if dtype is None else tensor_getter(key, dtype=dtype)
+          out_dtype = _array_np_dtype(out)
+          if out_dtype != np.dtype(ml_dtypes.float8_e4m3fn):
+            raise ValueError(f"{key}: expected float8_e4m3fn tensor, got {out_dtype}.")
+          return out
         if scale_key is None:
           raise ValueError(f"{key}: unsupported unpaired non-'.weight' {src_dtype} tensor.")
         raise ValueError(f"{key}: unpaired {src_dtype} tensor is missing sibling {scale_key}.")
-      return tensor_getter(key) if dtype is None else tensor_getter(key, dtype=dtype)
+      out = tensor_getter(key) if dtype is None else tensor_getter(key, dtype=dtype)
+      out_dtype = _array_np_dtype(out)
+      if out is not None and (isinstance(out_dtype, str) or out_dtype in spec.unpaired_dtypes):
+        raise ValueError(f"{key}: unsupported unpaired {out_dtype} tensor.")
+      return out
+    if spec.disallow_paired_error is not None:
+      raise ValueError(spec.disallow_paired_error)
     target_dtype = _normalize_dequant_target_dtype(
         dtype if dtype is not None else save_dtype, key, desc=spec.dequant_desc
     )
@@ -1458,13 +1616,17 @@ def main(
     hf_state_dict_numpy = None
     hf_loader = None
 
+    is_ds4 = config.model_name.startswith("deepseek4-")
     is_ds41 = config.model_name.startswith("deepseek4.1")
+    preserve_block_scaled = is_ds4 or is_ds41
     is_fp8_scale_inv_model = config.model_name in _FP8_SCALE_INV_DEQUANT_MODELS
 
     # Define the appropriate tensor getter based on mode
     if lazy_load_tensors:
       max_logging.log(f"Lazy loading ENABLED. Initializing LazyHFLoader for: {model_id}...")
-      hf_loader = LazyHFLoader(model_id, hf_token, revision=revision, save_dtype=save_dtype, is_ds41=is_ds41)
+      hf_loader = LazyHFLoader(
+          model_id, hf_token, revision=revision, save_dtype=save_dtype, is_ds41=preserve_block_scaled
+      )
       if is_fp8_scale_inv_model:
         _check_fp8_scale_inv_target_dtype(save_dtype, lambda: _loader_keys(hf_loader), config.model_name)
 
@@ -1505,7 +1667,9 @@ def main(
               lambda: _read_eager_checkpoint_keys(model_id, token=hf_token, revision=revision) or (),
               config.model_name,
           )
-        st_framework = "pt" if torch is not None else ("flax" if is_ds41 else "np")
+        if is_ds4:
+          _validate_eager_ds4_checkpoint(model_id, save_dtype, is_merge_mode, token=hf_token, revision=revision)
+        st_framework = "pt" if torch is not None else ("flax" if preserve_block_scaled else "np")
         max_logging.log(f"Eager load with Safetensors backend, safe_open with {st_framework} framework")
         # For safe_open, loaded dtype is the same as original safetensor
         # e.g., https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite/blob/main/model.safetensors.index.json
@@ -1544,7 +1708,9 @@ def main(
           raise _MissingTensorError(f"HuggingFace key {key} not found in state_dict.")
 
         v = hf_state_dict_numpy[resolved_key]
-        return _convert_tensor_to_numpy(v, dtype or save_dtype, is_ds41=is_ds41, cast_numpy_bfloat16=cast_numpy_bf16)
+        return _convert_tensor_to_numpy(
+            v, dtype or save_dtype, is_ds41=preserve_block_scaled, cast_numpy_bfloat16=cast_numpy_bf16
+        )
 
       tensor_getter = _eager_getter
 
@@ -1571,8 +1737,65 @@ def main(
 
       tensor_getter = _index_share_tensor_getter
 
+    ds4_accessors = None
+    if is_ds4:
+      ds4_accessors = _make_key_metadata_accessors(hf_loader, hf_state_dict_numpy)
+      if hf_state_dict_numpy is not None:
+        _validate_ds4_scales(
+            hf_state_dict_numpy,
+            save_dtype,
+            is_merge_mode,
+            get_raw_dtype=ds4_accessors[1],
+            check_all_scale_dtypes=True,
+        )
+      elif None in hf_loader.shard_map:
+        single_specs = hf_loader.tensor_specs()
+        _validate_ds4_scales(
+            single_specs,
+            save_dtype,
+            is_merge_mode,
+            get_raw_dtype=lambda k: single_specs[k][1],
+            check_all_scale_dtypes=True,
+        )
+      else:
+        _validate_ds4_scales(
+            hf_loader.shard_map,
+            save_dtype,
+            is_merge_mode,
+            get_raw_dtype=ds4_accessors[1] if hf_loader.is_local else None,
+        )
     if is_merge_mode:
       tensor_getter = _setup_merge_mode_getter(tensor_getter, config, hf_lora_adapter_path, revision)
+    ds4_tid2eid_getter = None
+    if is_ds4:
+      has_key, get_raw_dtype = ds4_accessors
+      ds4_spec = dataclasses.replace(
+          _DS4_BLOCK_DEQUANT_SPEC,
+          disallow_paired_error=_DS4_MERGE_ERROR if is_merge_mode else None,
+      )
+      ds4_tid2eid_spec = dataclasses.replace(
+          ds4_spec,
+          unpaired_dtypes=_FP8_NP_DTYPES,
+          allow_unpaired_fp8_target=False,
+      )
+      wrapped_tid2eid_getter = _block_dequantizing_getter(
+          tensor_getter, has_key, save_dtype, get_raw_dtype, ds4_tid2eid_spec
+      )
+
+      def _ds4_tid2eid_getter(key, dtype=None):
+        arr = wrapped_tid2eid_getter(key) if dtype is None else wrapped_tid2eid_getter(key, dtype=dtype)
+        eff_dtype = dtype if dtype is not None else save_dtype
+        if np.issubdtype(arr.dtype, np.integer) and eff_dtype in (
+            "float32",
+            DType.FLOAT32,
+            "float8_e4m3fn",
+            DType.FLOAT8_E4M3FN,
+        ):
+          return arr.astype(np.float32)
+        return arr
+
+      ds4_tid2eid_getter = _ds4_tid2eid_getter
+      tensor_getter = _block_dequantizing_getter(tensor_getter, has_key, save_dtype, get_raw_dtype, ds4_spec)
 
     # Get parameter mappings and hooks
     model_key = config.model_name
@@ -1635,7 +1858,12 @@ def main(
       # Step 2: Determine the loading function for hf key
       # based on hf_key form (unscanned, scanned, unscanned with expert stacking, or scanned with expert stacking)
       param_save_dtype = _param_save_dtype(mt_param_key_or_keys, save_dtype, model_key)
-      getter = tensor_getter if param_save_dtype == save_dtype else partial(tensor_getter, dtype=param_save_dtype)
+      active_getter = (
+          ds4_tid2eid_getter
+          if ds4_tid2eid_getter is not None and _is_tid2eid_key(mt_param_key_or_keys)
+          else tensor_getter
+      )
+      getter = active_getter if param_save_dtype == save_dtype else partial(active_getter, dtype=param_save_dtype)
       load_fn = _get_hf_loading_function(
           hf_source_keys_or_key,
           getter,

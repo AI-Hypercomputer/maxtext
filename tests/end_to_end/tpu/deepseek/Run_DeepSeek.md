@@ -51,7 +51,7 @@ Download the Hugging Face weights to your local environment:
 * For V4.1-Flash: [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) (skip steps 2–3 below and see [DeepSeek-V4.1-Flash](#deepseek-v41-flash-749b))
 
 #### 2. Dequantize Weights (if in FP8/FP4)
-If downloading the quantized weights, convert them from FP8/FP4 to BF16 using [deepseek_dequantize.py](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/checkpoint_conversion/standalone_scripts/deepseek_dequantize.py) on CPU:  
+For DeepSeek-V3.2, DeepSeek-V4 `*_scale_inv` or `float32` `*.scale` checkpoints (such as `DeepSeek-V4-Flash-Base`), or `safetensors_dynamic` loading, convert quantized weights from FP8/FP4 to BF16 using [deepseek_dequantize.py](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/checkpoint_conversion/standalone_scripts/deepseek_dequantize.py) on CPU (`to_maxtext.py` now dequantizes DeepSeek-V4 `uint8`/`F8_E8M0` `*.scale` block-scaled FP8/FP4 checkpoints directly to `bfloat16` or `float32`):
 
 ```bash
 python3 -m maxtext.checkpoint_conversion.standalone_scripts.deepseek_dequantize \
@@ -595,7 +595,7 @@ DeepSeek V4.1-Flash (`model_name=deepseek4.1-flash`, [`deepseek4.1-flash.yml`](h
 
 ### Checkpoint loading and conversion
 
-Unlike DeepSeek-V3 and V4, V4.1-Flash does not need the standalone `deepseek_dequantize.py` script; both streaming SafeTensors loading and `to_maxtext.py` dequantize the release FP8/FP4 block-scaled weights directly.
+Unlike DeepSeek-V3, V4.1-Flash does not need the standalone `deepseek_dequantize.py` script; both streaming SafeTensors loading and `to_maxtext.py` dequantize the release FP8/FP4 block-scaled weights directly (DeepSeek-V4 also supports direct `to_maxtext.py` dequantization for `uint8`/`F8_E8M0` `*.scale` block-scaled FP8/FP4 checkpoints, while `*_scale_inv` checkpoints, `float32` `*.scale` checkpoints such as `DeepSeek-V4-Flash-Base`, and `safetensors_dynamic` still require `deepseek_dequantize.py`).
 
 * **Streaming SafeTensors (recommended for TPU startup):** Pass `source_checkpoint_layout=safetensors_dynamic safetensors_dynamic_streaming=true load_parameters_path=${HF_CKPT_PATH}` directly to training or evaluation scripts (see [`v4.1-flash/2_test_deepseek41_mm.sh`](v4.1-flash/2_test_deepseek41_mm.sh)). `safetensors_dynamic_streaming=true` is required for release checkpoints with `F8_E8M0` block scales: it streams weights a few layers at a time to keep host and HBM memory bounded and avoids an Orbax metadata error on `F8_E8M0` tensors.
 * **Offline CPU conversion:** `src/maxtext/checkpoint_conversion/to_maxtext.py` dequantizes FP8 `32x32` linear weights, FP4 `1x32` expert weights, and FP8 `1x32` Engram table weights directly to BF16 (`--save_dtype=bfloat16`). Because lazy tensor loading is not supported for multimodal checkpoints, pass `--lazy_load_tensors=False` when `use_multimodal=true`:
