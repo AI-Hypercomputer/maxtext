@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798678149011,
+  "lastUpdate": 1798692422018,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -102103,6 +102103,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.113155,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Thomas Tang",
+            "username": "zhengtang-google",
+            "email": "zhengtang@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "c99eedcfb2516978937d3ec4eae69d484b024477",
+          "message": "Support block-scaled FP8 and FP4 DeepSeek-V4 checkpoints in to_maxtext.\n\nDeepSeek-V4 Hugging Face conversion in `to_maxtext` previously ignored sibling `.scale` tensors on block-quantized FP8 and FP4 checkpoints and cast raw quantized tensors directly to the save dtype.\n\n`dequantize_deepseek_v4_block_scaled` is added to `checkpoint_conversion/utils/dequantize.py` alongside `dequantize_block_scaled` and `_FP4_E2M1_VALUES`, which move out of `param_mapping.py` with re-exports kept there for existing DeepSeek-V4.1 callers so `dequantize.py` does not depend on `param_mapping.py`. Because DeepSeek-V4 checkpoints can store UE8M0 exponents as raw `uint8` (`2**(s - 127)`, `0xFF` -> `NaN`), `dequantize_deepseek_v4_block_scaled` validates matching 2D NumPy or JAX arrays, `float8_e4m3fn`/`int8` weights, `uint8`/`float8_e8m0fnu` scales, and exact shape divisibility before bitcasting `uint8` scales to `float8_e8m0fnu` and delegating to `dequantize_block_scaled`, keeping DeepSeek-V4.1 numeric `uint8` handling unchanged. `dequantize_block_scaled` validates 2D rank, empty-axis alignment, and scale-shape bounds upfront, shares bounded-tile in-place scaling on non-divisible CPU inputs, and requires row-split device scales to match the weight's row mesh axis with unsharded trailing dimensions. `DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING`, `DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN`, and `reshape_mtp_projection` stay untouched, so `safetensors_dynamic`, `to_huggingface`, and standalone LoRA adapter conversion remain unpaired.\n\nIn `to_maxtext`, `deepseek4-` models opt into raw 1-byte dtype preservation on the existing `is_ds41` path (`int8`, `uint8`, `float8_e4m3fn`, `float8_e8m0fnu`) without changing `_convert_tensor_to_numpy` for other dtypes, and reuse `_block_dequantizing_getter` to dequantize `*.weight` tensors that have a sibling `*.scale` (including each tensor of MTP `(e_proj.weight, h_proj.weight)` tuples before `reshape_mtp_projection`). Before eager `safetensors` loading and again before model info, DeepSeek-V4 checkpoints are validated via a single local/remote branch: `*_scale_inv` layouts (including mixed `.scale` and `*_scale_inv`) and unsupported `*.scale` dtypes (such as `float32`) are rejected with a pointer to `deepseek_dequantize.py`, checking all `*.scale` dtypes when metadata is available in memory or via local eager headers (deduplicating local shards by inode). When `.scale` keys exist, `save_dtype` outside `bfloat16`/`float32` and LoRA merge mode are rejected both upfront and per paired fetch. Mismatched paired weight or scale dtypes, unrecognized raw dtype codes, and unpaired preserved 1-byte or FP8 tensors (reusing `_FP8_NP_DTYPES`, including FNUZ variants) raise `ValueError`; `Tid2EidVar-` entries use a variant wrapper that still rejects FP8 and unmapped dtypes while upcasting integer routing tables to `float32` for `float32` and `float8_e4m3fn` saves, and unpaired `float8_e4m3fn` is otherwise allowed only when the parameter save dtype is `float8_e4m3fn`.\n\n`Run_DeepSeek.md` is updated to note that `to_maxtext.py` dequantizes DeepSeek-V4 `uint8`/`F8_E8M0` `*.scale` block-scaled FP8 and FP4 checkpoints directly to `bfloat16` or `float32`, while `*_scale_inv` checkpoints, `float32` `*.scale` checkpoints (such as `DeepSeek-V4-Flash-Base`), and `safetensors_dynamic` still require `deepseek_dequantize.py`.\n\nPiperOrigin-RevId: 1055582565",
+          "timestamp": "2026-12-31T02:55:12Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/c99eedcfb2516978937d3ec4eae69d484b024477"
+        },
+        "date": 1798692420764,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 230.51299999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 267.22599999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1702.1970000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 148.0339999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 304.70199999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 200,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2242.7560000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 754,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1496.24,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 428.45000000000016,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 200,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2360.272000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 803,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.195724,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.2040574779966846,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.132309,
             "unit": "sec"
           }
         ]
