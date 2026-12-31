@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798663531660,
+  "lastUpdate": 1798678149011,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -101976,6 +101976,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.133004,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Thomas Tang",
+            "username": "zhengtang-google",
+            "email": "zhengtang@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "34c757ec7435fde9b9ad222d36fc1658de358329",
+          "message": "Dequantize GLM-5 FP8 weight_scale_inv blocks in to_maxtext.\n\nGLM-5.1 and GLM-5.2 FP8 Hugging Face checkpoints store quantized `*.weight` tensors in `float8_e4m3fn` alongside floating-point `*.weight_scale_inv` tensors over 128 x 128 blocks, which `to_maxtext` previously ignored when converting directly from those repositories.\n\n`dequantize_fp8_scale_inv` is placed in a standalone `checkpoint_conversion/utils/dequantize.py` module rather than `param_mapping.py` (which is being retired) and avoids any reverse dependency on `m3/models/glm5_3_flash`. It validates `float8_e4m3fn` weights, floating-point scales (`float16`, `bfloat16`, `float32`, or `float64`), `ndim >= 2`, positive integer `block_size`, and leading plus blocked scale dimensions. Zero-size inputs return an empty `float32` array immediately; shapes divisible by `block_size` reshape and multiply in place, while partial trailing blocks multiply in place over bounded tiles so full expanded scale arrays and padded rows or columns are never materialized.\n\nFor `glm5.1-744b` and `glm5.2-744b`, `to_maxtext` wraps `tensor_getter` with a shared `_block_dequantizing_getter` (configured by `_BlockDequantSpec`) to dequantize `*.weight` tensors with a sibling `*.weight_scale_inv`, leaving non-FP8 tensors without sibling scales unchanged. Unsupported target dtypes (anything outside `float32` and `bfloat16`) are rejected per key and upfront before model info or eager `safetensors` loading via a shared `_read_eager_checkpoint_keys` helper that inspects a local index (`follow_symlinks=False`), lazily scans validated local unindexed shard headers while skipping duplicate inodes, or fetches a remote `model.safetensors.index.json` (keeping a post-load, pre-save check when no remote index exists or another eager backend is used). Raw dtype lookups follow `resolve_scale_key` to match the underlying tensor getters; absent keys return `None`, unrecognized raw dtype codes return strings and raise `ValueError`, and unpaired FP8/E8M0 tensors (including non-`.weight` keys) or mismatched paired weight/scale dtypes raise `ValueError`.\n\nShared SafeTensors header helpers in `checkpoint_conversion/utils/utils.py` (`read_safetensors_header_specs` and `safetensors_raw_fallback_dtypes`) read bounded header metadata through `_open_regular_file_rb` without `mmap`, reject malformed or oversized dtype codes with truncated error representations, and let `load_hf_dict_from_safetensors` parse a shard's header at most once when falling back to direct reads. `LazyHFLoader` adds a lock-synchronized `tensor_specs(keys=None)` method backed by a bounded entry-and-byte LRU cache keyed by file identity `(dev, ino, size, mtime_ns, ctime_ns)` with canonicalized indexed keys, grouping indexed requests by validated shard name (without caching local shard paths). It raises `_MissingTensorError(ValueError)` so shared-indexer fallback does not catch dequantization validation errors, uses the direct-read fallback for `\"np\"` and `\"flax\"` FP8/E8M0 dtypes and whenever `is_ds41` is set or `torch` is unavailable, and casts non-bfloat16 floating NumPy arrays (including `ml_dtypes` floats) to `bfloat16` via an opt-in `cast_numpy_bfloat16` flag when `save_dtype` is `bfloat16` while keeping the default `is_ds41=False` NumPy passthrough unchanged.\n\nPiperOrigin-RevId: 1055512384",
+          "timestamp": "2026-12-30T23:58:52Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/34c757ec7435fde9b9ad222d36fc1658de358329"
+        },
+        "date": 1798678147389,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 231.1689999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 278.40699999999975,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1695.297,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 162.54299999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 307.401,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 200,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2250.7969999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 754,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1494.205,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 432.63400000000007,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 200,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2368.5109999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 803,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.196094,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.20386217045597732,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.113155,
             "unit": "sec"
           }
         ]
