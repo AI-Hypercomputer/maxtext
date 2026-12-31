@@ -732,7 +732,8 @@ def load_state_if_possible(
     load_parameters_from_path: if there is no checkpoint in the checkpoint
       manager, load parameters from a parameter only checkpoint at this path.
     load_full_state_from_path: if there is no checkpoint in the checkpoint
-      manager, load full state from a full state checkpoint at this path.
+      manager, load full state from a full state checkpoint at this path, and
+      the position of a Grain data iterator if it was saved beside the state.
     abstract_unboxed_pre_state: an unboxed, abstract TrainState that Orbax
       matches type against.
     enable_single_replica_ckpt_restoring: bool flag for restoring checkpoint
@@ -882,6 +883,37 @@ def load_state_if_possible(
         enable_single_replica_ckpt_restoring=bool(enable_single_replica_ckpt_restoring),
         maxtext_config=maxtext_config,
     )
+    if (
+        dataset_type == "grain"
+        and data_iterator
+        and (maxtext_config is None or maxtext_config.load_full_state_with_data_iterator)
+    ):
+      loads_real_data = not isinstance(data_iterator, PlaceHolderDataIterator)
+      iter_dir = epath.Path(load_full_state_from_path) / "iter"
+      if iter_dir.exists():
+        if loads_real_data:
+          max_logging.log(
+              f"Restoring the data iterator from {iter_dir}. "
+              "Set load_full_state_with_data_iterator=False to start the data from the beginning."
+          )
+          try:
+            iter_target = grain_utility.for_restore(
+                None, None, data_iterator, expansion_factor_real_data, directory=iter_dir
+            )
+          except (ValueError, AssertionError) as e:
+            raise ValueError(
+                f"Could not restore the data iterator from {iter_dir}: {str(e).rstrip('.')}. "
+                "If the checkpoint was saved with a different number of processes, use expansion_factor_real_data for a "
+                "whole-factor change, or set load_full_state_with_data_iterator=False to start the data from the beginning."
+            ) from e
+        else:
+          # Orbax synchronizes all processes in every load, so a process without real data joins and restores nothing.
+          iter_target = grain_utility.GrainCheckpointable([], restore_process_index=[])
+        ocp.load_checkpointables(load_full_state_from_path, {"iter": iter_target})
+        if loads_real_data:
+          max_logging.log(f"Restored the data iterator from {iter_dir}")
+      elif loads_real_data:
+        max_logging.warning(f"No data iterator state found at {iter_dir}: the data pipeline starts from the beginning.")
     return {"items": restored_state}, None
   else:
     max_logging.log("No existing checkpoints found, not restoring checkpoint.")

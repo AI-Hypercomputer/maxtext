@@ -375,6 +375,13 @@ class Checkpointing(BaseModel):
       ),
   )
   load_full_state_path: PathStr = Field("", description="Loads the complete training state from a checkpoint path.")
+  load_full_state_with_data_iterator: bool = Field(
+      True,
+      description=(
+          "Only used with load_full_state_path. False keeps the optimizer state and step but starts the data from "
+          "the beginning."
+      ),
+  )
   enable_checkpointing: bool = Field(True, description="If True, enables saving checkpoints during training.")
   load_checkpoint_only_once: bool = Field(False, description="If True, deep copy the reference model to the actor model.")
   async_checkpointing: bool = Field(True, description="If True, uses an asynchronous checkpointer for performance.")

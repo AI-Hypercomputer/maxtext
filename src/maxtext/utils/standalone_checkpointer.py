@@ -105,7 +105,7 @@ def checkpoint_loop(config, state=None):
 
   if state is None:
     # Delegate checkpoint restoration or state initialization to setup_training_state
-    state, _, _, _, _ = maxtext_utils.setup_training_state(model, config, mesh, checkpoint_manager, init_state_fn)
+    state, _, _, _, _ = maxtext_utils.setup_training_state(None, config, mesh, checkpoint_manager, init_state_fn)
 
   jax.block_until_ready(state)
 
