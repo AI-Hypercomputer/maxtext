@@ -901,6 +901,8 @@ class MuseSparkMoE(nnx.Module):
           "MuseSparkMoE requires `moe_tc_ragged_weights_on_activation=False` because "
           "`post_expert_norm` must normalize each expert output before `top_k_weights` scaling."
       )
+    if config.moe_ep_prescaled_weights:
+      raise ValueError("MuseSparkMoE does not support `moe_ep_prescaled_weights=True`.")
 
     norm_weight_dtype = get_weight_dtype(config, "norm")
     expert_weight_dtype = get_weight_dtype(config, "moe_block")
