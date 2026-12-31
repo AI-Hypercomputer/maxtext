@@ -396,6 +396,7 @@ def make_packed_batch_fn(
       max_ca_active=max_ca_active,
       max_ca_partial=max_ca_partial,
       text_dtype=text_dtype,
+      bitpack_partial_masks=(block_size % 8 == 0),
   )
 
   if use_local_shards:

@@ -315,7 +315,7 @@ def _splash_dynamic_mask_attention(
       block_kv_dkv_compute=block_size,
       use_fused_bwd_kernel=True,
       use_base2_exp=(dtype == jnp.bfloat16),
-      dq_reduction_steps=3,
+      dq_reduction_steps=None,
       residual_checkpoint_name=residual_checkpoint_name,
   )
   spec = P(q_spec[0], q_spec[1], None, None)
@@ -429,13 +429,51 @@ class LingBotVARotaryPosEmbed(nnx.Module):
     return jnp.cos(freqs)[:, :, None, :], jnp.sin(freqs)[:, :, None, :]
 
 
+def _pair_swap_matrix(head_dim: int, dtype: jnp.dtype) -> jax.Array:
+  """Exact `(head_dim, head_dim)` skew-symmetric pair-swap matrix `J` for interleaved RoPE.
+
+  `(x @ J)[..., 2k] = -x[..., 2k+1]` and `(x @ J)[..., 2k+1] = +x[..., 2k]`.
+  All entries are in `{-1, 0, +1}` (exact in both bfloat16 and float32), keeping the minor
+  dimension at `head_dim` (128 on TPU) and avoiding `reshape(..., 64, 2)` `T(2,128)` relayouts.
+  """
+  j_np = np.zeros((head_dim, head_dim), dtype=np.float32)
+  idx = np.arange(0, head_dim, 2)
+  j_np[idx + 1, idx] = -1.0
+  j_np[idx, idx + 1] = 1.0
+  return jnp.asarray(j_np, dtype=dtype)
+
+
+@jax.custom_vjp
+def _apply_interleaved_rope_mxu(x: jax.Array, cos_dup: jax.Array, sin_dup: jax.Array) -> jax.Array:
+  """Interleaved RoPE in `(..., head_dim)` lane-aligned layout with exact MXU pair-swap."""
+  j_mat = _pair_swap_matrix(x.shape[-1], x.dtype)
+  x_rot = jnp.einsum("...d,de->...e", x, j_mat, preferred_element_type=jnp.float32)
+  return (x.astype(jnp.float32) * cos_dup + x_rot * sin_dup).astype(x.dtype)
+
+
+def _apply_interleaved_rope_mxu_fwd(x: jax.Array, cos_dup: jax.Array, sin_dup: jax.Array):
+  return _apply_interleaved_rope_mxu(x, cos_dup, sin_dup), (cos_dup, sin_dup)
+
+
+def _apply_interleaved_rope_mxu_bwd(res, g: jax.Array):
+  cos_dup, sin_dup = res
+  g_bar = jax.lax.optimization_barrier(g)
+  j_mat = _pair_swap_matrix(g_bar.shape[-1], g_bar.dtype)
+  # Inverse rotation: R(theta)^T = R(-theta) -> g * cos - (g @ J) * sin.
+  g_rot = jnp.einsum("...d,de->...e", g_bar, j_mat, preferred_element_type=jnp.float32)
+  dx = (g_bar.astype(jnp.float32) * cos_dup - g_rot * sin_dup).astype(g.dtype)
+  return dx, None, None
+
+
+_apply_interleaved_rope_mxu.defvjp(_apply_interleaved_rope_mxu_fwd, _apply_interleaved_rope_mxu_bwd)
+
+
 def _apply_interleaved_rope(x: jax.Array, cos: jax.Array, sin: jax.Array) -> jax.Array:
   """Applies interleaved complex rotary embedding matching `torch.view_as_complex(x) * polar(1, freqs)`."""
-  x_f32 = x.astype(jnp.float32).reshape(*x.shape[:-1], -1, 2)
-  x_real, x_imag = x_f32[..., 0], x_f32[..., 1]
-  out_real = x_real * cos - x_imag * sin
-  out_imag = x_real * sin + x_imag * cos
-  return jnp.stack([out_real, out_imag], axis=-1).reshape(x.shape).astype(x.dtype)
+  head_dim = x.shape[-1]
+  cos_dup = cos if cos.shape[-1] == head_dim else jnp.repeat(cos, 2, axis=-1)
+  sin_dup = sin if sin.shape[-1] == head_dim else jnp.repeat(sin, 2, axis=-1)
+  return _apply_interleaved_rope_mxu(x, cos_dup, sin_dup)
 
 
 class LingBotVAConditionEmbedder(nnx.Module):
@@ -525,6 +563,7 @@ class LingBotVAAttention(nnx.Module):
       weights_dtype: jnp.dtype = jnp.bfloat16,
       precision: Optional[jax.lax.Precision] = None,
       sharding: Optional[Sharding] = None,
+      ffn_seq_chunks: int = 1,
   ):
     self.heads = heads
     self.dim_head = dim_head
@@ -642,16 +681,20 @@ class LingBotVAAttention(nnx.Module):
         and q_len >= self.flash_min_seq_length
         and (dynamic_mask_pair is not None or splash_mask_np is not None)
     )
+    is_self_attn = rotary_emb is not None
+    q_tag = "query_proj" if is_self_attn else "ca_query_proj"
+    k_tag = "key_proj" if is_self_attn else "ca_key_proj"
+    v_tag = "value_proj" if is_self_attn else "ca_value_proj"
     query = checkpoint_name(
-        _bf16_cotangent_barrier(self.norm_q(self.query(q_in).astype(jnp.float32)).astype(q_in.dtype)), "query_proj"
+        _bf16_cotangent_barrier(self.norm_q(self.query(q_in).astype(jnp.float32)).astype(q_in.dtype)), q_tag
     )
     key_norm = self.norm_k(self.key(k_in).astype(jnp.float32))
     if use_splash_prescale:
       # Fold the Splash softmax scale into norm_k's fusion before RoPE (RoPE is linear) to avoid a separate
       # elementwise pass over transposed [B, H, S, D] keys.
       key_norm = key_norm * jnp.asarray(self.scale, jnp.float32)
-    key = checkpoint_name(_bf16_cotangent_barrier(key_norm.astype(k_in.dtype)), "key_proj")
-    value = checkpoint_name(self.value(v_in), "value_proj")
+    key = checkpoint_name(_bf16_cotangent_barrier(key_norm.astype(k_in.dtype)), k_tag)
+    value = checkpoint_name(self.value(v_in), v_tag)
 
     # Under `wan_flash`, unmasked cross-attention to short text sequences (<= 2048) dispatches directly to
     # Pallas `short_kv_cross_attention` in 3D `[B, S, H*D]` layout (avoiding [B, H, S, D] transposes).
@@ -677,7 +720,7 @@ class LingBotVAAttention(nnx.Module):
           q_spec=self.attention_op.q_spec,
           kv_spec=kv_spec,
       ).astype(query.dtype)
-      out = checkpoint_name(self.proj_attn(out), "attn_output")
+      out = checkpoint_name(self.proj_attn(out), "cross_attn_output")
       return out, None, None
 
     query = query.reshape(batch, q_len, self.heads, self.dim_head)
@@ -760,7 +803,8 @@ class LingBotVAAttention(nnx.Module):
           jnp.transpose(val_for_attn, (0, 2, 1, 3)),
           attention_mask=attn_mask,
       ).astype(query.dtype)
-    out = checkpoint_name(self.proj_attn(out), "attn_output")
+    out_tag = "attn_output" if rotary_emb is not None else "cross_attn_output"
+    out = checkpoint_name(self.proj_attn(out), out_tag)
     return out, new_k_cache, new_v_cache
 
 
@@ -783,6 +827,7 @@ class LingBotVATransformerBlock(nnx.Module):
       weights_dtype: jnp.dtype = jnp.bfloat16,
       precision: Optional[jax.lax.Precision] = None,
       sharding: Optional[Sharding] = None,
+      ffn_seq_chunks: int = 1,
   ):
     self.sharding = sharding
     self.norm1 = FP32LayerNorm(rngs=rngs, dim=dim, eps=eps, elementwise_affine=False)
@@ -826,6 +871,7 @@ class LingBotVATransformerBlock(nnx.Module):
         weights_dtype=weights_dtype,
         precision=precision,
         sharding=sharding,
+        seq_chunks=ffn_seq_chunks,
     )
     self.norm3 = FP32LayerNorm(rngs=rngs, dim=dim, eps=eps, elementwise_affine=False)
     self.adaln_scale_shift_table = nnx.Param(
@@ -887,23 +933,14 @@ class LingBotVATransformerBlock(nnx.Module):
       half = l_f * hpf
       sh_cv, sh_ca, sh_nv, sh_na = jnp.split(table[:, : 4 * l_f, shift_i, :], 4, axis=1)
       sc_cv, sc_ca, sc_nv, sc_na = jnp.split(table[:, : 4 * l_f, scale_i, :], 4, axis=1)
-      xc = x[:, :half, :].reshape(b, l_f, hpf, c)
-      xn = x[:, half : 2 * half, :].reshape(b, l_f, hpf, c)
-      oc = jnp.concatenate(
-          [
-              xc[:, :, :v_sp, :] * (1.0 + sc_cv[:, :, None, :]) + sh_cv[:, :, None, :],
-              xc[:, :, v_sp:, :] * (1.0 + sc_ca[:, :, None, :]) + sh_ca[:, :, None, :],
-          ],
-          axis=2,
-      ).reshape(b, half, c)
-      on = jnp.concatenate(
-          [
-              xn[:, :, :v_sp, :] * (1.0 + sc_nv[:, :, None, :]) + sh_nv[:, :, None, :],
-              xn[:, :, v_sp:, :] * (1.0 + sc_na[:, :, None, :]) + sh_na[:, :, None, :],
-          ],
-          axis=2,
-      ).reshape(b, half, c)
-      out = jnp.concatenate([oc, on], axis=1)
+      sh_v = jnp.concatenate([sh_cv, sh_nv], axis=1)[:, :, None, :]
+      sh_a = jnp.concatenate([sh_ca, sh_na], axis=1)[:, :, None, :]
+      sc_v = jnp.concatenate([sc_cv, sc_nv], axis=1)[:, :, None, :]
+      sc_a = jnp.concatenate([sc_ca, sc_na], axis=1)[:, :, None, :]
+      xm = x[:, : 2 * half, :].reshape(b, 2 * l_f, hpf, c)
+      ov = (xm[:, :, :v_sp, :].astype(jnp.float32) * (1.0 + sc_v) + sh_v).astype(x.dtype)
+      oa = (xm[:, :, v_sp:, :].astype(jnp.float32) * (1.0 + sc_a) + sh_a).astype(x.dtype)
+      out = jnp.concatenate([ov, oa], axis=2).reshape(b, 2 * half, c)
       if tail_pad > 0:
         out = jnp.concatenate([out, x[:, 2 * half :, :]], axis=1)
       return out
@@ -928,31 +965,22 @@ class LingBotVATransformerBlock(nnx.Module):
       hpf = v_sp + a_sp
       half = l_f * hpf
       g_cv, g_ca, g_nv, g_na = jnp.split(table[:, : 4 * l_f, gate_i, :], 4, axis=1)
-      rc = residual[:, :half, :].reshape(b, l_f, hpf, c)
-      rn = residual[:, half : 2 * half, :].reshape(b, l_f, hpf, c)
-      xc = x[:, :half, :].reshape(b, l_f, hpf, c)
-      xn = x[:, half : 2 * half, :].reshape(b, l_f, hpf, c)
-      oc = jnp.concatenate(
-          [
-              rc[:, :, :v_sp, :] + xc[:, :, :v_sp, :] * g_cv[:, :, None, :],
-              rc[:, :, v_sp:, :] + xc[:, :, v_sp:, :] * g_ca[:, :, None, :],
-          ],
-          axis=2,
-      ).reshape(b, half, c)
-      on = jnp.concatenate(
-          [
-              rn[:, :, :v_sp, :] + xn[:, :, :v_sp, :] * g_nv[:, :, None, :],
-              rn[:, :, v_sp:, :] + xn[:, :, v_sp:, :] * g_na[:, :, None, :],
-          ],
-          axis=2,
-      ).reshape(b, half, c)
-      out = jnp.concatenate([oc, on], axis=1)
+      g_v = jnp.concatenate([g_cv, g_nv], axis=1)[:, :, None, :]
+      g_a = jnp.concatenate([g_ca, g_na], axis=1)[:, :, None, :]
+      rm = residual[:, : 2 * half, :].reshape(b, 2 * l_f, hpf, c)
+      xm = x[:, : 2 * half, :].reshape(b, 2 * l_f, hpf, c)
+      ov = (rm[:, :, :v_sp, :].astype(jnp.float32) + xm[:, :, :v_sp, :].astype(jnp.float32) * g_v).astype(residual.dtype)
+      oa = (rm[:, :, v_sp:, :].astype(jnp.float32) + xm[:, :, v_sp:, :].astype(jnp.float32) * g_a).astype(residual.dtype)
+      out = jnp.concatenate([ov, oa], axis=2).reshape(b, 2 * half, c)
       if tail_pad > 0:
         out = jnp.concatenate([out, residual[:, 2 * half :, :]], axis=1)
       return out
 
     # 1. Self-attention
-    norm_h = _apply_shift_scale(self.norm1(hidden_states.astype(jnp.float32)), 0, 1).astype(hidden_states.dtype)
+    if packed_layout is not None:
+      norm_h = _apply_shift_scale(self.norm1(hidden_states), 0, 1)
+    else:
+      norm_h = _apply_shift_scale(self.norm1(hidden_states.astype(jnp.float32)), 0, 1).astype(hidden_states.dtype)
     attn_out, new_k_cache, new_v_cache = self.attn1(
         norm_h,
         norm_h,
@@ -967,12 +995,19 @@ class LingBotVATransformerBlock(nnx.Module):
         splash_segment_ids=splash_segment_ids,
         dynamic_mask_pair=dynamic_sa_mask_pair,
     )
-    hidden_states = _apply_gate_residual(hidden_states.astype(jnp.float32), attn_out.astype(jnp.float32), 2).astype(
-        hidden_states.dtype
-    )
+    if packed_layout is not None:
+      hidden_states = _apply_gate_residual(hidden_states, _bf16_cotangent_barrier(attn_out), 2)
+    else:
+      hidden_states = _apply_gate_residual(hidden_states.astype(jnp.float32), attn_out.astype(jnp.float32), 2).astype(
+          hidden_states.dtype
+      )
 
     # 2. Cross-attention
-    norm_h = self.norm2(hidden_states.astype(jnp.float32)).astype(hidden_states.dtype)
+    norm_h = (
+        self.norm2(hidden_states)
+        if packed_layout is not None
+        else self.norm2(hidden_states.astype(jnp.float32)).astype(hidden_states.dtype)
+    )
     cross_out, _, _ = self.attn2(
         norm_h,
         encoder_hidden_states,
@@ -984,11 +1019,16 @@ class LingBotVATransformerBlock(nnx.Module):
     hidden_states = hidden_states + cross_out
 
     # 3. Feed-forward
-    norm_h = _apply_shift_scale(self.norm3(hidden_states.astype(jnp.float32)), 3, 4).astype(hidden_states.dtype)
-    ff_out = checkpoint_name(self.ffn(norm_h, deterministic=True), "ffn_activation")
-    hidden_states = _apply_gate_residual(hidden_states.astype(jnp.float32), ff_out.astype(jnp.float32), 5).astype(
-        hidden_states.dtype
-    )
+    if packed_layout is not None:
+      norm_h = _apply_shift_scale(self.norm3(hidden_states), 3, 4)
+      ff_out = checkpoint_name(_bf16_cotangent_barrier(self.ffn(norm_h, deterministic=True)), "ffn_output")
+      hidden_states = _apply_gate_residual(hidden_states, ff_out, 5)
+    else:
+      norm_h = _apply_shift_scale(self.norm3(hidden_states.astype(jnp.float32)), 3, 4).astype(hidden_states.dtype)
+      ff_out = checkpoint_name(self.ffn(norm_h, deterministic=True), "ffn_output")
+      hidden_states = _apply_gate_residual(hidden_states.astype(jnp.float32), ff_out.astype(jnp.float32), 5).astype(
+          hidden_states.dtype
+      )
     return hidden_states, new_k_cache, new_v_cache
 
 
@@ -1028,6 +1068,7 @@ class LingBotVATransformer(nnx.Module):
       sharding: Optional[Sharding] = None,
       mesh: Optional[jax.sharding.Mesh] = None,
       scan_layers: bool = False,
+      ffn_seq_chunks: int = 1,
   ):
     del pos_embed_seq_len, rope_max_seq_len, mesh
     if scan_layers:
@@ -1111,6 +1152,7 @@ class LingBotVATransformer(nnx.Module):
                 weights_dtype=weights_dtype,
                 precision=precision,
                 sharding=sharding,
+                ffn_seq_chunks=ffn_seq_chunks,
             )
             for _ in range(num_layers)
         ]
@@ -1354,6 +1396,8 @@ class LingBotVATransformer(nnx.Module):
 
     full_grid_id = jnp.concatenate([video_grid_id, video_grid_id, action_grid_id, action_grid_id], axis=2)
     cos, sin = self.rope(full_grid_id)
+    cos = jnp.repeat(cos, 2, axis=-1)
+    sin = jnp.repeat(sin, 2, axis=-1)
     rotary_emb = (
         constrain(self.sharding, cos, "rope_cos", ("activation_batch", "activation_length", None, None)),
         constrain(self.sharding, sin, "rope_sin", ("activation_batch", "activation_length", None, None)),
@@ -1505,10 +1549,26 @@ class LingBotVATransformer(nnx.Module):
     if tail_pad > 0:
       full_grid_id = jnp.pad(full_grid_id, ((0, 0), (0, 0), (0, tail_pad)))
     cos, sin = self.rope(full_grid_id)
+    cos = jnp.repeat(cos, 2, axis=-1)
+    sin = jnp.repeat(sin, 2, axis=-1)
     rotary_emb = (
         constrain(self.sharding, cos, "rope_cos", ("activation_batch", "activation_length", None, None)),
         constrain(self.sharding, sin, "rope_sin", ("activation_batch", "activation_length", None, None)),
     )
+
+    def _unpack_mask_pair(fwd_m: dict[str, jax.Array], dkv_m: dict[str, jax.Array]):
+      if "partial_mask_blocks_packed" not in fwd_m:
+        return fwd_m, dkv_m
+      fwd_pb = jnp.unpackbits(fwd_m["partial_mask_blocks_packed"], axis=-1).astype(jnp.int8)
+      dkv_pb = jnp.swapaxes(fwd_pb, -1, -2)
+      fwd_out = {k: v for k, v in fwd_m.items() if k != "partial_mask_blocks_packed"}
+      fwd_out["partial_mask_blocks"] = fwd_pb
+      dkv_out = {k: v for k, v in dkv_m.items() if k != "partial_mask_blocks_packed"}
+      dkv_out["partial_mask_blocks"] = dkv_pb
+      return fwd_out, dkv_out
+
+    sa_fwd_mask, sa_dkv_mask = _unpack_mask_pair(sa_fwd_mask, sa_dkv_mask)
+    ca_fwd_mask, ca_dkv_mask = _unpack_mask_pair(ca_fwd_mask, ca_dkv_mask)
 
     text_hidden_states = self.condition_embedder.text_embedder(text_emb.astype(self.dtype))
     text_hidden_states = constrain(

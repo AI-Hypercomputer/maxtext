@@ -49,13 +49,14 @@ import numpy as np
 
 def _pack_sparse_mask_info(
     entries: list[tuple[int, int, int, int]],
-    partials: list[np.ndarray],
+    partials: list[np.ndarray] | None,
     *,
     max_active: int,
     max_partial: int,
     blk_h: int,
     blk_w: int,
     num_rows: int,
+    bitpack: bool = False,
 ) -> dict[str, np.ndarray]:
   """Packs `(row, col, block_mask_val, partial_idx)` entries into fixed-shape SplashAttention `MaskInfo` arrays."""
   has_row = {e[0] for e in entries}
@@ -67,7 +68,7 @@ def _pack_sparse_mask_info(
   entries.sort(key=lambda e: (e[0], e[1]))
 
   n_act = len(entries)
-  n_part = len(partials)
+  n_part = len(partials) if partials is not None else 0
   if n_act > max_active:
     raise ValueError(f"Packed MaskInfo active blocks ({n_act}) exceeded max_active ({max_active}).")
   if n_part > max_partial:
@@ -82,18 +83,29 @@ def _pack_sparse_mask_info(
   block_mask[:n_act] = [e[2] for e in entries]
   mask_next[:n_act] = [e[3] for e in entries]
 
-  partial_blocks = np.zeros((max_partial, blk_h, blk_w), dtype=np.int8)
-  if n_part > 0:
-    partial_blocks[:n_part] = np.stack(partials, axis=0)
-
-  return {
+  out: dict[str, np.ndarray] = {
       "mask_next": mask_next,
       "active_rows": active_rows,
       "active_cols": active_cols,
       "block_mask": block_mask,
       "num_active_blocks": np.array([n_act], dtype=np.int32),
-      "partial_mask_blocks": partial_blocks,
   }
+  if partials is None:
+    # dkv shares transposed partial blocks unpacked from fwd on TPU (eliminates duplicate H2D transfer).
+    return out
+  if bitpack:
+    if blk_w % 8 != 0:
+      raise ValueError(f"bitpack=True requires blk_w ({blk_w}) divisible by 8.")
+    partial_packed = np.zeros((max_partial, blk_h, blk_w // 8), dtype=np.uint8)
+    if n_part > 0:
+      partial_packed[:n_part] = np.stack(partials, axis=0)
+    out["partial_mask_blocks_packed"] = partial_packed
+  else:
+    partial_blocks = np.zeros((max_partial, blk_h, blk_w), dtype=np.int8)
+    if n_part > 0:
+      partial_blocks[:n_part] = np.stack(partials, axis=0)
+    out["partial_mask_blocks"] = partial_blocks
+  return out
 
 
 def build_packed_clean_noisy_masks(
@@ -112,6 +124,7 @@ def build_packed_clean_noisy_masks(
     max_sa_partial: int = 2048,
     max_ca_active: int = 512,
     max_ca_partial: int = 256,
+    bitpack_partial_masks: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], float]:
   """Builds compact self-attn & cross-attn `(fwd, dkv)` MaskInfo dicts + exact self-attention density.
 
@@ -236,23 +249,35 @@ def build_packed_clean_noisy_masks(
       sa_dkv_e.append((kvb, qb, 2, 0))
     else:
       fp_i = len(sa_fwd_p)
-      sa_fwd_p.append(tile.astype(np.int8))
-      dp_i = len(sa_dkv_p)
-      sa_dkv_p.append(tile.T.astype(np.int8))
+      if bitpack_partial_masks:
+        sa_fwd_p.append(np.packbits(tile, axis=-1))
+        dp_i = fp_i
+      else:
+        sa_fwd_p.append(tile.astype(np.int8))
+        dp_i = len(sa_dkv_p)
+        sa_dkv_p.append(tile.T.astype(np.int8))
       sa_fwd_e.append((qb, kvb, 1, fp_i))
       sa_dkv_e.append((kvb, qb, 1, dp_i))
 
   sa_fwd = _pack_sparse_mask_info(
-      sa_fwd_e, sa_fwd_p, max_active=max_sa_active, max_partial=max_sa_partial, blk_h=bq, blk_w=bkv, num_rows=q_blocks
+      sa_fwd_e,
+      sa_fwd_p,
+      max_active=max_sa_active,
+      max_partial=max_sa_partial,
+      blk_h=bq,
+      blk_w=bkv,
+      num_rows=q_blocks,
+      bitpack=bitpack_partial_masks,
   )
   sa_dkv = _pack_sparse_mask_info(
       sa_dkv_e,
-      sa_dkv_p,
+      None if bitpack_partial_masks else sa_dkv_p,
       max_active=max_sa_active,
       max_partial=max_sa_partial,
       blk_h=bkv,
       blk_w=bq,
       num_rows=kv_blocks,
+      bitpack=bitpack_partial_masks,
   )
 
   # 2. Cross-attention MaskInfo: Q = s_pad, KV = max_clips * text_len (1 KV block per clip when text_len == block_size).
@@ -275,25 +300,37 @@ def build_packed_clean_noisy_masks(
           ca_fwd_e.append((qb, tb, 2, 0))
           ca_dkv_e.append((tb, qb, 2, 0))
         else:
-          tile = np.broadcast_to(q_match[:, None], (bq, bkv)).astype(np.int8)
+          tile = np.broadcast_to(q_match[:, None], (bq, bkv))
           fp_i = len(ca_fwd_p)
-          ca_fwd_p.append(tile.copy())
-          dp_i = len(ca_dkv_p)
-          ca_dkv_p.append(tile.T.copy())
+          if bitpack_partial_masks:
+            ca_fwd_p.append(np.packbits(tile, axis=-1))
+            dp_i = fp_i
+          else:
+            ca_fwd_p.append(tile.astype(np.int8).copy())
+            dp_i = len(ca_dkv_p)
+            ca_dkv_p.append(tile.T.astype(np.int8).copy())
           ca_fwd_e.append((qb, tb, 1, fp_i))
           ca_dkv_e.append((tb, qb, 1, dp_i))
 
   ca_fwd = _pack_sparse_mask_info(
-      ca_fwd_e, ca_fwd_p, max_active=max_ca_active, max_partial=max_ca_partial, blk_h=bq, blk_w=bkv, num_rows=q_blocks
+      ca_fwd_e,
+      ca_fwd_p,
+      max_active=max_ca_active,
+      max_partial=max_ca_partial,
+      blk_h=bq,
+      blk_w=bkv,
+      num_rows=q_blocks,
+      bitpack=bitpack_partial_masks,
   )
   ca_dkv = _pack_sparse_mask_info(
       ca_dkv_e,
-      ca_dkv_p,
+      None if bitpack_partial_masks else ca_dkv_p,
       max_active=max_ca_active,
       max_partial=max_ca_partial,
       blk_h=bkv,
       blk_w=bq,
       num_rows=ca_kv_blocks,
+      bitpack=bitpack_partial_masks,
   )
 
   density = float(sa_true_cnt) / float(s_pad * s_pad)
@@ -319,6 +356,7 @@ def pack_episode_list(
     empty_emb: np.ndarray | None = None,
     rng: np.random.Generator | None = None,
     text_dtype: Any | None = None,
+    bitpack_partial_masks: bool = False,
 ) -> dict[str, Any]:
   """Packs a list of raw episodes into one fixed-shape packed sample dict (ready to stack along batch axis)."""
   if not episodes:
@@ -386,6 +424,7 @@ def pack_episode_list(
       max_sa_partial=max_sa_partial,
       max_ca_active=max_ca_active,
       max_ca_partial=max_ca_partial,
+      bitpack_partial_masks=bitpack_partial_masks,
   )
 
   return {
@@ -446,10 +485,11 @@ def lerobot_packed_batches(
     max_sa_partial: int = 2048,
     max_ca_active: int = 512,
     max_ca_partial: int = 256,
-    cache_episodes: int = 512,
+    cache_episodes: int = 3000,
     prefetch: int = 4,
     num_pack_workers: int = 8,
     text_dtype: Any = np.float32,
+    bitpack_partial_masks: bool = False,
 ) -> Iterator[dict[str, Any]]:
   """Infinite seeded iterator of multi-episode packed NumPy batches with parallel mask building & prefetch."""
   entries = _discover_episode_entries(data_dir, obs_cam_keys)
@@ -533,6 +573,7 @@ def lerobot_packed_batches(
         empty_emb=empty_emb,
         rng=np.random.default_rng(pack_seed),
         text_dtype=text_dtype,
+        bitpack_partial_masks=bitpack_partial_masks,
     )
 
   workers = max(1, min(num_pack_workers, batch_size))
