@@ -18,12 +18,32 @@ import dataclasses
 import json
 import math
 import os
+import pathlib
 
 from absl.testing import absltest
 import jax
+import jax.numpy as jnp
 
 from maxtext.m3.train import perf_parity
+from maxtext.utils.globals import MAXTEXT_ASSETS_ROOT
 from tests.utils.test_helpers import get_test_config_path
+
+# A few checked-in C4 documents, read by Grain.
+_C4_ARRAYRECORD = str(
+    pathlib.Path(__file__).resolve().parents[3]
+    / "tests/assets/local_datasets/c4_en_dataset_minimal/c4/en/3.0.1/c4-train.array_record-00000-of-00008"
+)
+_LOCAL_GRAIN_DATA = {
+    "dataset_type": "grain",
+    "grain_train_files": _C4_ARRAYRECORD,
+    # No worker processes: keeps the loader in this process.
+    "grain_worker_count": "0",
+    # MaxText's default tokenizer and vocabulary (base.yml) instead of Qwen3's: 32k instead of 152k token ids keeps the
+    # tiny model's logits small, and every token id still has an embedding.
+    "tokenizer_type": "sentencepiece",
+    "tokenizer_path": os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "tokenizer.llama2"),
+    "vocab_size": "32000",
+}
 
 
 def _tiny_qwen3_argv(output_dir: str, **overrides: str) -> list[str]:
@@ -59,6 +79,7 @@ def _make_result(
     compiled_peak: int | None = 120 * 1024**2,
     last_loss: float | None = 5.0,
     model_class: str = "TestModel",
+    real_data: perf_parity.RealDataStepMetrics | None = None,
 ) -> perf_parity.BackendResult:
   """Constructs a synthetic BackendResult for unit-testing gate evaluation and formatting."""
   return perf_parity.BackendResult(
@@ -88,6 +109,7 @@ def _make_result(
       mfu=0.5 if tok_s is not None else None,
       first_loss=last_loss,
       last_loss=last_loss,
+      real_data=real_data,
   )
 
 
@@ -197,6 +219,39 @@ class PerfParityUnitTest(absltest.TestCase):
     self.assertEqual(payload["legacy"]["model_class"], "Transformer")
     self.assertEqual(payload["m3"]["model_class"], "Qwen3Model")
     self.assertIn("total_estimated_bytes", payload["m3"]["compiled_memory"])
+    self.assertNotIn("Real-data step", text)
+    self.assertIsNone(payload["m3"]["real_data"])
+
+  def test_format_report_and_write_json_include_real_data_steps(self):
+    legacy_steps = perf_parity.RealDataStepMetrics(
+        losses=(10.5, 10.25), raw_grad_norms=(3.0, 2.5), batch_checksums=(7, 9)
+    )
+    m3_steps = perf_parity.RealDataStepMetrics(losses=(10.5, 10.0), raw_grad_norms=(3.0, 2.0), batch_checksums=(7, 8))
+    report = perf_parity.evaluate_parity(
+        _make_result("legacy", real_data=legacy_steps), _make_result("m3", real_data=m3_steps)
+    )
+    text = perf_parity.format_report(report)
+    self.assertRegex(text, r"\n1\s+10\.5000\s+10\.5000\s+3\s+3\s+yes\n")
+    self.assertRegex(text, r"\n2\s+10\.2500\s+10\.0000\s+2\.5\s+2\s+no\n")
+    out_path = os.path.join(self.create_tempdir().full_path, "report.json")
+    perf_parity.write_report_json(report, out_path)
+    with open(out_path, encoding="utf-8") as f:
+      payload = json.load(f)
+    self.assertEqual(
+        payload["legacy"]["real_data"],
+        {"losses": [10.5, 10.25], "raw_grad_norms": [3.0, 2.5], "batch_checksums": [7, 9]},
+    )
+    self.assertEqual(payload["m3"]["real_data"]["batch_checksums"], [7, 8])
+
+  def test_batch_checksum_changes_with_token_order_and_float_values(self):
+    def checksum(**arrays):
+      return int(perf_parity.batch_checksum({name: jnp.asarray(value) for name, value in arrays.items()}))
+
+    self.assertEqual(checksum(inputs=[[1, 2, 3]]), checksum(inputs=[[1, 2, 3]]))
+    # A plain sum is 6 for both orders.
+    self.assertNotEqual(checksum(inputs=[[1, 2, 3]]), checksum(inputs=[[3, 2, 1]]))
+    # Casting to an integer would turn both pixel values into 0.
+    self.assertNotEqual(checksum(images=[[0.25]]), checksum(images=[[0.5]]))
 
   def test_rejects_invalid_driver_and_parameters(self):
     argv = _tiny_qwen3_argv(self.create_tempdir().full_path)
@@ -208,6 +263,18 @@ class PerfParityUnitTest(absltest.TestCase):
       perf_parity.run_parity_benchmark(argv, measure_steps=0, compile_only=False)
     with self.assertRaisesRegex(ValueError, "peak_tflops must be > 0"):
       perf_parity.run_parity_benchmark(argv, peak_tflops=0.0)
+    with self.assertRaisesRegex(ValueError, "loss_parity_steps must be >= 1"):
+      perf_parity.run_parity_benchmark(argv, real_data_loss_parity=True, loss_parity_steps=0)
+    with self.assertRaisesRegex(ValueError, "cannot be combined with compile_only"):
+      perf_parity.run_parity_benchmark(argv, real_data_loss_parity=True, compile_only=True)
+    synthetic_argv = _tiny_qwen3_argv(self.create_tempdir().full_path, dataset_type="synthetic")
+    with self.assertRaisesRegex(ValueError, "real_data_loss_parity needs a real dataset"):
+      perf_parity.run_parity_benchmark(synthetic_argv, real_data_loss_parity=True)
+    offload_argv = _tiny_qwen3_argv(
+        self.create_tempdir().full_path, optimizer_memory_host_offload="true", **_LOCAL_GRAIN_DATA
+    )
+    with self.assertRaisesRegex(ValueError, "skips when optimizer_memory_host_offload=true"):
+      perf_parity.run_parity_benchmark(offload_argv, real_data_loss_parity=True)
 
 
 class PerfParityEndToEndTest(absltest.TestCase):
@@ -259,6 +326,25 @@ class PerfParityEndToEndTest(absltest.TestCase):
     self.assertEqual(report.legacy.num_params, report.m3.num_params)
     gate_names = {o.name for o in report.outcomes}
     self.assertEqual(gate_names, {"param_count", "hbm"})
+
+  def test_real_data_loss_parity_records_each_step_on_identical_batches(self):
+    report = perf_parity.run_parity_benchmark(
+        # Caps the clipped learning/grad_norm at 0.001, so only pre-clipping norms can exceed 0.01.
+        _tiny_qwen3_argv(self.output_dir, gradient_clipping_threshold="0.001", **_LOCAL_GRAIN_DATA),
+        real_data_loss_parity=True,
+        loss_parity_steps=2,
+        warmup_steps=0,
+        measure_steps=1,
+    )
+    for result in (report.legacy, report.m3):
+      self.assertLen(result.real_data.losses, 2)
+      self.assertLen(result.real_data.raw_grad_norms, 2)
+      self.assertTrue(all(math.isfinite(v) for v in result.real_data.losses + result.real_data.raw_grad_norms))
+      self.assertGreater(min(result.real_data.raw_grad_norms), 0.01)
+      self.assertGreater(result.tokens_per_sec_per_device, 0.0)
+    self.assertEqual(report.legacy.real_data.batch_checksums, report.m3.real_data.batch_checksums)
+    # Synthetic data repeats one batch, so two different checksums show that the runs read the C4 dataset.
+    self.assertLen(set(report.m3.real_data.batch_checksums), 2)
 
 
 if __name__ == "__main__":

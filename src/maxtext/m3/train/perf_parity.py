@@ -37,6 +37,10 @@ Example (CPU or TPU)::
 
 Pass `--compile_only` to skip step execution and compare only parameter counts, compiled HBM,
 and HLO collectives. Pass `--enforce_gates` to exit non-zero when any parity gate fails.
+
+Pass `--real_data_loss_parity` to keep the dataset the config sets (any `dataset_type` except `synthetic`) instead of
+forcing synthetic data. Before timing, each run then trains `--loss_parity_steps` steps on batches from that dataset
+and records each step's loss, raw gradient norm, and batch checksum. Timing still uses synthetic on-device batches.
 """
 
 from collections.abc import Sequence
@@ -58,8 +62,10 @@ from flax.core.spmd import logical_axis_rules
 import jax
 import jax.numpy as jnp
 
+from maxtext.common.data_loader import DataLoader
 from maxtext.common.goodput import create_goodput_recorder
 from maxtext.configs import pyconfig
+from maxtext.input_pipeline import multihost_dataloading
 from maxtext.m3 import models as m3_models
 from maxtext.trainers.pre_train import train as legacy_train
 from maxtext.utils import max_logging
@@ -106,18 +112,37 @@ _ENFORCE_GATES = flags.DEFINE_boolean(
     False,
     "Exit with status 1 if any parity gate fails.",
 )
+_REAL_DATA_LOSS_PARITY = flags.DEFINE_boolean(
+    "real_data_loss_parity",
+    False,
+    "Keep the configured dataset instead of synthetic data and, before timing, train --loss_parity_steps steps on it, "
+    "recording each step's loss, raw gradient norm, and batch checksum.",
+)
+_LOSS_PARITY_STEPS = flags.DEFINE_integer(
+    "loss_parity_steps",
+    10,
+    "Number of real-data steps per run when --real_data_loss_parity is set.",
+)
 
 # Match both synchronous collectives (`all-gather(`) and async starts (`all-gather-start(`),
 # without double-counting `-done(` instructions.
 _COLLECTIVE_RE = re.compile(r"\b(all-gather|reduce-scatter|all-reduce|all-to-all)(?:-start)?\(")
 
 # Overrides forced onto both legacy and m3 runs to keep the harness hermetic and side-effect free.
+# `--real_data_loss_parity` keeps the configured `dataset_type`.
 _BENCHMARK_CONFIG_OVERRIDES: dict[str, str] = {
     "dataset_type": "synthetic",
     "enable_checkpointing": "false",
     "enable_tensorboard": "false",
     "enable_goodput_recording": "false",
     "eval_interval": "0",
+}
+
+# Overrides added in `--real_data_loss_parity` mode: one new full-size batch per real-data step, matching the train step
+# that is compiled ahead of time for `global_batch_size_to_load` rows.
+_REAL_DATA_CONFIG_OVERRIDES: dict[str, str] = {
+    "reuse_example_batch": "0",
+    "enable_rampup_batch_size": "false",
 }
 
 
@@ -158,6 +183,16 @@ class HloCollectives:
 
 
 @dataclass(frozen=True)
+class RealDataStepMetrics:
+  """Per-step metrics from the steps a run trains on real batches before timing (`--real_data_loss_parity`)."""
+
+  losses: tuple[float, ...]
+  raw_grad_norms: tuple[float, ...]
+  # One checksum per batch, to check that legacy and m3 trained on identical batches.
+  batch_checksums: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class BackendResult:
   """Measured compilation, memory, collective, and steady-state throughput metrics for one backend."""
 
@@ -181,6 +216,8 @@ class BackendResult:
   mfu: float | None
   first_loss: float | None
   last_loss: float | None
+  # Set only with `--real_data_loss_parity`.
+  real_data: RealDataStepMetrics | None = None
 
   @property
   def hbm_for_gate(self) -> tuple[str, int] | None:
@@ -344,6 +381,7 @@ def _validate_run_params(
     measure_steps: int,
     compile_only: bool,
     peak_tflops: float | None,
+    real_data_steps: int = 0,
 ) -> None:
   """Validates step-count and hardware-peak arguments before compiling."""
   if warmup_steps < 0:
@@ -352,6 +390,10 @@ def _validate_run_params(
     raise ValueError(f"measure_steps must be >= 1 when compile_only is False, got {measure_steps}.")
   if peak_tflops is not None and peak_tflops <= 0:
     raise ValueError(f"peak_tflops must be > 0, got {peak_tflops}.")
+  if real_data_steps < 0:
+    raise ValueError(f"real_data_steps must be >= 0, got {real_data_steps}.")
+  if compile_only and real_data_steps:
+    raise ValueError("Real-data steps run training, so they cannot be combined with compile_only.")
 
 
 def _run_pipelined_steps(
@@ -414,6 +456,46 @@ def _run_pipelined_steps(
   return total_elapsed / measure_steps, statistics.median(step_times), first_loss, last_loss
 
 
+@jax.jit
+def batch_checksum(batch: dict[str, jax.Array]) -> jax.Array:
+  """Returns a position-weighted uint32 sum (modulo 2**32) of every array in `batch`.
+
+  Weighting each element by its position makes the checksum change when tokens are reordered, unlike a plain sum.
+  """
+  total = jnp.zeros((), jnp.uint32)
+  for name in sorted(batch):
+    values = batch[name]
+    if jnp.issubdtype(values.dtype, jnp.floating):
+      # Casting would truncate fractional values (e.g. normalized image pixels) to 0, so sum their bits instead.
+      values = jax.lax.bitcast_convert_type(values, jnp.dtype(f"uint{values.dtype.itemsize * 8}"))
+    values = values.astype(jnp.uint32)
+    weights = jnp.arange(1, values.size + 1, dtype=jnp.uint32).reshape(values.shape)
+    total += jnp.sum(values * weights, dtype=jnp.uint32)
+  return total
+
+
+def _run_real_data_steps(
+    compiled: jax.stages.Compiled,
+    state: nnx.State,
+    data_loader: DataLoader,
+    num_steps: int,
+) -> tuple[nnx.State, RealDataStepMetrics]:
+  """Trains `num_steps` steps on batches from `data_loader` and records each step's metrics."""
+  losses, raw_grad_norms, checksums = [], [], []
+  for _ in range(num_steps):
+    batch = data_loader.load_next_batch()
+    checksums.append(batch_checksum(batch))
+    state, metrics = compiled(state, batch)
+    losses.append(metrics["scalar"]["learning/loss"])
+    raw_grad_norms.append(metrics["scalar"]["learning/raw_grad_norm"])
+  losses, raw_grad_norms, checksums = jax.device_get((losses, raw_grad_norms, checksums))
+  return state, RealDataStepMetrics(
+      losses=tuple(float(x) for x in losses),
+      raw_grad_norms=tuple(float(x) for x in raw_grad_norms),
+      batch_checksums=tuple(int(x) for x in checksums),
+  )
+
+
 def run_train_backend(
     config: Any,
     *,
@@ -422,9 +504,14 @@ def run_train_backend(
     measure_steps: int = 5,
     compile_only: bool = False,
     peak_tflops: float | None = None,
+    real_data_steps: int = 0,
 ) -> BackendResult:
-  """Compiles and benchmarks `maxtext.trainers.pre_train.train.train_step` for `config`."""
-  _validate_run_params(warmup_steps, measure_steps, compile_only, peak_tflops)
+  """Compiles and benchmarks `maxtext.trainers.pre_train.train.train_step` for `config`.
+
+  With `real_data_steps > 0`, first trains that many steps on batches from the configured data pipeline and records
+  their metrics in `BackendResult.real_data`.
+  """
+  _validate_run_params(warmup_steps, measure_steps, compile_only, peak_tflops, real_data_steps)
 
   state = None
   compiled = None
@@ -486,8 +573,15 @@ def run_train_backend(
     platform = jax.devices()[0].platform
 
     mean_step_s = median_step_s = tokens_per_sec = tflops_per_sec = mfu = first_loss = last_loss = None
+    real_data = None
 
     if not compile_only:
+      if real_data_steps:
+        # Before the timed steps, so that the real-data steps start from the initial weights.
+        with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
+          state, real_data = _run_real_data_steps(compiled, state, data_loader, real_data_steps)
+        # The timed steps use synthetic batches, so stop the input pipeline's prefetch threads and workers first.
+        multihost_dataloading.close_iterators(data_iterator)
       batch_fn = _make_train_batch_fn(config, shaped_batch)
       data_key = jax.random.key(config.init_weights_seed)
 
@@ -526,6 +620,7 @@ def run_train_backend(
         mfu=mfu,
         first_loss=first_loss,
         last_loss=last_loss,
+        real_data=real_data,
     )
   finally:
     del state, compiled, p_train_step, model, data_iterator, data_loader, checkpoint_manager
@@ -638,6 +733,40 @@ def _fmt_ratio(m3_val: float | None, legacy_val: float | None) -> str:
   return f"{m3_val / legacy_val:.3f}x"
 
 
+def _format_table(header: tuple[str, ...], rows: Sequence[tuple[str, ...]]) -> list[str]:
+  """Formats `rows` under `header`, left-aligning the first column and right-aligning the others."""
+  widths = [max(len(row[i]) for row in (header, *rows)) for i in range(len(header))]
+  fmt = "  ".join([f"{{:<{widths[0]}}}"] + [f"{{:>{width}}}" for width in widths[1:]])
+  return [fmt.format(*header), "-" * (sum(widths) + 2 * (len(widths) - 1)), *(fmt.format(*row) for row in rows)]
+
+
+def _format_real_data_steps(legacy: RealDataStepMetrics, m3: RealDataStepMetrics) -> list[str]:
+  """Formats each real-data step's losses, raw gradient norms, and whether both runs read the same batch."""
+  per_step = zip(
+      legacy.losses,
+      m3.losses,
+      legacy.raw_grad_norms,
+      m3.raw_grad_norms,
+      legacy.batch_checksums,
+      m3.batch_checksums,
+      strict=True,
+  )
+  rows = []
+  for step, (leg_loss, m3_loss, leg_norm, m3_norm, leg_checksum, m3_checksum) in enumerate(per_step, start=1):
+    rows.append(
+        (
+            str(step),
+            f"{leg_loss:.4f}",
+            f"{m3_loss:.4f}",
+            f"{leg_norm:.6g}",
+            f"{m3_norm:.6g}",
+            "yes" if leg_checksum == m3_checksum else "no",
+        )
+    )
+  header = ("Real-data step", "Legacy loss", "m3 loss", "Legacy raw grad norm", "m3 raw grad norm", "Same batch")
+  return _format_table(header, rows)
+
+
 def format_report(report: ParityReport) -> str:
   """Formats a human-readable side-by-side parity table and gate summary."""
   leg = report.legacy
@@ -743,12 +872,10 @@ def format_report(report: ParityReport) -> str:
 
   header = f"m3 vs. legacy parity: {m3.model_name} on {m3.num_devices}x {m3.platform} (m3_driver={m3.driver})"
   lines = [header, "=" * len(header)]
-  col_widths = [max(len(r[i]) for r in [("Metric", "Legacy", "m3", "m3 / Legacy"), *rows]) for i in range(4)]
-  fmt = f"{{:<{col_widths[0]}}}  {{:>{col_widths[1]}}}  {{:>{col_widths[2]}}}  {{:>{col_widths[3]}}}"
-  lines.append(fmt.format("Metric", "Legacy", "m3", "m3 / Legacy"))
-  lines.append("-" * (sum(col_widths) + 6))
-  for row in rows:
-    lines.append(fmt.format(*row))
+  lines.extend(_format_table(("Metric", "Legacy", "m3", "m3 / Legacy"), rows))
+  if leg.real_data is not None and m3.real_data is not None:
+    lines.append("")
+    lines.extend(_format_real_data_steps(leg.real_data, m3.real_data))
   lines.append("")
   lines.append(f"Gates overall: {'PASS' if report.passed else 'FAIL'}")
   for outcome in report.outcomes:
@@ -766,20 +893,40 @@ def run_parity_benchmark(
     compile_only: bool = False,
     gates: ParityGates = ParityGates(),
     peak_tflops: float | None = None,
+    real_data_loss_parity: bool = False,
+    loss_parity_steps: int = 10,
 ) -> ParityReport:
-  """Runs legacy (`train.py`, `use_m3_model=false`) and m3 (`use_m3_model=true`) back-to-back and compares them."""
+  """Runs legacy (`train.py`, `use_m3_model=false`) and m3 (`use_m3_model=true`) back-to-back and compares them.
+
+  With `real_data_loss_parity`, both runs keep the dataset `base_argv` configures and first train `loss_parity_steps`
+  steps on it (see `RealDataStepMetrics`).
+  """
   if m3_driver != "train":
     raise ValueError(f"m3_driver must be 'train', got {m3_driver!r}.")
-  _validate_run_params(warmup_steps, measure_steps, compile_only, peak_tflops)
+  if real_data_loss_parity and loss_parity_steps < 1:
+    raise ValueError(f"loss_parity_steps must be >= 1 when real_data_loss_parity is set, got {loss_parity_steps}.")
+  real_data_steps = loss_parity_steps if real_data_loss_parity else 0
+  _validate_run_params(warmup_steps, measure_steps, compile_only, peak_tflops, real_data_steps)
 
-  legacy_argv = override_argv(base_argv, {**_BENCHMARK_CONFIG_OVERRIDES, "use_m3_model": "false"})
-  m3_argv = override_argv(base_argv, {**_BENCHMARK_CONFIG_OVERRIDES, "use_m3_model": "true"})
+  overrides = dict(_BENCHMARK_CONFIG_OVERRIDES)
+  if real_data_loss_parity:
+    del overrides["dataset_type"]
+    overrides.update(_REAL_DATA_CONFIG_OVERRIDES)
+  legacy_argv = override_argv(base_argv, {**overrides, "use_m3_model": "false"})
+  m3_argv = override_argv(base_argv, {**overrides, "use_m3_model": "true"})
 
   m3_config = pyconfig.initialize(m3_argv)
   if m3_config.model_name not in m3_models.MODEL_REGISTRY:
     raise ValueError(
         f"Model {m3_config.model_name!r} is not registered in maxtext.m3.models.MODEL_REGISTRY "
         f"(registered: {', '.join(sorted(m3_models.MODEL_REGISTRY))})."
+    )
+  if real_data_loss_parity and m3_config.dataset_type == "synthetic":
+    raise ValueError("real_data_loss_parity needs a real dataset; set dataset_type (e.g. grain, hf, or tfds).")
+  if real_data_loss_parity and m3_config.optimizer_memory_host_offload and not m3_config.log_step_diagnostics:
+    raise ValueError(
+        "real_data_loss_parity records learning/raw_grad_norm, which train_step skips when "
+        "optimizer_memory_host_offload=true unless log_step_diagnostics=true."
     )
   legacy_config = pyconfig.initialize(legacy_argv)
 
@@ -791,6 +938,7 @@ def run_parity_benchmark(
       measure_steps=measure_steps,
       compile_only=compile_only,
       peak_tflops=peak_tflops,
+      real_data_steps=real_data_steps,
   )
   # Clear compilation caches between runs so legacy executables do not hold device memory during m3.
   jax.clear_caches()
@@ -804,6 +952,7 @@ def run_parity_benchmark(
       measure_steps=measure_steps,
       compile_only=compile_only,
       peak_tflops=peak_tflops,
+      real_data_steps=real_data_steps,
   )
 
   return evaluate_parity(legacy_result, m3_result, gates=gates)
@@ -831,6 +980,8 @@ def main(argv: Sequence[str]) -> None:
       compile_only=_COMPILE_ONLY.value,
       gates=gates,
       peak_tflops=_PEAK_TFLOPS.value,
+      real_data_loss_parity=_REAL_DATA_LOSS_PARITY.value,
+      loss_parity_steps=_LOSS_PARITY_STEPS.value,
   )
   max_logging.log("\n" + format_report(report))
 
