@@ -245,6 +245,11 @@ reward_functions: ''
 # one second per step on a colocated setup, so disable it only when there is enough HBM headroom.
 gc_collect_after_weight_sync: true
 
+# Per-host rollout engines under multi-controller JAX (tunix ClusterConfig.host_local_rollout):
+# a mapping of tunix HostLocalRolloutConfig fields, e.g. {tensor_parallel_size: 4, device_order: auto};
+# {} uses tunix's defaults. null keeps tunix's single global rollout engine.
+host_local_rollout: null
+
 # Worker processes tunix uses to evaluate the reward functions over the batch
 # (tunix GrpoConfig.reward_num_workers; effective once the tunix pin declares it).
 # 0 = evaluate reward functions serially in the trainer process (default); -1 = one worker per CPU.
