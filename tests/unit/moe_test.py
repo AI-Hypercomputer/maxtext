@@ -8591,15 +8591,23 @@ class _MoeFsdpBackwardReduceScatterBase(unittest.TestCase):
   """Shared cases for the forward-only scanned weight barrier and the in-shard_map FSDP backward reduce-scatter."""
 
   @classmethod
-  def _has_prim_jaxpr(cls, jaxpr_or_closed, prim_name: str) -> bool:
+  def _has_prim_jaxpr(cls, jaxpr_or_closed, prim_name: str, inside: str | None = None) -> bool:
+    """Whether `prim_name` occurs in the jaxpr, counting only occurrences nested under an `inside` equation if set."""
     jaxpr = jaxpr_or_closed.jaxpr if isinstance(jaxpr_or_closed, ClosedJaxpr) else jaxpr_or_closed
     for eqn in jaxpr.eqns:
-      if eqn.primitive.name == prim_name:
+      if eqn.primitive.name == prim_name and inside is None:
         return True
+      sub_inside = None if eqn.primitive.name == inside else inside
       for sub in jax.tree_util.tree_leaves(eqn.params, is_leaf=lambda p: isinstance(p, (Jaxpr, ClosedJaxpr))):
-        if isinstance(sub, (Jaxpr, ClosedJaxpr)) and cls._has_prim_jaxpr(sub, prim_name):
+        if isinstance(sub, (Jaxpr, ClosedJaxpr)) and cls._has_prim_jaxpr(sub, prim_name, sub_inside):
           return True
     return False
+
+  @staticmethod
+  def _assert_close_scaled(actual, desired, tol):
+    """`assert_allclose` with `atol` scaled to `desired`: the mean-squared loss leaves gradients far below `tol`."""
+    desired = np.asarray(desired, np.float32)
+    np.testing.assert_allclose(np.asarray(actual, np.float32), desired, rtol=tol, atol=tol * float(np.abs(desired).max()))
 
   @staticmethod
   def _pad_spec(spec: P, ndim: int) -> tuple[tuple[str, ...], ...]:
@@ -8607,7 +8615,7 @@ class _MoeFsdpBackwardReduceScatterBase(unittest.TestCase):
     return tuple(sharding.mesh_axes_for_dim(d) for d in parts) + ((),) * (ndim - len(parts))
 
   def _check_fsdp_all_gather_major_rs(self):
-    """Checks `_fsdp_all_gather_major_rs` numerics, gradient sharding and collectives (`check_vma`, co-axes, `dim=-1`)."""
+    """Checks unpinned `_fsdp_all_gather_rs` parity, gradient sharding, collectives (varying axes, co-axes, `dim=-1`)."""
     n_dev = len(jax.devices())
     if n_dev >= 4:
       mesh = Mesh(np.array(jax.devices()[:n_dev]).reshape(n_dev // 2, 2), ("fsdp", "context"))
@@ -8642,8 +8650,8 @@ class _MoeFsdpBackwardReduceScatterBase(unittest.TestCase):
         check_vma=True,
     )
     def sharded_fn(x_loc, wi_loc, wo_loc):
-      wi = moe._fsdp_all_gather_major_rs(wi_loc, gather_axes, 1)  # pylint: disable=protected-access
-      wo = moe._fsdp_all_gather_major_rs(wo_loc, gather_axes, -1)  # pylint: disable=protected-access
+      wi = moe._fsdp_all_gather_rs(wi_loc, gather_axes, 1, None)  # pylint: disable=protected-access
+      wo = moe._fsdp_all_gather_rs(wo_loc, gather_axes, -1, None)  # pylint: disable=protected-access
       gs = jnp.full((num_e,), x_loc.shape[0] // num_e, dtype=jnp.int32)
       h = jax.lax.ragged_dot(x_loc, wi, gs, preferred_element_type=jnp.bfloat16)
       return jax.lax.ragged_dot(jax.nn.silu(h), wo, gs, preferred_element_type=jnp.bfloat16)
@@ -8766,7 +8774,14 @@ class _MoeFsdpBackwardReduceScatterBase(unittest.TestCase):
       params_shd = jax.tree.map(jax.device_put, params, param_shardings)
 
       def loss_opt(p, inp):
-        out, _, _ = nnx.merge(graphdef, p, rest)(inp)
+        m = nnx.merge(graphdef, p, rest)
+        if cfg.enable_batch_split:  # The stages a batch-split decoder layer runs (`_batch_split_experts_shard_map`).
+          x_moe, route_in, _ = m.batch_split_route(inp)
+          x_val, x_scale, route_ag = m.batch_split_dispatch(x_moe, route_in)
+          y_part, _, _ = m.batch_split_experts(x_moe, x_val, x_scale, route_ag)
+          out = m.batch_split_combine(y_part, x_moe, route_ag)
+        else:
+          out, _, _ = m(inp)
         return jnp.mean(out.astype(jnp.float32) ** 2)
 
       with jax.set_mesh(mesh):
@@ -8812,21 +8827,23 @@ class _MoeFsdpBackwardReduceScatterBase(unittest.TestCase):
     grads_r_dict = nnx.to_pure_dict(grads_r)
     shd_dict = nnx.to_pure_dict(param_shardings)
     np.testing.assert_allclose(np.asarray(loss_o), np.asarray(loss_r), rtol=tol, atol=tol)
-    np.testing.assert_allclose(np.asarray(dx_o, np.float32), np.asarray(dx_r, np.float32), rtol=tol, atol=tol)
+    self._assert_close_scaled(dx_o, dx_r, tol)
     for w_name, fsdp_dim in (("wi_0", 1), ("wi_1", 1), ("wo", wo_fsdp_dim)):
-      np.testing.assert_allclose(
-          np.asarray(grads_o_dict[w_name], np.float32),
-          np.asarray(grads_r_dict[w_name], np.float32),
-          rtol=tol,
-          atol=tol,
-      )
+      self._assert_close_scaled(grads_o_dict[w_name], grads_r_dict[w_name], tol)
       grad_padded = self._pad_spec(grads_o_dict[w_name].sharding.spec, 3)
       self.assertEqual(grad_padded, self._pad_spec(shd_dict[w_name].spec, 3))
       self.assertIn("fsdp", grad_padded[fsdp_dim])
       self.assertNotIn("fsdp", grad_padded[3 - fsdp_dim])
 
-    # The explicit `psum_scatter` only exists when the weights are all-gathered inside the shard_map.
+    # The explicit `psum_scatter` only exists when the weights are all-gathered inside the shard_map, and runs in a
+    # SparseCore `compute_on` region only when the FSDP all-gathers are pinned.
+    pinned = bool(
+        extra_cfg.get("moe_pin_sparse_core_all_gathers") or extra_cfg.get("moe_pin_sparse_core_fsdp_all_gathers")
+    )
     self.assertEqual(self._has_prim_jaxpr(grad_jaxpr, "reduce_scatter"), expect_reduce_scatter)
+    self.assertEqual(
+        self._has_prim_jaxpr(grad_jaxpr, "reduce_scatter", inside="compute_on"), expect_reduce_scatter and pinned
+    )
     if not expect_reduce_scatter:
       return
 
@@ -8846,11 +8863,11 @@ class _MoeFsdpBackwardReduceScatterBase(unittest.TestCase):
         any(ar_re.search(line) and any(s in line for s in ref_expert_3d_shapes) for line in ref_hlo.splitlines())
     )
     self.assertIn("reduce-scatter", hlo)
-    # Only assert zero all-reduce for weights routed through `_fsdp_all_gather_major_rs`: on v5e/v6e,
+    # Only assert zero all-reduce for weights routed through `_fsdp_all_gather_rs`: on v5e/v6e,
     # XLA's own tuple `all-reduce-scatter` emitter may lower tiny boundary-aligned `wi` reduce-scatters
     # via an internal `all-reduce` sub-computation.
     fsdp_size = int(mesh.shape["fsdp"])
-    wi_uses_rs = (emb_dim // fsdp_size) % 16 != 0
+    wi_uses_rs = pinned or (emb_dim // fsdp_size) % 16 != 0
     checked_shapes = local_expert_3d_shapes if wi_uses_rs else (f"[{local_e},{cfg.moe_mlp_dim},{emb_dim}]",)
     for line in hlo.splitlines():
       if ar_re.search(line) and any(s in line for s in checked_shapes):
@@ -9108,6 +9125,38 @@ class MoeFsdpBackwardReduceScatterTest(_MoeFsdpBackwardReduceScatterBase):
       with self.subTest(case=sub_name):
         self._run_routed_case(sub_name, 36 * n_dev, "float32", "auto", extra_cfg, expect_reduce_scatter=False)
 
+  def test_routed_moe_sparse_core_pinned_gathers_reduce_scatter_aligned_weights(self):
+    """Pinned (not forward-only) FSDP all-gathers gather tile-aligned weights in the shard_map, RS on the SparseCore."""
+    n_dev = len(jax.devices())
+    pin = {"moe_pin_sparse_core_fsdp_all_gathers": True}
+    cases = [
+        ("sc_aligned_auto", 128 * n_dev, "auto", pin, True),
+        ("sc_aligned_explicit", 128 * n_dev, "explicit", pin, True),
+        ("sc_all_gathers_aligned", 128 * n_dev, "auto", {"moe_pin_sparse_core_all_gathers": True}, True),
+        # Unaligned weights keep the pinned boundary all-gather, as do forward-only pinning and the flag off.
+        ("sc_unaligned", 36 * n_dev, "auto", pin, False),
+        ("sc_fwd_only", 128 * n_dev, "auto", {**pin, "moe_pin_sparse_core_fsdp_all_gathers_fwd_only": True}, False),
+        ("sc_flag_off", 128 * n_dev, "auto", {**pin, "moe_fsdp_grad_reduce_scatter": False}, False),
+    ]
+    if n_dev >= 4:
+      ep2_roe = {**pin, "ici_expert_parallelism": 2, "ici_fsdp_parallelism": n_dev // 2, "num_experts": 16}
+      ep2_roe["use_ring_of_experts"] = True
+      cases += [
+          ("sc_aligned_ep2_fsdp_roe", 128 * (n_dev // 2), "auto", ep2_roe, True),
+          (
+              "sc_aligned_ep2_fsdp_roe_batch_split",
+              128 * (n_dev // 2),
+              "auto",
+              {**ep2_roe, "enable_batch_split": True, "scan_layers": True},
+              True,
+          ),
+      ]
+    for sub_name, emb_dim, shard_mode, extra_cfg, expect_reduce_scatter in cases:
+      with self.subTest(case=sub_name):
+        self._run_routed_case(
+            sub_name, emb_dim, "float32", shard_mode, extra_cfg, expect_reduce_scatter=expect_reduce_scatter
+        )
+
   def test_scanned_checkpointed_bf16_routed_moe_no_bwd_barrier(self):
     self._run_scan_case("non16_bf16_scan", 36 * len(jax.devices()))
 
@@ -9214,6 +9263,14 @@ class MoeFsdpBackwardReduceScatterTpuTest(_MoeFsdpBackwardReduceScatterBase):
                 "base_moe_mlp_dim": 36 * n_dev,
             },
             1,
+        ),
+        # Tile-aligned, gathered inside the shard_map because the FSDP all-gathers are pinned to a SparseCore. With
+        # [8, 128, 128] shards, v6e lowers wo's lane-dimension SparseCore reduce-scatter as an all-reduce instead.
+        (
+            "sc_pinned_aligned_tpu",
+            512 * n_dev,
+            {**tokamax, "moe_pin_sparse_core_fsdp_all_gathers": True, "base_mlp_dim": 512, "base_moe_mlp_dim": 512},
+            2,
         ),
     ]
     if n_dev >= 4:
