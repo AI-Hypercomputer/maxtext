@@ -32,7 +32,6 @@ handles model parameter resharding between the two, and manages the
 entire training loop, including checkpointing and metric logging.
 """
 
-
 import pathwaysutils
 
 import datetime
@@ -275,6 +274,7 @@ def _train_step_nnx(model_graphdef, config, state_mesh_shardings, state, data):
     `nnx.Intermediate`. `metrics` is a dict shaped like the Linen path's.
   """
   state = nnx.merge(model_graphdef, state)  # Reconstruct the TrainStateNNX.
+  nnx.pop(state.model, nnx.Intermediate)
   policy_graphdef, curr_params, rest = nnx.split(state.model, nnx.Param, ...)
   # Split the reference model into (graphdef, state) so we pass `ref_state` as
   # an explicit pytree-typed argument to `diff_wrapper` instead of closing over
@@ -287,6 +287,8 @@ def _train_step_nnx(model_graphdef, config, state_mesh_shardings, state, data):
     local_model = nnx.merge(policy_graphdef, param, rest, copy=True)
     local_ref = nnx.merge(ref_graphdef, ref_state, copy=True)
     loss, aux = grpo_loss_fn_nnx(local_model, config, data, None, None, local_ref, is_train=True)
+    # Strip sown intermediates (e.g., moe_lb_loss) so scan carry pytrees match across steps.
+    nnx.pop(local_model, nnx.Intermediate)
     _, _, new_rest = nnx.split(local_model, nnx.Param, ...)
     return loss, (aux, new_rest)
 
@@ -295,10 +297,10 @@ def _train_step_nnx(model_graphdef, config, state_mesh_shardings, state, data):
   if config.gradient_accumulation_steps <= 1:
     (loss, (aux, new_rest)), raw_grads = grad_func(curr_params, rest, ref_state, config, data)
   else:
-    # Mirror the pre-train NNX gradient-accumulation loop and the Linen GRPO one:
-    # params stay fixed across microbatches while the non-param state (rest, e.g.
-    # RNGs) advances in the scan carry. Grads are accumulated weighted by each
-    # microbatch's total_weights, then normalized once after the scan.
+    # Mirror the pre-train NNX gradient-accumulation loop: params stay fixed
+    # across microbatches while the non-param state (rest, e.g. RNGs) advances
+    # in the scan carry. Grads are summed unweighted and divided by
+    # gradient_accumulation_steps after the scan.
     def reshape_to_microbatch_accumulations(batch_arr):
       microbatches = config.gradient_accumulation_steps
       microbatch_shape = (microbatches, batch_arr.shape[0] // microbatches) + batch_arr.shape[1:]
@@ -309,23 +311,23 @@ def _train_step_nnx(model_graphdef, config, state_mesh_shardings, state, data):
     def accumulate_gradient(carry, microbatch):
       (_, (aux, new_rest)), cur_grad = grad_func(curr_params, carry["rest"], ref_state, config, microbatch)
       carry["loss"] += aux.total_loss
-      carry["grad"] = jax.tree_util.tree_map(lambda x, y: x * aux.total_weights + y, cur_grad, carry["grad"])
-      carry["total_weights"] += aux.total_weights
+      # grpo_loss_fn_nnx returns an unweighted per-example mean, so equal-sized microbatches
+      # contribute equally regardless of valid token count (and 0-token microbatches stay finite).
+      carry["grad"] = jax.tree_util.tree_map(lambda x, y: x + y, cur_grad, carry["grad"])
       carry["rest"] = new_rest
       return carry, aux
 
     init_carry = {
         "loss": 0.0,
         "grad": jax.tree_util.tree_map(jnp.zeros_like, curr_params),
-        "total_weights": 0.0,
         "rest": rest,
     }
     carry, aux = jax.lax.scan(accumulate_gradient, init_carry, ga_data, length=config.gradient_accumulation_steps)
-    # total_loss is already a per-batch mean (and includes moe_lb), so the full-batch
-    # loss is the mean across the equal-sized microbatches.
+    # total_loss and LossAux means are per-microbatch averages; only total_weights is a sum.
     loss = carry["loss"] / config.gradient_accumulation_steps
-    raw_grads = jax.tree_util.tree_map(lambda arr: arr / carry["total_weights"], carry["grad"])
-    aux = jax.tree.map(lambda x: jnp.sum(x, axis=0), aux)
+    raw_grads = jax.tree_util.tree_map(lambda arr: arr / config.gradient_accumulation_steps, carry["grad"])
+    total_weights = jnp.sum(aux.total_weights, axis=0)
+    aux = jax.tree.map(lambda x: jnp.mean(x, axis=0), aux).replace(total_weights=total_weights)
     new_rest = carry["rest"]
 
   nnx.update(state.model, new_rest)
