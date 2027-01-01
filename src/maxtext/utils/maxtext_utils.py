@@ -2891,6 +2891,10 @@ def create_device_mesh(config, devices=None):
           f"custom_mesh={custom_mesh_name!r} is incompatible with allow_split_physical_axes, "
           "use_lineage, optimize_mesh_for_tpu_v6e, or mesh_ring_axis."
       )
+  if custom_mesh_name == max_utils.SINGLE_TC_SNAKE_Y_XZ and (
+      getattr(config, "use_lineage", False) or getattr(config, "mesh_ring_axis", "")
+  ):
+    raise ValueError(f"custom_mesh={custom_mesh_name!r} is incompatible with use_lineage or mesh_ring_axis.")
 
   # Find possible unspecified parallelisms. The config derives these per-axis lists from
   # its `mesh_axes`, so they are the single source of truth for the mesh shape.
@@ -2949,7 +2953,11 @@ def create_device_mesh(config, devices=None):
           allow_split_physical_axes=allow_split_physical_axes,
       )
   else:
-    if allow_split_physical_axes:
+    if config.custom_mesh == max_utils.SINGLE_TC_SNAKE_Y_XZ and max_utils.is_valid_custom_mesh(
+        ici_parallelism, config.custom_mesh
+    ):
+      mesh = max_utils.create_custom_device_mesh(ici_parallelism, [1] * len(ici_parallelism), devices, config.custom_mesh)
+    elif allow_split_physical_axes:
       if max_utils.is_valid_custom_mesh(ici_parallelism, config.custom_mesh):
         mesh = mesh_utils.create_device_mesh(
             [16, 16],

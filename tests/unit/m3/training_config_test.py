@@ -116,6 +116,9 @@ class TrainingConfigTest(absltest.TestCase):
     )
     self.assertEqual((cfg.ici.fsdp_transpose, cfg.ici.context, cfg.ici.tensor_sequence), (2, 2, 2))
     self.assertEqual(cfg.custom_mesh, "hybrid_ring_64x4")
+    snake_cfg = MeshConfig(ici={"fsdp": 2, "expert": 8}, custom_mesh="single_tc_snake_y_xz")
+    self.assertEqual(snake_cfg.custom_mesh, "single_tc_snake_y_xz")
+    self.assertEqual(TrainingConfig(mesh=snake_cfg).mesh.custom_mesh, "single_tc_snake_y_xz")
     with self.assertRaises(ValidationError):
       MeshConfig(custom_mesh="hybrid_ring_16x16")
 

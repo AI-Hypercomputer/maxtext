@@ -226,6 +226,184 @@ class MaxUtilsCustomMesh(unittest.TestCase):
     with self.assertRaises(ValueError):
       max_utils.is_valid_custom_mesh([1, 1, 1, 1, 1, 16, 16, 1], "invalid_strategy")
 
+  def test_valid_single_tc_snake_y_xz(self):
+    self.assertTrue(max_utils.is_valid_custom_mesh([1, 1, 2, 1, 1, 1, 1, 8], max_utils.SINGLE_TC_SNAKE_Y_XZ))
+
+  def test_invalid_single_tc_snake_y_xz(self):
+    with self.assertRaisesRegex(ValueError, "exactly 2 non-unit axes"):
+      max_utils.is_valid_custom_mesh([1, 2, 2, 1, 1, 1, 1, 4], max_utils.SINGLE_TC_SNAKE_Y_XZ)
+    with self.assertRaisesRegex(ValueError, "outer==2"):
+      max_utils.is_valid_custom_mesh([1, 1, 4, 1, 1, 1, 1, 8], max_utils.SINGLE_TC_SNAKE_Y_XZ)
+
+
+class SingleTcSnakeMeshTest(unittest.TestCase):
+  """Tests closed no-wrap 1-hop Hamiltonian `(Y, snake(X, Z))` custom mesh construction."""
+
+  class _Fake3DDevice:
+
+    def __init__(self, coords, *, slice_index=0, device_id=0, core_on_chip=0, device_kind="TPU"):
+      self.coords = coords
+      self.core_on_chip = core_on_chip
+      self.slice_index = slice_index
+      self.process_index = slice_index
+      self.device_kind = device_kind
+      self.id = device_id
+
+  def _make_fake_3d_devices(self, dims, *, offset=(0, 0, 0), slice_index=0, id_offset=0):
+    dx, dy, dz = dims
+    ox, oy, oz = offset
+    return [
+        self._Fake3DDevice(
+            coords=(ox + x, oy + y, oz + z),
+            slice_index=slice_index,
+            device_id=id_offset + (x * dy + y) * dz + z,
+        )
+        for x in range(dx)
+        for y in range(dy)
+        for z in range(dz)
+    ]
+
+  def _assert_raw_l1_one_per_slice(self, mesh_arr, *, expected_grid, num_slices=1):
+    """Independently verifies raw no-wrap L1 distance == 1 on returned `mesh_arr` coordinates per slice."""
+    dx, dy, dz = expected_grid
+    slice_arrays = [mesh_arr[s] for s in range(num_slices)] if num_slices > 1 else [mesh_arr]
+    for s, slice_arr in enumerate(slice_arrays):
+      arr_2d = np.squeeze(slice_arr)
+      self.assertEqual(arr_2d.shape, (dy, dx * dz))
+      coords_set = {d.coords for d in arr_2d.ravel()}
+      self.assertEqual(len(coords_set), dx * dy * dz)
+      self.assertEqual({d.slice_index for d in arr_2d.ravel()}, {s})
+      outer, inner = arr_2d.shape
+      for i in range(outer):
+        for j in range(inner):
+          c = arr_2d[i, j].coords
+          c_outer = arr_2d[(i + 1) % outer, j].coords
+          c_inner = arr_2d[i, (j + 1) % inner].coords
+          self.assertEqual(
+              sum(abs(a - b) for a, b in zip(c, c_outer)),
+              1,
+              msg=f"slice={s} outer edge ({i},{j})->{((i + 1) % outer, j)}: {c} -> {c_outer}",
+          )
+          self.assertEqual(
+              sum(abs(a - b) for a, b in zip(c, c_inner)),
+              1,
+              msg=f"slice={s} inner edge ({i},{j})->{(i, (j + 1) % inner)}: {c} -> {c_inner}",
+          )
+
+  def test_single_slice_closed_nowrap_1hop_rings(self):
+    for dims, offset in (
+        ((2, 2, 2), (0, 0, 0)),
+        ((2, 2, 4), (0, 0, 0)),
+        ((4, 2, 4), (0, 0, 0)),
+        ((6, 2, 3), (2, 1, 4)),
+    ):
+      with self.subTest(dims=dims, offset=offset):
+        dx, dy, dz = dims
+        fake_devs = self._make_fake_3d_devices(dims, offset=offset)
+        ici_shape = (1, 1, dy, 1, 1, 1, 1, dx * dz)
+        mesh_arr, stats = max_utils.build_single_tc_snake_device_mesh(ici_shape, None, fake_devs)
+        self.assertEqual(mesh_arr.shape, ici_shape)
+        self.assertEqual(len({d.id for d in mesh_arr.ravel()}), dx * dy * dz)
+        self.assertEqual(stats["grid"], dims)
+        self.assertEqual(stats["ring_shape"], (dy, dx * dz))
+        self.assertEqual(stats["outer_max_hops"], 1)
+        self.assertEqual(stats["inner_max_hops"], 1)
+        self.assertEqual(stats["outer_diag_jumps"], 0)
+        self.assertEqual(stats["inner_diag_jumps"], 0)
+        self._assert_raw_l1_one_per_slice(mesh_arr, expected_grid=dims, num_slices=1)
+        via_custom = max_utils.create_custom_device_mesh(
+            ici_shape, (1,) * len(ici_shape), fake_devs, max_utils.SINGLE_TC_SNAKE_Y_XZ
+        )
+        self.assertTrue(np.array_equal(via_custom, mesh_arr))
+
+  def test_multi_slice_dcn_interleaving(self):
+    s0 = self._make_fake_3d_devices((2, 2, 4), slice_index=0, id_offset=0)
+    s1 = self._make_fake_3d_devices((2, 2, 4), slice_index=1, id_offset=16)
+    ici_shape = (1, 1, 2, 1, 1, 1, 1, 8)
+    dcn_shape = (2, 1, 1, 1, 1, 1, 1, 1)
+    mesh_arr, stats = max_utils.build_single_tc_snake_device_mesh(ici_shape, dcn_shape, s0 + s1)
+    self.assertEqual(mesh_arr.shape, (2, 1, 2, 1, 1, 1, 1, 8))
+    self.assertEqual(len({d.id for d in mesh_arr.ravel()}), 32)
+    self.assertEqual({d.slice_index for d in mesh_arr[0].ravel()}, {0})
+    self.assertEqual({d.slice_index for d in mesh_arr[1].ravel()}, {1})
+    self.assertEqual(stats["outer_max_hops"], 1)
+    self.assertEqual(stats["inner_max_hops"], 1)
+    self._assert_raw_l1_one_per_slice(mesh_arr, expected_grid=(2, 2, 4), num_slices=2)
+    via_custom = max_utils.create_custom_device_mesh(ici_shape, dcn_shape, s0 + s1, max_utils.SINGLE_TC_SNAKE_Y_XZ)
+    self.assertTrue(np.array_equal(via_custom, mesh_arr))
+
+  def test_create_device_mesh_dispatch_and_incompatible_flags(self):
+    """Covers `maxtext_utils.create_device_mesh` dispatch and upfront rejection of `use_lineage` / `mesh_ring_axis`."""
+    from maxtext.utils import maxtext_utils  # pylint: disable=import-outside-toplevel
+
+    mesh_axes = ["data", "stage", "fsdp", "fsdp_transpose", "sequence", "context", "tensor", "expert"]
+    fake_single = self._make_fake_3d_devices((4, 2, 4), slice_index=0, id_offset=0)
+    cfg_single = SimpleNamespace(
+        num_slices=1,
+        subslice_shape="",
+        enable_single_controller=False,
+        custom_mesh=max_utils.SINGLE_TC_SNAKE_Y_XZ,
+        ici_parallelism=[1, 1, 2, 1, 1, 1, 1, 16],
+        dcn_parallelism=[1, 1, 1, 1, 1, 1, 1, 1],
+        mesh_axes=mesh_axes,
+        allow_split_physical_axes=False,
+        optimize_mesh_for_tpu_v6e=False,
+        mesh_ring_axis="",
+        use_lineage=False,
+    )
+    mesh_single = maxtext_utils.create_device_mesh(cfg_single, devices=fake_single)
+    expected_single, _ = max_utils.build_single_tc_snake_device_mesh(cfg_single.ici_parallelism, None, fake_single)
+    self.assertTrue(np.array_equal(mesh_single, expected_single))
+    self._assert_raw_l1_one_per_slice(mesh_single, expected_grid=(4, 2, 4), num_slices=1)
+
+    s0 = self._make_fake_3d_devices((2, 2, 4), slice_index=0, id_offset=0)
+    s1 = self._make_fake_3d_devices((2, 2, 4), slice_index=1, id_offset=16)
+    cfg_multi = SimpleNamespace(
+        **{
+            **vars(cfg_single),
+            "num_slices": 2,
+            "ici_parallelism": [1, 1, 2, 1, 1, 1, 1, 8],
+            "dcn_parallelism": [2, 1, 1, 1, 1, 1, 1, 1],
+        }
+    )
+    mesh_multi = maxtext_utils.create_device_mesh(cfg_multi, devices=s0 + s1)
+    expected_multi, _ = max_utils.build_single_tc_snake_device_mesh(
+        cfg_multi.ici_parallelism, cfg_multi.dcn_parallelism, s0 + s1
+    )
+    self.assertTrue(np.array_equal(mesh_multi, expected_multi))
+    self._assert_raw_l1_one_per_slice(mesh_multi, expected_grid=(2, 2, 4), num_slices=2)
+
+    cfg_lineage = SimpleNamespace(**{**vars(cfg_single), "use_lineage": True})
+    with self.assertRaisesRegex(ValueError, "incompatible with use_lineage"):
+      maxtext_utils.create_device_mesh(cfg_lineage, devices=fake_single)
+
+    cfg_ring = SimpleNamespace(**{**vars(cfg_single), "mesh_ring_axis": "expert"})
+    with self.assertRaisesRegex(ValueError, "incompatible with use_lineage or mesh_ring_axis"):
+      maxtext_utils.create_device_mesh(cfg_ring, devices=fake_single)
+
+    with self.assertRaisesRegex(ValueError, "incompatible with use_lineage"):
+      pyconfig.initialize(
+          [
+              "",
+              get_test_config_path(),
+              "run_name=test_snake_lineage",
+              "use_lineage=true",
+              "custom_mesh=single_tc_snake_y_xz",
+          ]
+      )
+
+  def test_validation_rejects_unsupported_grids_and_shapes(self):
+    with self.assertRaisesRegex(ValueError, "even X>=2"):
+      max_utils.build_single_tc_snake_device_mesh((1, 2, 9), None, self._make_fake_3d_devices((3, 2, 3)))
+    with self.assertRaisesRegex(ValueError, r"Y==2"):
+      max_utils.build_single_tc_snake_device_mesh((1, 4, 8), None, self._make_fake_3d_devices((2, 4, 4)))
+    with self.assertRaisesRegex(ValueError, "exactly 2 non-unit"):
+      max_utils.build_single_tc_snake_device_mesh((2, 2, 4), None, self._make_fake_3d_devices((2, 2, 4)))
+    dup = self._make_fake_3d_devices((2, 2, 2))
+    dup[-1] = self._Fake3DDevice(coords=(0, 0, 0), slice_index=0, device_id=99)
+    with self.assertRaisesRegex(ValueError, "Duplicate 3D device coordinate"):
+      max_utils.build_single_tc_snake_device_mesh((2, 4), None, dup)
+
 
 class RingAxisDeviceMeshTest(unittest.TestCase):
   """Tests ring-axis device mesh creation."""

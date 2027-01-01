@@ -113,7 +113,7 @@ class MeshConfig(_FrozenConfig):
       False,
       description="Shard optimizer state across the data-parallel axis (ZeRO-1).",
   )
-  custom_mesh: Literal["", "hybrid_ring_64x4", "hybrid_ring_32x8"] = Field(
+  custom_mesh: Literal["", "hybrid_ring_64x4", "hybrid_ring_32x8", "single_tc_snake_y_xz"] = Field(
       "",
       description="Hand-tuned physical device ordering ('' for the default topology-aware layout).",
   )
