@@ -16,6 +16,7 @@
 
 import types
 import unittest
+from unittest import mock
 
 import pytest
 
@@ -50,9 +51,10 @@ def _config():
 class _FakeMultiModalFeature:
   """Stands in for a vLLM multimodal feature: `data.get_data()` returns the processor outputs of one item."""
 
-  def __init__(self, processor_outputs, offset: int = 0):
+  def __init__(self, processor_outputs, offset: int = 3, length: int = 4, modality: str = "image"):
     self.data = None if processor_outputs is None else types.SimpleNamespace(get_data=lambda: processor_outputs)
-    self.mm_position = types.SimpleNamespace(offset=offset)
+    self.modality = modality
+    self.mm_position = types.SimpleNamespace(offset=offset, length=length)
 
 
 def _prompt_with_one_image(config):
@@ -105,9 +107,17 @@ class MropeInputPositionsTest(unittest.TestCase):
 
   def test_video_input_is_rejected(self):
     config = _config()
-    video = _FakeMultiModalFeature({"video_grid_thw": np.array([2, 4, 4])})
-    with self.assertRaisesRegex(ValueError, "does not support video inputs"):
-      multimodal.Qwen3VLMultimodalHandler().mrope_input_positions(config, _prompt_with_one_image(config), [video])
+    handler = multimodal.Qwen3VLMultimodalHandler()
+    for feature in (
+        _FakeMultiModalFeature({"video_grid_thw": np.array([2, 4, 4])}),
+        _FakeMultiModalFeature(_IMAGE_FEATURE, modality="video"),
+    ):
+      with self.assertRaisesRegex(ValueError, "does not support video inputs"):
+        handler.mrope_input_positions(config, _prompt_with_one_image(config), [feature])
+    with self.assertRaisesRegex(ValueError, "does not support audio inputs"):
+      handler.mrope_input_positions(
+          config, _prompt_with_one_image(config), [_FakeMultiModalFeature(_IMAGE_FEATURE, modality="audio")]
+      )
 
   def test_unsorted_multi_image_features_are_ordered_by_offset(self):
     config = _config()
@@ -121,8 +131,8 @@ class MropeInputPositionsTest(unittest.TestCase):
         + [tokens.image_pad] * 6
         + [tokens.vision_end, _TEXT_TOKEN]
     )
-    feature_first = _FakeMultiModalFeature({"image_grid_thw": np.array([1, 4, 4])}, offset=2)
-    feature_second = _FakeMultiModalFeature({"image_grid_thw": np.array([1, 4, 6])}, offset=9)
+    feature_first = _FakeMultiModalFeature({"image_grid_thw": np.array([1, 4, 4])}, offset=2, length=4)
+    feature_second = _FakeMultiModalFeature({"image_grid_thw": np.array([1, 4, 6])}, offset=9, length=6)
 
     expected_pos, expected_delta_arr = processor_qwen3_omni.get_rope_index(
         input_ids=np.asarray(prompt, dtype=np.int64)[np.newaxis, :],
@@ -171,31 +181,102 @@ class MropeInputPositionsTest(unittest.TestCase):
     self.assertEqual(positions.dtype, np.int32)
     self.assertEqual(delta, -2)
 
-    # Case 2: inhomogeneous multi-tile 2D array + 1D list across 3 images.
+    # Case 2: contiguous multi-tile 2D array + 1D list across 2 features (10 + 4 = 14 merged image tokens).
     tokens = processor_qwen3_omni.QwenTokens(config)
     prompt = (
         [_TEXT_TOKEN, tokens.vision_start]
-        + [tokens.image_pad] * 4
-        + [tokens.vision_end, _TEXT_TOKEN, tokens.vision_start]
-        + [tokens.image_pad] * 6
+        + [tokens.image_pad] * 10
         + [tokens.vision_end, _TEXT_TOKEN, tokens.vision_start]
         + [tokens.image_pad] * 4
         + [tokens.vision_end, _TEXT_TOKEN]
     )
-    expected_pos, expected_delta_arr = processor_qwen3_omni.get_rope_index(
-        input_ids=np.asarray(prompt, dtype=np.int64)[np.newaxis, :],
-        image_grid_thw=np.array([[1, 4, 4], [1, 4, 6], [1, 4, 4]], dtype=np.int64),
-        spatial_merge_size=config.spatial_merge_size_for_vit,
-        position_id_per_seconds=config.position_id_per_seconds,
-        config=config,
+    expected_positions = np.array(
+        [
+            [0, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 7, 8, 9, 10, 10, 10, 10, 12, 13],
+            [0, 1, 2, 2, 3, 3, 4, 4, 4, 5, 5, 5, 7, 8, 9, 10, 10, 11, 11, 12, 13],
+            [0, 1, 2, 3, 2, 3, 4, 5, 6, 4, 5, 6, 7, 8, 9, 10, 11, 10, 11, 12, 13],
+        ],
+        dtype=np.int32,
     )
     features = [
-        _FakeMultiModalFeature({"image_grid_thw": np.array([[1, 4, 4], [1, 4, 6]])}, offset=2),
-        _FakeMultiModalFeature({"image_grid_thw": [1, 4, 4]}, offset=18),
+        _FakeMultiModalFeature({"image_grid_thw": np.array([[1, 4, 4], [1, 4, 6]])}, offset=2, length=10),
+        _FakeMultiModalFeature({"image_grid_thw": [1, 4, 4]}, offset=15, length=4),
     ]
     positions, delta = handler.mrope_input_positions(config, prompt, features)
-    np.testing.assert_array_equal(positions, expected_pos[0].T.astype(np.int32))
-    self.assertEqual(delta, int(expected_delta_arr[0, 0]))
+    np.testing.assert_array_equal(positions, expected_positions)
+    self.assertEqual(delta, -7)
+
+  def test_mrope_ignores_unattached_special_tokens_and_handles_empty_prompt(self):
+    config = _config()
+    tokens = processor_qwen3_omni.QwenTokens(config)
+    handler = multimodal.Qwen3VLMultimodalHandler()
+
+    empty_positions, empty_delta = handler.mrope_input_positions(config, [], [])
+    self.assertEqual(empty_positions.shape, (3, 0))
+    self.assertEqual(empty_positions.dtype, np.int32)
+    self.assertEqual(empty_delta, 0)
+
+    # Unattached delimiter and modality tokens before/after the feature span are numbered as plain text.
+    extra_tail = [
+        tokens.vision_start,
+        tokens.video_pad,
+        tokens.audio_start,
+        tokens.audio_pad,
+        tokens.vision_start,
+        tokens.image_pad,
+        tokens.vision_start,
+    ]
+    extra_head = [tokens.vision_start, tokens.image_pad]
+    prompt = extra_head + _prompt_with_one_image(config) + extra_tail
+    positions, delta = handler.mrope_input_positions(
+        config, prompt, [_FakeMultiModalFeature(_IMAGE_FEATURE, offset=5, length=4)]
+    )
+    expected_head = np.tile(np.arange(2, dtype=np.int32), (3, 1))
+    expected_tail = np.tile(np.arange(9, 9 + len(extra_tail), dtype=np.int32), (3, 1))
+    expected = np.concatenate([expected_head, _EXPECTED_IMAGE_POSITIONS + 2, expected_tail], axis=1)
+    np.testing.assert_array_equal(positions, expected)
+    self.assertEqual(delta, -2)
+
+  def test_mrope_rejects_invalid_spans_and_grids(self):
+    config = _config()
+    prompt = _prompt_with_one_image(config)
+    handler = multimodal.Qwen3VLMultimodalHandler()
+    cases = [
+        ([_FakeMultiModalFeature(_IMAGE_FEATURE, offset=-1, length=4)], "out of bounds"),
+        ([_FakeMultiModalFeature(_IMAGE_FEATURE, offset=6, length=4)], "out of bounds"),
+        (
+            [
+                _FakeMultiModalFeature(_IMAGE_FEATURE, offset=1, length=4),
+                _FakeMultiModalFeature(_IMAGE_FEATURE, offset=4, length=4),
+            ],
+            "overlaps",
+        ),
+        ([_FakeMultiModalFeature({"image_grid_thw": [1, 0, 4]}, offset=3, length=0)], "positive"),
+        ([_FakeMultiModalFeature({"image_grid_thw": [1, 3, 4]}, offset=3, length=2)], "divisible"),
+        ([_FakeMultiModalFeature(_IMAGE_FEATURE, offset=3, length=3)], "does not match"),
+        ([_FakeMultiModalFeature({"image_grid_thw": [[1, 4]]}, offset=3, length=4)], "3 dimensions"),
+        ([_FakeMultiModalFeature({"image_grid_thw": [[1, 4, 4, 2]]}, offset=3, length=4)], "3 dimensions"),
+        ([_FakeMultiModalFeature({"image_grid_thw": [[]]}, offset=3, length=0)], "3 dimensions"),
+        ([_FakeMultiModalFeature({"image_grid_thw": [[1 << 63, 4, 4]]}, offset=3, length=4)], "int64 range"),
+        (
+            [_FakeMultiModalFeature({"image_grid_thw": [[1, (1 << 62) + 2, 16]]}, offset=0, length=8)],
+            "does not match",
+        ),
+        (
+            [_FakeMultiModalFeature({"image_grid_thw": [[1, 1 << 62, 8], [1, 1 << 62, 8], [1, 4, 4]]})],
+            "does not match",
+        ),
+    ]
+    for features, pattern in cases:
+      with self.subTest(pattern=pattern, features=features):
+        with self.assertRaisesRegex(ValueError, pattern):
+          handler.mrope_input_positions(config, prompt, features)
+
+    for bad_merge in (0, -2, False):
+      bad_cfg = _config()
+      bad_cfg.spatial_merge_size_for_vit = bad_merge
+      with self.assertRaisesRegex(ValueError, "spatial_merge_size must be positive"):
+        handler.mrope_input_positions(bad_cfg, prompt, [_FakeMultiModalFeature(_IMAGE_FEATURE)])
 
 
 class DeepstackEmbeddingsTest(unittest.TestCase):
@@ -243,6 +324,7 @@ class DeepstackEmbeddingsTest(unittest.TestCase):
         patch_size_for_vit=2,
         temporal_patch_size_for_vit=1,
         num_channels_for_vit=3,
+        spatial_merge_size_for_vit=2,
         logical_axis_rules=(),
         dtype="float32",
         deepstack_visual_indexes_for_vit=(0, 1),
@@ -286,6 +368,7 @@ class DeepstackEmbeddingsTest(unittest.TestCase):
         patch_size_for_vit=2,
         temporal_patch_size_for_vit=1,
         num_channels_for_vit=3,
+        spatial_merge_size_for_vit=2,
         logical_axis_rules=(),
         dtype="float32",
         deepstack_visual_indexes_for_vit=(),
@@ -312,7 +395,116 @@ class DeepstackEmbeddingsTest(unittest.TestCase):
     np.testing.assert_array_equal(padded[..., 4:], np.zeros((2, 3, 8), dtype=np.float32))
 
 
-def _adapter_around(model: nnx.Module, num_deepstack_layers: int, emb_dim: int = 4) -> adapter.MaxTextForCausalLM:
+class Qwen3VLHandlerContractTest(unittest.TestCase):
+  """Registration limits, placeholder token IDs, and input validation for Qwen3VLMultimodalHandler."""
+
+  def test_register_processor_declares_image_only_limits(self):
+    # pylint: disable=import-outside-toplevel,protected-access
+    from vllm.config import MultiModalConfig
+    from vllm.exceptions import VLLMValidationError
+    from vllm.model_executor.models.qwen3_vl import Qwen3VLMultiModalDataParser, Qwen3VLProcessingInfo
+
+    class _DummyModel:
+      pass
+
+    class _TextKwargs:
+      add_special_tokens: bool
+
+    class _ProcessorKwargs:
+      text_kwargs: _TextKwargs
+
+    class _ImageKwargs:
+      min_pixels: int
+
+    mm_cfg = MultiModalConfig(enable_mm_embeds=True, limit_per_prompt={"video": 0})
+    fake_processor = types.SimpleNamespace(
+        valid_processor_kwargs=_ProcessorKwargs,
+        image_processor=types.SimpleNamespace(valid_kwargs=_ImageKwargs),
+    )
+    ctx = types.SimpleNamespace(
+        get_hf_processor=lambda *_, **__: fake_processor,
+        get_mm_config=lambda: mm_cfg,
+    )
+
+    handler = multimodal.Qwen3VLMultimodalHandler()
+    handler.register_processor(_DummyModel)
+    info_cls = _DummyModel._processor_factory.info
+    self.assertTrue(issubclass(info_cls, Qwen3VLProcessingInfo))
+
+    info = info_cls(ctx)
+    self.assertEqual(info.get_supported_mm_limits(), {"image": None})
+    self.assertEqual(
+        info.get_supported_mm_processor_kwargs(),
+        {"text_kwargs": {"add_special_tokens"}, "images_kwargs": {"min_pixels"}},
+    )
+    with (
+        mock.patch.object(info, "get_max_image_tokens", return_value=256),
+        mock.patch.object(info, "get_max_video_tokens", side_effect=AssertionError("unexpected video query")),
+    ):
+      self.assertEqual(info.get_mm_max_tokens_per_item(seq_len=1024, mm_counts={"image": 1}), {"image": 256})
+
+    for mm_cfg_case in (mm_cfg, MultiModalConfig()):
+      case_ctx = types.SimpleNamespace(
+          get_hf_processor=lambda *_, **__: fake_processor,
+          get_mm_config=lambda cfg=mm_cfg_case: cfg,
+      )
+      case_info = info_cls(case_ctx)
+      with mock.patch.object(case_info, "get_data_parser", return_value=Qwen3VLMultiModalDataParser(2)):
+        with self.assertRaisesRegex(VLLMValidationError, "does not support video inputs"):
+          case_info.parse_mm_data({"video": {"video_embeds": torch.zeros((1, 4))}}, validate=True)
+        with self.assertRaisesRegex(VLLMValidationError, "does not support precomputed image embeddings"):
+          case_info.parse_mm_data(
+              {"image": {"image_embeds": torch.zeros((1, 4)), "image_grid_thw": torch.tensor([[1, 2, 2]])}},
+              validate=True,
+          )
+        self.assertEqual(len(case_info.parse_mm_data({"video": []}, validate=False)["video"]), 0)
+
+  def test_embed_multimodal_rejects_video_and_missing_keys(self):
+    handler = multimodal.Qwen3VLMultimodalHandler()
+    model = types.SimpleNamespace(vision_encoder=None)
+    mesh = Mesh(np.array(jax.devices()), ("data",))
+    cfg = types.SimpleNamespace(
+        dtype="float32",
+        patch_size_for_vit=2,
+        temporal_patch_size_for_vit=1,
+        num_channels_for_vit=3,
+        spatial_merge_size_for_vit=2,
+    )
+    with self.assertRaisesRegex(ValueError, "does not support video inputs"):
+      handler.embed_multimodal(model, cfg, mesh, pixel_values_videos=torch.zeros((1, 4)))
+    with self.assertRaisesRegex(ValueError, "does not support video inputs"):
+      handler.embed_multimodal(model, cfg, mesh, video_grid_thw=np.array([[2, 4, 4]]))
+    with self.assertRaisesRegex(ValueError, "does not support video inputs"):
+      handler.embed_multimodal(model, cfg, mesh, video_embeds=torch.zeros((1, 4)))
+    with self.assertRaisesRegex(ValueError, "precomputed image embeddings"):
+      handler.embed_multimodal(model, cfg, mesh, image_embeds=torch.zeros((1, 4)))
+    with self.assertRaisesRegex(ValueError, "pixel_values"):
+      handler.embed_multimodal(model, cfg, mesh, image_grid_thw=np.array([[1, 2, 2]]))
+    with self.assertRaisesRegex(ValueError, "pixel_values"):
+      handler.embed_multimodal(model, cfg, mesh, pixel_values=torch.zeros((4, 12)))
+    for bad_pixels, bad_grid, pattern in (
+        (torch.zeros((4,)), [[1, 2, 2]], "2D pixel_values"),
+        (torch.zeros((4, 10)), [[1, 2, 2]], "width 12"),
+        (torch.zeros((4, 12)), [], "missing data"),
+        (torch.zeros((4, 12)), torch.empty((0, 3)), "missing data"),
+        (torch.zeros((4, 12)), [[1, 2]], "3 dimensions"),
+        (torch.zeros((4, 12)), [[-1, 2, 2]], "positive"),
+        (torch.zeros((4, 12)), [[0, 2, 2]], "positive"),
+        (torch.zeros((12, 12)), [[1, 3, 4]], "divisible"),
+        (torch.zeros((5, 12)), [[1, 2, 2]], "requires 4 patches"),
+        (torch.zeros((3, 12)), [[1, 2, 2]], "requires at least 4 patches"),
+    ):
+      with self.subTest(pattern=pattern, bad_grid=bad_grid):
+        with self.assertRaisesRegex(ValueError, pattern):
+          handler.embed_multimodal(model, cfg, mesh, pixel_values=bad_pixels, image_grid_thw=bad_grid)
+
+
+def _adapter_around(
+    model: nnx.Module,
+    num_deepstack_layers: int,
+    emb_dim: int = 4,
+    multimodal_handler=None,
+) -> adapter.MaxTextForCausalLM:
   """Builds a MaxTextForCausalLM around a stub model without loading a checkpoint, as vllm_decode_test does."""
   wrapper = object.__new__(adapter.MaxTextForCausalLM)
   object.__setattr__(wrapper, "model", model)
@@ -324,6 +516,7 @@ def _adapter_around(model: nnx.Module, num_deepstack_layers: int, emb_dim: int =
   )
   object.__setattr__(wrapper, "model_mode", "autoregressive")
   object.__setattr__(wrapper, "num_deepstack_layers", num_deepstack_layers)
+  object.__setattr__(wrapper, "multimodal_handler", multimodal_handler)
   return wrapper
 
 
@@ -360,6 +553,50 @@ class AdapterDeepstackTest(unittest.TestCase):
     self.assertEqual(embeds.shape, (3, self.EMB_DIM * (1 + self.NUM_LAYERS)))
     np.testing.assert_array_equal(embeds[:, : self.EMB_DIM], table[input_ids])
     np.testing.assert_array_equal(embeds[:, self.EMB_DIM :], np.zeros((3, self.EMB_DIM * self.NUM_LAYERS)))
+
+  def test_embed_input_ids_uses_is_multimodal_mask_and_ignores_unmasked_placeholders(self):
+    table = jnp.arange(1, 1 + 10 * self.EMB_DIM, dtype=jnp.float32).reshape(10, self.EMB_DIM)
+    wrapper = _adapter_around(
+        _stub_decoder(table, {}),
+        num_deepstack_layers=0,
+        emb_dim=self.EMB_DIM,
+        multimodal_handler=multimodal.Qwen3VLMultimodalHandler(),
+    )
+    input_ids = jnp.array([7, 8, 7, 7, 2], dtype=jnp.int32)
+    is_multimodal = jnp.array([False, False, True, True, False], dtype=jnp.bool_)
+    mm_embeds = jnp.array([[100.0, 101.0, 102.0, 103.0], [200.0, 201.0, 202.0, 203.0]], dtype=jnp.float32)
+
+    merged = wrapper.embed_input_ids(input_ids, mm_embeds, is_multimodal=is_multimodal)
+    expected = jnp.stack([table[7], table[8], mm_embeds[0], mm_embeds[1], table[2]], axis=0)
+    np.testing.assert_array_equal(merged, expected)
+
+    jitted = jax.jit(multimodal.merge_masked_multimodal_embeddings)(table[input_ids], mm_embeds, is_multimodal)
+    np.testing.assert_array_equal(jitted, expected)
+
+    # Fewer embedding rows than True mask entries retain text embeddings instead of repeating the last row.
+    truncated = wrapper.embed_input_ids(input_ids, mm_embeds[:1], is_multimodal=is_multimodal)
+    np.testing.assert_array_equal(truncated, jnp.stack([table[7], table[8], mm_embeds[0], table[7], table[2]], axis=0))
+
+    empty_mm = jnp.zeros((0, self.EMB_DIM), dtype=jnp.float32)
+    empty = wrapper.embed_input_ids(input_ids, empty_mm, is_multimodal=is_multimodal)
+    np.testing.assert_array_equal(empty, table[input_ids])
+
+    with self.assertRaisesRegex(ValueError, "is_multimodal is required"):
+      wrapper.embed_input_ids(input_ids, mm_embeds)
+    with self.assertRaisesRegex(ValueError, "boolean dtype"):
+      wrapper.embed_input_ids(input_ids, mm_embeds, is_multimodal=jnp.array([0, 0, 1, 1, 0], dtype=jnp.int32))
+    with self.assertRaisesRegex(ValueError, "boolean dtype"):
+      wrapper.embed_input_ids(input_ids, empty_mm, is_multimodal=jnp.array([0, 0, 1, 1, 0], dtype=jnp.float32))
+    with self.assertRaisesRegex(ValueError, "does not match"):
+      wrapper.embed_input_ids(input_ids, mm_embeds, is_multimodal=is_multimodal[:-1])
+    with self.assertRaisesRegex(ValueError, "multimodal_embeddings shape"):
+      wrapper.embed_input_ids(input_ids, mm_embeds[:, :2], is_multimodal=is_multimodal)
+
+    bf16_merged = multimodal.merge_masked_multimodal_embeddings(
+        table[input_ids].astype(jnp.bfloat16), mm_embeds, is_multimodal
+    )
+    self.assertEqual(bf16_merged.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(bf16_merged, expected.astype(jnp.bfloat16))
 
   def test_call_hands_token_embeddings_deepstack_features_and_mask_to_the_decoder(self):
     num_tokens, emb_dim = 5, self.EMB_DIM

@@ -81,7 +81,7 @@ class MultimodalHandlerTest(unittest.TestCase):
     handler = get_multimodal_handler("qwen3-vl-2b")
 
     self.assertIsNotNone(handler)
-    self.assertEqual(handler.placeholder_token_ids(types.SimpleNamespace(image_token_id=42)), [42])
+    self.assertEqual(handler.num_deepstack_layers(types.SimpleNamespace(deepstack_visual_indexes_for_vit=[1, 2])), 2)
     self.assertIsNone(get_multimodal_handler("qwen3-30b-a3b"))
 
 
