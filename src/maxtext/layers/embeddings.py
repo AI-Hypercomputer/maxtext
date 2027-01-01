@@ -23,7 +23,7 @@ from typing import Any
 import jax
 from jax import lax
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
 from flax import nnx
 
@@ -31,7 +31,7 @@ from maxtext.common.common_types import ShardMode, MODEL_MODE_PREFILL, MODEL_MOD
 from maxtext.layers.initializers import Initializer, default_embed_init
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
-from maxtext.utils.sharding import logical_to_mesh_axes, create_sharding, truncate_out_sharding
+from maxtext.utils.sharding import logical_to_mesh_axes, truncate_out_sharding
 
 _MAX_WAVELENGTH = 10_000
 
@@ -726,13 +726,6 @@ class YarnRotaryEmbedding(nnx.Module):
     if self.dot_pairwise and not self.pairwise:
       raise ValueError("rope_dot_pairwise=True requires rope_pairwise=True.")
 
-    # freqs are [batch, length, half_dim]; the trailing head-dim slice is never sharded.
-    self.freqs_sharding = (
-        create_sharding(mesh, ("activation_batch", "activation_length", None))
-        if shard_mode == ShardMode.EXPLICIT
-        else None
-    )
-
     if self.embedding_dims % 2:
       raise ValueError("Embedding dim for rotary position embedding must be a multiple of 2.")
 
@@ -817,10 +810,31 @@ class YarnRotaryEmbedding(nnx.Module):
         position.astype(jnp.float32)[:, :, jnp.newaxis, jnp.newaxis] * inv_freqs[jnp.newaxis, jnp.newaxis, jnp.newaxis, :]
     )
 
+  def _clamp_position(self, position: Array) -> Array:
+    """Clamps positions to match JAX gather indexing into `freqs_cis`."""
+    pos = jnp.where(position < 0, position + self.max_position_embeddings, position)
+    return jnp.clip(pos, 0, self.max_position_embeddings - 1)
+
+  def _reshard_position_for_explicit(self, position: Array, inputs: Array) -> Array:
+    """Reshards `position` to match `inputs`'s batch/sequence axes under explicit sharding."""
+    in_sharding = getattr(jax.typeof(inputs), "sharding", None)
+    in_mesh = getattr(in_sharding, "mesh", None)
+    if in_mesh is None or not any(t == AxisType.Explicit for t in getattr(in_mesh, "axis_types", ())):
+      return position
+    in_spec = in_sharding.spec
+    pos_spec = PartitionSpec(
+        in_spec[0] if len(in_spec) > 0 and position.shape[0] == inputs.shape[0] else None,
+        in_spec[1] if len(in_spec) > 1 and position.shape[1] == inputs.shape[1] else None,
+    )
+    pos_sharding = getattr(jax.typeof(position), "sharding", None)
+    if getattr(pos_sharding, "mesh", None) == in_mesh and getattr(pos_sharding, "spec", None) == pos_spec:
+      return position
+    target_mesh = self.mesh if isinstance(self.mesh, Mesh) and self.mesh.abstract_mesh == in_mesh else in_mesh
+    return jax.sharding.reshard(position, NamedSharding(target_mesh, pos_spec))
+
   def _gather_freqs_cis(self, position: Array) -> Array:
     """Looks up precomputed complex frequencies, returning shape [B, S, 1, half_dim]."""
-    freqs = self.freqs_cis.at[position].get(out_sharding=self.freqs_sharding)  # shape: [B, S, half_dim]
-    return freqs[:, :, jnp.newaxis, :]
+    return _cis(self._position_angles(self._clamp_position(position), self.inv_freqs))
 
   def _cos_sin(self, position: Array, repeat_interleave: bool = False) -> tuple[Array, Array]:
     """Returns float32 (cos, sin) of the RoPE angles, each of shape [B, S, 1, half_dim].
@@ -828,16 +842,11 @@ class YarnRotaryEmbedding(nnx.Module):
     With repeat_interleave=True, each frequency is repeated twice ([f_0, f_0, f_1, f_1, ...]) to match the
     interleaved layout, giving shape [B, S, 1, dim].
     """
-    if self.direct_position_freqs:
-      inv_freqs = jnp.repeat(self.inv_freqs, 2) if repeat_interleave else self.inv_freqs
-      angles = self._position_angles(position, inv_freqs)
-      return jnp.cos(angles), jnp.sin(angles)
-    freqs = self._gather_freqs_cis(position)
-    cos, sin = jnp.real(freqs), jnp.imag(freqs)
-    if repeat_interleave:
-      cos = jnp.repeat(cos, 2, axis=-1)
-      sin = jnp.repeat(sin, 2, axis=-1)
-    return cos, sin
+    if not self.direct_position_freqs:
+      position = self._clamp_position(position)
+    inv_freqs = jnp.repeat(self.inv_freqs, 2) if repeat_interleave else self.inv_freqs
+    angles = self._position_angles(position, inv_freqs)
+    return jnp.cos(angles), jnp.sin(angles)
 
   def __call__(self, inputs: Array, position: None | Array = None) -> Array:
     """Applies the rotary positional embedding using the precomputed complex frequencies.
@@ -862,6 +871,9 @@ class YarnRotaryEmbedding(nnx.Module):
       position = jnp.arange(seq_length, dtype=jnp.int32)[jnp.newaxis, :]
     else:
       position = position.astype(jnp.int32)
+
+    if self.shard_mode == ShardMode.EXPLICIT:
+      position = self._reshard_position_for_explicit(position, inputs)
 
     if self.interleave and self.pairwise:
       with jax.named_scope("rope_pairwise"):
@@ -892,30 +904,53 @@ class YarnRotaryEmbedding(nnx.Module):
           rotated_pairs = pairs * cos + swapped * sin * sign
           output = rotated_pairs.reshape(b, s, n, h)
     else:
-      if self.direct_position_freqs:
-        freqs = _cis(self._position_angles(position, self.inv_freqs))  # shape: [B, S, 1, half_dim]
-      else:
-        freqs = self._gather_freqs_cis(position)  # shape: [B, S, 1, half_dim]
       if self.interleave:
-        # Inputs with interleaved format [real1, img1, real2, img2, ...] at last dimension
-        # Convert the last dimension into a complex representation.
-        # First reshape so that each pair of numbers represents the real and imaginary parts.
-        b, s, n, h = inputs.shape
-        half_dim = h // 2
-        inputs_reshaped = inputs.reshape(b, s, n, half_dim, 2)
-        first_half, second_half = inputs_reshaped[..., 0], inputs_reshaped[..., 1]
+        # Inputs with interleaved format [real1, img1, real2, img2, ...] at last dimension;
+        # output uses concatenated format [real1, real2, ..., img1, img2, ...].
+        # Apply the deinterleave and swap-sign permutations as rank-4 matmuls on the minor dim
+        # instead of reshaping to rank 5 [B, S, N, half_dim, 2] to avoid TPU layout copies.
+        # Cast `inputs` to float32 before the matmuls so autodiff accumulates both backward
+        # terms in float32 before casting once back to `inputs.dtype` (matching complex RoPE).
+        half_dim = inputs.shape[3] // 2
+        pos = position if self.direct_position_freqs else self._clamp_position(position)
+        inv_freqs = self.inv_freqs
+        angles = self._position_angles(pos, jnp.concatenate([inv_freqs, inv_freqs]))
+        cos_cat, sin_cat = jnp.cos(angles), jnp.sin(angles)
+        eye = jnp.eye(half_dim, dtype=jnp.float32)
+        p_even = jnp.kron(eye, jnp.asarray([[1], [0]], dtype=jnp.float32))
+        p_odd = jnp.kron(eye, jnp.asarray([[0], [1]], dtype=jnp.float32))
+        p_deinterleave = jnp.concatenate([p_even, p_odd], axis=1)
+        p_swap_signed = jnp.concatenate([-p_odd, p_even], axis=1)
+        inputs_f32 = inputs.astype(jnp.float32)
+        deinterleaved = jax.lax.dot_general(
+            inputs_f32,
+            p_deinterleave,
+            (((3,), (0,)), ((), ())),
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+        swapped_signed = jax.lax.dot_general(
+            inputs_f32,
+            p_swap_signed,
+            (((3,), (0,)), ((), ())),
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+        output = deinterleaved * cos_cat + swapped_signed * sin_cat
       else:
+        if self.direct_position_freqs:
+          freqs = _cis(self._position_angles(position, self.inv_freqs))  # shape: [B, S, 1, half_dim]
+        else:
+          freqs = self._gather_freqs_cis(position)  # shape: [B, S, 1, half_dim]
         # Inputs with concatenated format [real1, real2, ..., img1, img2, ...] at last dimension
         first_half, second_half = jnp.split(inputs, 2, axis=-1)
-
-      inputs_complex = first_half + 1j * second_half  # shape: [b, s, n, half_dim]
-      # Apply the rotary transformation via complex multiplication.
-      rotated = jnp.multiply(inputs_complex, freqs)  # shape: [b, s, n, half_dim]
-
-      # Convert the complex result back to a real tensor.
-      # Split the complex number into its real and imaginary parts.
-      # [real1, real2, ..., img1, img2, ...]
-      output = jnp.concatenate([jnp.real(rotated), jnp.imag(rotated)], axis=-1)
+        inputs_complex = first_half + 1j * second_half  # shape: [b, s, n, half_dim]
+        # Apply the rotary transformation via complex multiplication.
+        rotated = jnp.multiply(inputs_complex, freqs)  # shape: [b, s, n, half_dim]
+        # Convert the complex result back to a real tensor.
+        # Split the complex number into its real and imaginary parts.
+        # [real1, real2, ..., img1, img2, ...]
+        output = jnp.concatenate([jnp.real(rotated), jnp.imag(rotated)], axis=-1)
 
     if self.attention_scaling:
       attention_scaling = 1.0 if self.rope_factor <= 1 else (0.1 * math.log(self.rope_factor) + 1.0)
