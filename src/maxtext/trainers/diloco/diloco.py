@@ -86,14 +86,35 @@ def build_abstract_diloco_state(
     A tuple of (abstract_diloco_state, diloco_state_shardings).
   """
 
-  # Create inner state with diloco dimension prepended to all arrays
-  def add_diloco_dim(x):
-    if hasattr(x, "shape") and hasattr(x, "dtype"):
-      new_shape = (config.num_diloco_replicas,) + tuple(x.shape)
-      return jax.ShapeDtypeStruct(new_shape, x.dtype)
+  # Build shardings first so abstract ShapeDtypeStruct leaves carry sharding and
+  # therefore aval.memory_space, matching runtime jax.Array leaves under host offload.
+  inner_state_shardings = diloco_utils.add_diloco_to_sharding(state_mesh_shardings)
+  _, model_params, _ = nnx.split(abstract_state.model, nnx.Param, ...)
+  model_params = model_params.to_pure_dict()  # pyrefly: ignore[missing-attribute]
+  _, model_params_sharding, _ = nnx.split(state_mesh_shardings.model, nnx.Param, ...)
+  model_params_sharding = model_params_sharding.to_pure_dict()  # pyrefly: ignore[missing-attribute]
+  # Sharding for outer_opt_state. For SGD with momentum, it is (TraceState(trace=...), EmptyState())
+  # We shard the momentum trace the same way as the parameters.
+  outer_opt_state_sharding = (
+      optax.TraceState(trace=model_params_sharding),
+      optax.EmptyState(),
+  )
+
+  def _attach_sharding(x, s):
+    if hasattr(x, "shape") and hasattr(x, "dtype") and isinstance(s, jax.sharding.Sharding):
+      return jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s)
     return x
 
-  inner_state = jax.tree.map(add_diloco_dim, abstract_state)
+  # Create inner state with diloco dimension prepended to all arrays
+  def add_diloco_dim(x, s):
+    if hasattr(x, "shape") and hasattr(x, "dtype"):
+      new_shape = (config.num_diloco_replicas,) + tuple(x.shape)
+      sharding_arg = s if isinstance(s, jax.sharding.Sharding) else None
+      return jax.ShapeDtypeStruct(new_shape, x.dtype, sharding=sharding_arg)
+    return x
+
+  inner_state = jax.tree.map(add_diloco_dim, abstract_state, inner_state_shardings)
+  model_params = jax.tree.map(_attach_sharding, model_params, model_params_sharding)
 
   # Create outer optimizer state shape using eval_shape
   outer_optimizer = optax.sgd(
@@ -101,12 +122,11 @@ def build_abstract_diloco_state(
       momentum=config.diloco_outer_momentum,
       nesterov=True,
   )
-  # Model params (Param variables only) live under abstract_state.model.
-  _, model_params, _ = nnx.split(abstract_state.model, nnx.Param, ...)
-  model_params = model_params.to_pure_dict()  # pyrefly: ignore[missing-attribute]
-  _, model_params_sharding, _ = nnx.split(state_mesh_shardings.model, nnx.Param, ...)
-  model_params_sharding = model_params_sharding.to_pure_dict()  # pyrefly: ignore[missing-attribute]
-  outer_opt_state = jax.eval_shape(outer_optimizer.init, model_params)
+  outer_opt_state = jax.tree.map(
+      _attach_sharding,
+      jax.eval_shape(outer_optimizer.init, model_params),
+      outer_opt_state_sharding,
+  )
 
   # Create abstract step matching runtime `inner_state.optimizer.step[0]` dtype and replicated sharding.
   raw_step = getattr(getattr(abstract_state, "optimizer", None), "step", None)
@@ -123,14 +143,6 @@ def build_abstract_diloco_state(
       step=abstract_step,  # pyrefly: ignore[bad-argument-type]
   )
 
-  # Build shardings
-  inner_state_shardings = diloco_utils.add_diloco_to_sharding(state_mesh_shardings)
-  # Sharding for outer_opt_state. For SGD with momentum, it is (TraceState(trace=...), EmptyState())
-  # We shard the momentum trace the same way as the parameters.
-  outer_opt_state_sharding = (
-      optax.TraceState(trace=model_params_sharding),
-      optax.EmptyState(),
-  )
   diloco_state_shardings = DiLoCoTrainState(
       inner_state=inner_state_shardings,
       params=model_params_sharding,
