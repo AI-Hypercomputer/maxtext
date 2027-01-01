@@ -966,11 +966,52 @@ class CreateMeshTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "ordered non-unit axes"):
         create_mesh(ici={"data": 4, "fsdp": 64, "tensor": 4}, devices=fake_1024, custom_mesh="hybrid_ring_64x4")
 
-      v6e_devs = [_FakeDev(i, coords=(i // 4, i % 4, 0), kind="TPU v6 lite") for i in range(8)]
-      m_v6e = create_mesh(ici={"fsdp": 8}, devices=v6e_devs, optimize_mesh_for_tpu_v6e=True)
-      raw_v6e = np.array(v6e_devs, dtype=object).reshape(tuple(8 if a == "fsdp" else 1 for a in MESH_AXIS_NAMES))
-      ref_v6e = max_utils.optimize_mesh_for_tpu_v6e(raw_v6e, v6e_devs)
-      self.assertTrue(np.array_equal(m_v6e.devices, ref_v6e))
+      raw_shape = tuple(8 if a == "fsdp" else 1 for a in MESH_AXIS_NAMES)
+      for kind in ("TPU v6 lite", "TPU v6e", "TPU V6E"):
+        v6e_devs = [_FakeDev(i, coords=(i // 4, i % 4, 0), kind=kind) for i in range(8)]
+        m_v6e = create_mesh(ici={"fsdp": 8}, devices=v6e_devs, optimize_mesh_for_tpu_v6e=True)
+        ref_v6e = max_utils.optimize_mesh_for_tpu_v6e(np.array(v6e_devs, dtype=object).reshape(raw_shape), v6e_devs)
+        self.assertTrue(np.array_equal(m_v6e.devices, ref_v6e))
+        self.assertEqual([d.id for d in m_v6e.devices.ravel()], [0, 1, 2, 3, 7, 6, 5, 4])
+
+      v5p_devs = [_FakeDev(i, coords=(i // 4, i % 4, 0), kind="TPU v5p") for i in range(8)]
+      m_v5p = create_mesh(ici={"fsdp": 8}, devices=v5p_devs, optimize_mesh_for_tpu_v6e=True)
+      ref_v5p = max_utils.optimize_mesh_for_tpu_v6e(np.array(v5p_devs, dtype=object).reshape(raw_shape), v5p_devs)
+      self.assertTrue(np.array_equal(m_v5p.devices, ref_v5p))
+      self.assertEqual([d.id for d in m_v5p.devices.ravel()], list(range(8)))
+
+      # Multi-slice v6e-8 with slice-local (2, 4, 1) coords must not reorder across slices.
+      v6e_16 = [_FakeDev(i, slice_idx=i // 8, coords=((i % 8) // 4, i % 4, 0), kind="TPU v6e") for i in range(16)]
+      raw_shape_16 = tuple(16 if a == "fsdp" else 1 for a in MESH_AXIS_NAMES)
+      with mock.patch.object(
+          sharding_lib.mesh_utils,
+          "create_hybrid_device_mesh",
+          side_effect=lambda ici, dcn, devs, **_: np.array(devs, dtype=object).reshape(
+              tuple(a * b for a, b in zip(ici, dcn))
+          ),
+      ):
+        m_v6e_16 = create_mesh(ici={"fsdp": 8}, dcn={"fsdp": 2}, devices=v6e_16, optimize_mesh_for_tpu_v6e=True)
+      ref_v6e_16 = max_utils.optimize_mesh_for_tpu_v6e(np.array(v6e_16, dtype=object).reshape(raw_shape_16), v6e_16)
+      self.assertEqual([d.id for d in m_v6e_16.devices.ravel()], list(range(16)))
+      self.assertEqual([d.id for d in ref_v6e_16.ravel()], list(range(16)))
+
+      # Empty device lists, None device_kind, and missing device_kind leave the mesh unchanged.
+      class _NoKindDev:
+
+        def __init__(self, idx, coords):
+          self.id = idx
+          self.coords = coords
+
+      empty_mesh = np.empty((0,), dtype=object)
+      m3_opt = sharding_lib._optimize_mesh_for_tpu_v6e  # pylint: disable=protected-access
+      self.assertIs(max_utils.optimize_mesh_for_tpu_v6e(empty_mesh, []), empty_mesh)
+      self.assertIs(m3_opt(empty_mesh, []), empty_mesh)
+      no_kind_devs = [_FakeDev(i, coords=(i // 4, i % 4, 0), kind=None) for i in range(8)]
+      missing_kind_devs = [_NoKindDev(i, (i // 4, i % 4, 0)) for i in range(8)]
+      for devs in (no_kind_devs, missing_kind_devs):
+        raw_arr = np.array(devs, dtype=object).reshape(raw_shape)
+        self.assertIs(max_utils.optimize_mesh_for_tpu_v6e(raw_arr, devs), raw_arr)
+        self.assertIs(m3_opt(raw_arr, devs), raw_arr)
 
     # Confirm sharding_lib does not import numpy or flax.linen.
     self.assertNotIn("np", vars(sharding_lib))

@@ -738,7 +738,10 @@ def is_valid_custom_mesh(ici_parallelism, strategy):
 
 def optimize_mesh_for_tpu_v6e(mesh, devices):
   """Apply transformations to the mesh to optimize for TPU v6e"""
-  if devices[0].device_kind != "TPU v6 lite":
+  if len(devices) != 8 or len({getattr(d, "slice_index", 0) for d in devices}) != 1:
+    return mesh
+  device_kind = (getattr(devices[0], "device_kind", None) or "").lower()
+  if "v6 lite" not in device_kind and "v6e" not in device_kind:
     return mesh
   num_devices = len(devices)
   mesh_is_1d_ring = num_devices in mesh.shape

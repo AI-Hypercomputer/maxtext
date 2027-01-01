@@ -1163,7 +1163,10 @@ def _create_custom_device_mesh(
 
 def _optimize_mesh_for_tpu_v6e(device_array: Any, devices: Sequence[jax.Device]) -> Any:
   """Reorders the second half of a 1D-ring TPU v6e `(2, 4, 1)` host mesh into a Hamiltonian ring."""
-  if getattr(devices[0], "device_kind", None) != "TPU v6 lite":
+  if len(devices) != 8 or _count_slices(devices) != 1:
+    return device_array
+  device_kind = (getattr(devices[0], "device_kind", None) or "").lower()
+  if "v6 lite" not in device_kind and "v6e" not in device_kind:
     return device_array
   num_devices = len(devices)
   if num_devices not in device_array.shape or not all(hasattr(d, "coords") for d in devices):
@@ -1292,7 +1295,7 @@ def create_mesh(
     else:
       device_array = mesh_utils.create_device_mesh(ici_shape, devices)
 
-  if optimize_mesh_for_tpu_v6e:
+  if optimize_mesh_for_tpu_v6e and num_slices == 1:
     device_array = _optimize_mesh_for_tpu_v6e(device_array, devices)
 
   axis_types = (jax.sharding.AxisType.Explicit,) * len(axis_names) if explicit else None
