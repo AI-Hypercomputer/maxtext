@@ -171,6 +171,32 @@ class QKClipTest(unittest.TestCase):
 
     self.assertTrue(jnp.array_equal(new_wq, wq_b))
 
+  def test_non_positive_max_logits_do_not_corrupt_weights(self):
+    """Verifies negative, -1e-6, -inf, zero, and threshold max_logits leave weights finite and unchanged."""
+    rng = jax.random.PRNGKey(5)
+    rng_q, rng_kv = jax.random.split(rng)
+    wq_b = jax.random.normal(rng_q, (2, 6, 6))
+    wkv_b = jax.random.normal(rng_kv, (2, 6, 6))
+    params = {"decoder": {"layers_0": {"self_attention": {"wq_b": {"kernel": wq_b}, "wkv_b": {"kernel": wkv_b}}}}}
+    config, state = self._get_config_and_state(threshold=10.0, nope_dim=4, params_dict=params)
+
+    # Heads 0..4 are <= threshold (including negative, -1e-6, -inf, 0.0, and == tau); head 5 exceeds tau.
+    max_logits = jnp.array([[-2.0, -1e-6, -jnp.inf, 0.0, 10.0, 20.0]], dtype=jnp.float32)
+    intermediates = {"decoder": {"layers_0": {"self_attention": {"max_logits": (max_logits,)}}}}
+
+    new_state = apply_qk_clip(state, intermediates, config)
+    new_wq = new_state.params["decoder"]["layers_0"]["self_attention"]["wq_b"]["kernel"]
+    new_wkv = new_state.params["decoder"]["layers_0"]["self_attention"]["wkv_b"]["kernel"]
+
+    self.assertTrue(jnp.all(jnp.isfinite(new_wq)))
+    self.assertTrue(jnp.all(jnp.isfinite(new_wkv)))
+    self.assertTrue(jnp.array_equal(new_wq[:, :5, :], wq_b[:, :5, :]))
+    self.assertTrue(jnp.array_equal(new_wkv[:, :5, :], wkv_b[:, :5, :]))
+    self.assertTrue(jnp.allclose(new_wq[:, 5, :4], wq_b[:, 5, :4] * jnp.sqrt(0.5)))
+    self.assertTrue(jnp.allclose(new_wq[:, 5, 4:], wq_b[:, 5, 4:] * 0.5))
+    self.assertTrue(jnp.allclose(new_wkv[:, 5, :4], wkv_b[:, 5, :4] * jnp.sqrt(0.5)))
+    self.assertTrue(jnp.array_equal(new_wkv[:, 5, 4:], wkv_b[:, 5, 4:]))
+
 
 class MaxLogitsMetricTest(unittest.TestCase):
   """Tests for the max logit calculation functions."""
@@ -634,6 +660,29 @@ class QKClipNNXTest(unittest.TestCase):
     new_wq, new_wkv = _read_kernels(new_state)
     self.assertTrue(jnp.array_equal(new_wq, wq_b))
     self.assertTrue(jnp.array_equal(new_wkv, wkv_b))
+
+  def test_non_positive_max_logits_do_not_corrupt_weights(self):
+    """Verifies negative, -1e-6, and -inf max_logits leave NNX kernels finite and untouched."""
+    rng = jax.random.PRNGKey(6)
+    rng_q, rng_kv = jax.random.split(rng)
+    wq_b = jax.random.normal(rng_q, (2, 4, 6))
+    wkv_b = jax.random.normal(rng_kv, (2, 4, 6))
+    state = _build_mock_nnx_state(wq_b, wkv_b)
+    config = self._make_config(threshold=10.0, nope_dim=4)
+
+    max_logits = jnp.array([[-5.0, -1e-6, -jnp.inf, 20.0]], dtype=jnp.float32)
+    intermediates = {"decoder": {"layers_0": {"self_attention": {"attention_op": {"max_logits": max_logits}}}}}
+
+    new_state = apply_qk_clip_nnx(state, intermediates, config)
+    new_wq, new_wkv = _read_kernels(new_state)
+
+    self.assertTrue(jnp.all(jnp.isfinite(new_wq)))
+    self.assertTrue(jnp.all(jnp.isfinite(new_wkv)))
+    self.assertTrue(jnp.array_equal(new_wq[:, :3, :], wq_b[:, :3, :]))
+    self.assertTrue(jnp.array_equal(new_wkv[:, :3, :], wkv_b[:, :3, :]))
+    self.assertTrue(jnp.allclose(new_wq[:, 3, :4], wq_b[:, 3, :4] * jnp.sqrt(0.5)))
+    self.assertTrue(jnp.allclose(new_wq[:, 3, 4:], wq_b[:, 3, 4:] * 0.5))
+    self.assertTrue(jnp.allclose(new_wkv[:, 3, :4], wkv_b[:, 3, :4] * jnp.sqrt(0.5)))
 
   def test_linen_nnx_parity(self):
     """Same weights + max_logits should produce the same clipped kernels on both paths."""
