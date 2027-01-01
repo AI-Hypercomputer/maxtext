@@ -173,11 +173,12 @@ class FlaxFlowMatchScheduler(FlaxSchedulerMixin):
   def _calculate_training_weights(self, timesteps: jnp.ndarray, num_inference_steps: int) -> jnp.ndarray:
     """Calculates the training weight for a given timestep."""
     x = timesteps
-    y = jnp.exp(-2 * ((x - num_inference_steps / 2) / num_inference_steps) ** 2)
+    num_train = self.config.num_train_timesteps
+    y = jnp.exp(-2 * ((x - num_train / 2) / num_train) ** 2)
     y_shifted = y - jnp.min(y)
-    bsmntw_weighing = y_shifted * (num_inference_steps / jnp.sum(y_shifted))
-    linear_timesteps_weights = bsmntw_weighing
-    return linear_timesteps_weights
+    total = jnp.sum(y_shifted)
+    safe_total = jnp.where(total > 0, total, 1.0)
+    return jnp.where(total > 0, y_shifted * (num_inference_steps / safe_total), jnp.ones_like(y_shifted))
 
   def sample_timesteps(self, timestep_rng, batch_size):
     """Sample shifted training timesteps in [0, num_train_timesteps], shape `[batch_size]`."""
@@ -273,15 +274,15 @@ class FlaxFlowMatchScheduler(FlaxSchedulerMixin):
       timestep_id = self._find_timestep_id(state, timestep)
     sigma = state.sigmas[timestep_id]
 
-    def get_next_sigma():
-      return state.sigmas[timestep_id + 1]
-
-    def get_final_sigma():
-      val = 1.0 if (self.config.inverse_timesteps or self.config.reverse_sigmas) else 0.0
-      return jnp.full_like(state.sigmas[timestep_id + 1], val, dtype=sigma.dtype)
-
-    is_final_step = to_final or jnp.all(timestep_id + 1 >= state.timesteps.shape[0])
-    sigma_next = jax.lax.cond(is_final_step, get_final_sigma, get_next_sigma)
+    num_steps = state.timesteps.shape[0]
+    next_id = jnp.minimum(timestep_id + 1, num_steps - 1)
+    next_sigma = state.sigmas[next_id]
+    final_val = 1.0 if (self.config.inverse_timesteps or self.config.reverse_sigmas) else 0.0
+    final_sigma = jnp.full_like(sigma, final_val, dtype=sigma.dtype)
+    if to_final:
+      sigma_next = final_sigma
+    else:
+      sigma_next = jnp.where(timestep_id + 1 >= num_steps, final_sigma, next_sigma)
 
     if jnp.ndim(timestep) != 0:
       broadcast_shape = (-1,) + (1,) * (sample.ndim - 1)
