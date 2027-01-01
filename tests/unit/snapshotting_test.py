@@ -450,7 +450,7 @@ class SnapshottingTest(absltest.TestCase):
       # The target must mirror the saved structure, iterator state included, for Orbax's tree map.
       self.assertEqual(jax.tree.structure(target), jax.tree.structure(saved))
       self.assertEqual(target["data_iterator"], {"global_next_index": 0})
-      return saved
+      return 30, saved
 
     def fake_restored_linen_to_nnx(items, abstract_state, config=None):
       del abstract_state, config
@@ -469,10 +469,27 @@ class SnapshottingTest(absltest.TestCase):
   def test_load_snapshot_returns_none_when_no_replica_survived(self):
     snapshotter = FakeSnapshotter(latest_snapshot=("pinned", 30))
     self.enter_context(
-        mock.patch.object(snapshotting, "_load_snapshot", side_effect=RuntimeError("No active replicas found."))
+        mock.patch.object(
+            snapshotting, "_load_snapshot", return_value=(None, None)
+        )
     )
 
-    self.assertIsNone(snapshotting.load_snapshot(snapshotter, "abstract", self.config))
+    self.assertIsNone(
+        snapshotting.load_snapshot(snapshotter, "abstract", self.config)
+    )
+
+  def test_load_snapshot_returns_none_when_load_returns_none_tuple(self):
+    snapshotter = FakeSnapshotter(latest_snapshot=("pinned", 30))
+    snapshotter.load.return_value = (None, None)
+    self.enter_context(
+        mock.patch.object(
+            train_state_nnx, "to_checkpoint_dict", return_value={}
+        )
+    )
+
+    self.assertIsNone(
+        snapshotting.load_snapshot(snapshotter, "abstract", self.config)
+    )
 
   def test_load_snapshot_reraises_slice_down(self):
     snapshotter = FakeSnapshotter(latest_snapshot=("pinned", 30))

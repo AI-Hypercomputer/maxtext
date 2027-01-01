@@ -387,14 +387,18 @@ def _load_snapshot(snapshotter: Snapshotter, abstract_state: nnx.State, config, 
       without an `ElasticIterator`. The restore target must have the same structure as the saved snapshot.
 
   Returns:
-    The restored NNX state and the restored `ElasticIterator` state dict (or None without an iterator).
+    The restored NNX state and the restored `ElasticIterator` state dict (or
+    None without an iterator), or `(None, None)` if no active snapshot replica
+    is available.
   """
   target_items = train_state_nnx.to_checkpoint_dict(abstract_state)
   target = {
       "items": _replicate_single_device_sharded_arrays(target_items),
       "data_iterator": abstract_iterator_state,
   }
-  restored = snapshotter.load(target)
+  _, restored = snapshotter.load(target)
+  if restored is None:
+    return None, None
   items = _restore_original_shardings(restored["items"], target_items)
   state = checkpointing.restored_linen_to_nnx(items, abstract_state, config=config)
   return state, restored["data_iterator"]
@@ -442,6 +446,12 @@ def load_snapshot(
     # No replica of some array survived (`RuntimeError`), or the restore hit a non-slice-down JAX error;
     # return None so the caller can fall back.
     max_logging.log(f"Restoring the in-memory snapshot at step {step} failed: {e}")
+    return None
+  if state is None:
+    max_logging.log(
+        f"No active replicas remained for the in-memory snapshot at step"
+        f" {step}."
+    )
     return None
   if iterator is not None:
     iterator.set_state(iterator_state)
