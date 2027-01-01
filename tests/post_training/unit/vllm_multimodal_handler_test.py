@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the Qwen3-VL and Qwen3.5 handlers of the MaxText vLLM adapter."""
+"""Unit tests for the Qwen3-VL, Qwen3.5 and Gemma 4 handlers of the MaxText vLLM adapter."""
 
 import os
 import types
@@ -40,8 +40,10 @@ from maxtext.integration.vllm.maxtext_vllm_adapter import multimodal
 from maxtext.layers import encoders
 from maxtext.layers import nnx_decoders
 from maxtext.multimodal import processor as mm_processor
+from maxtext.multimodal import processor_gemma4
 from maxtext.multimodal import processor_qwen3_omni
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
+from transformers import Gemma4Config
 from vllm.multimodal.processing import InputProcessingContext
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Config, Qwen3_5MoeConfig
 
@@ -524,6 +526,42 @@ def _build_reduced_qwen3_vl_vision_encoder(
           "log_config=false",
       ]
   )
+  return config, _init_vision_encoder(config, mesh)
+
+
+def _build_reduced_gemma4_vision_encoder(mesh: Mesh):
+  """Initializes a small real Gemma 4 VisionEncoder sharded on the vLLM mesh.
+
+  An image of image_size_for_vit has 6x9 patches, which the 3x3 pooling turns into 6 tokens.
+  """
+  vllm_config_path = os.path.join(MAXTEXT_CONFIGS_DIR, "inference", "vllm.yml")
+  config = pyconfig.initialize(
+      [
+          "",
+          vllm_config_path,
+          "model_name=gemma4-26b",
+          "override_model_config=true",
+          "skip_jax_distributed_system=true",
+          "use_multimodal=true",
+          "attention=dot_product",
+          "image_size_for_vit=[96,144]",
+          "vision_output_length=6",
+          "num_hidden_layers_for_vit=2",
+          "hidden_size_for_vit=32",
+          "intermediate_size_for_vit=64",
+          "num_attention_heads_for_vit=4",
+          "num_position_embeddings_for_vit=16",
+          "base_emb_dim=32",
+          "dtype=float32",
+          "weight_dtype=float32",
+          "log_config=false",
+      ]
+  )
+  return config, _init_vision_encoder(config, mesh)
+
+
+def _init_vision_encoder(config, mesh: Mesh):
+  """Initializes the VisionEncoder of a config with its weights sharded on the mesh."""
 
   def _create():
     return encoders.VisionEncoder(config, mesh=mesh, rngs=nnx.Rngs(0))
@@ -539,8 +577,7 @@ def _build_reduced_qwen3_vl_vision_encoder(
       _, state = nnx.split(_create())
       return state
 
-    vision_encoder = nnx.merge(graphdef, _init_state())
-  return config, vision_encoder
+    return nnx.merge(graphdef, _init_state())
 
 
 class EmbedMultimodalJitTest(unittest.TestCase):
@@ -836,6 +873,124 @@ class Qwen35HandlerTest(unittest.TestCase):
     # 4x4 patches merge 2x2 into 4 tokens of out_hidden_size_for_vit columns, with no deepstack columns after them.
     self.assertEqual(outputs[0].shape, (4, 32))
     np.testing.assert_allclose(np.asarray(outputs[0]), np.asarray(expected.squeeze(0)), rtol=1e-5, atol=1e-5)
+
+
+def _gemma4_processor_outputs(images: list[np.ndarray], patch_size: int, max_patches: int):
+  """Cuts images into padded patches and (x, y) positions the way the Hugging Face Gemma 4 image processor does."""
+  pixel_values, position_ids = [], []
+  for image in images:
+    height, width, channels = image.shape
+    grid_h, grid_w = height // patch_size, width // patch_size
+    patches = image.reshape(grid_h, patch_size, grid_w, patch_size, channels).transpose(0, 2, 1, 3, 4)
+    patches = patches.reshape(grid_h * grid_w, -1)
+    positions = np.stack(np.meshgrid(np.arange(grid_w), np.arange(grid_h), indexing="xy"), axis=-1).reshape(-1, 2)
+    num_padded = max_patches - len(patches)
+    pixel_values.append(np.pad(patches, ((0, num_padded), (0, 0))))
+    position_ids.append(np.pad(positions, ((0, num_padded), (0, 0)), constant_values=-1))
+  return torch.from_numpy(np.stack(pixel_values)), torch.from_numpy(np.stack(position_ids))
+
+
+class Gemma4HandlerTest(unittest.TestCase):
+  """The Gemma 4 handler runs the MaxText vision encoder on the padded patches of vLLM's Gemma 4 processor."""
+
+  def setUp(self):
+    super().setUp()
+    multimodal._encode_gemma4_image.clear_cache()  # pylint: disable=protected-access
+    self.addCleanup(multimodal._encode_gemma4_image.clear_cache)  # pylint: disable=protected-access
+    self.handler = multimodal.get_multimodal_handler("gemma4-26b")
+
+  def test_embed_multimodal_matches_the_vision_encoder_for_images_of_two_sizes(self):
+    mesh = _vllm_mesh()
+    config, vision_encoder = _build_reduced_gemma4_vision_encoder(mesh)
+    rng = np.random.default_rng(0)
+    # The first image has image_size_for_vit. The second has 3x9 patches, so vLLM pads it to the 54 patches of the
+    # first and it gets 3 tokens instead of 6.
+    images = [rng.random((96, 144, 3), dtype=np.float32), rng.random((48, 144, 3), dtype=np.float32)]
+    pixel_values, pixel_position_ids = _gemma4_processor_outputs(images, config.patch_size_for_vit, max_patches=54)
+
+    outputs = self.handler.embed_multimodal(
+        _VisionModelContainer(vision_encoder),
+        config,
+        mesh,
+        pixel_values=pixel_values,
+        pixel_position_ids=pixel_position_ids,
+    )
+
+    self.assertEqual([output.shape for output in outputs], [(6, 32), (3, 32)])
+    for image, output in zip(images, outputs):
+      with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
+        expected, _ = vision_encoder(input_images=jnp.asarray(image)[None, None], deterministic=True)
+      np.testing.assert_allclose(np.asarray(output), np.asarray(expected[0, 0]), rtol=1e-5, atol=1e-5)
+
+  def test_single_image_without_the_image_axis(self):
+    mesh = _vllm_mesh()
+    config, vision_encoder = _build_reduced_gemma4_vision_encoder(mesh)
+    image = np.random.default_rng(1).random((96, 144, 3), dtype=np.float32)
+    pixel_values, pixel_position_ids = _gemma4_processor_outputs([image], config.patch_size_for_vit, max_patches=54)
+
+    outputs = self.handler.embed_multimodal(
+        _VisionModelContainer(vision_encoder),
+        config,
+        mesh,
+        pixel_values=pixel_values[0],
+        pixel_position_ids=pixel_position_ids[0],
+    )
+
+    with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
+      expected, _ = vision_encoder(input_images=jnp.asarray(image)[None, None], deterministic=True)
+    self.assertEqual(len(outputs), 1)
+    np.testing.assert_allclose(np.asarray(outputs[0]), np.asarray(expected[0, 0]), rtol=1e-5, atol=1e-5)
+
+  def test_patches_out_of_row_major_order_are_rejected(self):
+    image = np.random.default_rng(2).random((48, 96, 3), dtype=np.float32)
+    pixel_values, pixel_position_ids = _gemma4_processor_outputs([image], 16, max_patches=18)
+    # Swap the first two patches, so the positions no longer follow the rows of the grid.
+    swapped = torch.tensor([1, 0] + list(range(2, 18)))
+
+    with self.assertRaisesRegex(ValueError, "row-major order of a 3x6 grid"):
+      multimodal._gemma4_patches_to_image(  # pylint: disable=protected-access
+          pixel_values[0, swapped].numpy(), pixel_position_ids[0, swapped].numpy(), 16, 3
+      )
+    restored = multimodal._gemma4_patches_to_image(  # pylint: disable=protected-access
+        pixel_values[0].numpy(), pixel_position_ids[0].numpy(), 16, 3
+    )
+    np.testing.assert_array_equal(restored, image[None, None])
+
+  def test_video_and_audio_inputs_are_rejected(self):
+    config = types.SimpleNamespace(model_name="gemma4-26b")
+    for unsupported in ("pixel_values_videos", "input_features_padded"):
+      with self.subTest(unsupported=unsupported):
+        with self.assertRaisesRegex(ValueError, f"gemma4-26b supports image inputs only, got {unsupported}"):
+          self.handler.embed_multimodal(None, config, None, **{unsupported: torch.zeros((1, 2))})
+
+  def test_no_image_gives_no_embeddings(self):
+    self.assertEqual(self.handler.embed_multimodal(None, types.SimpleNamespace(model_name="gemma4-26b"), None), [])
+
+  def test_registers_vllm_gemma4_processing_info_and_uses_the_maxtext_image_token(self):
+    class _Model:
+      pass
+
+    self.handler.register_processor(_Model)
+    # vLLM keeps the registered processor factories on the model class.
+    info_class = _Model._processor_factory.info  # pylint: disable=protected-access,no-member
+
+    hf_config = Gemma4Config()
+    ctx = InputProcessingContext(model_config=types.SimpleNamespace(hf_config=hf_config), tokenizer=None)
+    self.assertIs(info_class(ctx).get_hf_config(), hf_config)
+    # The adapter replaces the embeddings of this token, and MaxText's own Gemma 4 preprocessing uses the same one.
+    self.assertEqual(self.handler.placeholder_token_ids(hf_config), [processor_gemma4.GEMMA4_TOKEN_PLACEHOLDER])
+
+  def test_no_deepstack_layers_and_no_mrope(self):
+    config = types.SimpleNamespace(model_name="gemma4-26b")
+    self.assertEqual(self.handler.num_deepstack_layers(config), 0)
+    with self.assertRaisesRegex(ValueError, "gemma4-26b does not use MRoPE"):
+      self.handler.mrope_input_positions(config, [1, 2], [])
+
+  def test_every_gemma4_model_name_gets_the_handler(self):
+    gemma4_models = [name for name, blocks in mm_processor._MODEL_TO_BLOCKS.items() if blocks[0] == "gemma4"]  # pylint: disable=protected-access
+    self.assertIn("gemma4-31b", gemma4_models)
+    for model_name in gemma4_models:
+      self.assertIsInstance(multimodal.get_multimodal_handler(model_name), multimodal.Gemma4MultimodalHandler)
 
 
 class RegisterMultimodalTest(unittest.TestCase):
