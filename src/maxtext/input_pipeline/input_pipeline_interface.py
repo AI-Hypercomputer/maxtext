@@ -126,6 +126,7 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
     # Collectives: every process takes part, also the ones that get a PlaceHolderDataIterator. Both run before any
     # iterator is built, so that a loading process that fails to build one leaves no process waiting in them.
     write_manifest = config.grain_write_file_manifest
+    reader_options = pyconfig.types.parse_grain_reader_options(config.grain_reader_options)
     train_file_instructions = arrayrecord_utils.resolve_arrayrecord_file_instructions(
         config.grain_train_files,
         process_indices_train,
@@ -134,6 +135,7 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
         max_workers=config.grain_data_source_max_workers,
         manifest_path=config.grain_train_file_manifest_path,
         write_manifest=write_manifest,
+        reader_options=reader_options,
     )
     train_iterator = functools.partial(train_iterator, file_instructions=train_file_instructions)
     if process_indices_eval is not None:
@@ -144,6 +146,7 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
           max_workers=config.grain_data_source_max_workers,
           manifest_path=config.grain_eval_file_manifest_path,
           write_manifest=write_manifest,
+          reader_options=reader_options,
       )
       eval_iterator = functools.partial(eval_iterator, file_instructions=eval_file_instructions)
   output_train_iterator = create_process_specific_iterator(config, mesh, process_indices_train, train_iterator)
