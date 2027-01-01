@@ -14,14 +14,20 @@
 
 """Tests that `TrainingConfig.data` selects and configures the MaxText data loaders for m3."""
 
+import dataclasses
 import importlib.util
 import os
 import pathlib
+import subprocess
+import sys
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+import jax.numpy as jnp
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 import numpy as np
 
 from maxtext.configs import pyconfig
@@ -30,7 +36,8 @@ from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.configs.pyconfig_bridge import from_pyconfig, to_pyconfig
 from maxtext.m3.configs.training_config import DataPipelineConfig, TrainingConfig
 from maxtext.m3.core import data as m3_data
-from maxtext.m3.core.sharding import mesh_from_config
+from maxtext.m3.core.data import Batch
+from maxtext.m3.core.sharding import create_mesh, mesh_from_config, project_spec_to_mesh
 from maxtext.utils.globals import HF_IDS, MAXTEXT_ASSETS_ROOT
 from tests.utils import m3_test_utils
 
@@ -176,6 +183,152 @@ class CreateDataIteratorsTest(parameterized.TestCase):
       self.assertEqual(getattr(config, field), value, field)
       self.assertEqual(getattr(translated, field), value, field)
     self.assertEqual(to_pyconfig(*self._configs(**_HF, hf_eval_split="validation")).hf_eval_split, "validation")
+
+
+def _sample_batch(
+    batch_size: int = 4,
+    seq_len: int = 8,
+    *,
+    mrope: bool = False,
+    extras: dict[str, jax.Array] | None = None,
+) -> Batch:
+  """Builds a deterministic concrete `Batch` for unit tests."""
+  inputs = jnp.arange(batch_size * seq_len, dtype=jnp.int32).reshape(batch_size, seq_len)
+  targets = inputs + 1
+  if mrope:
+    base = jnp.arange(seq_len, dtype=jnp.int32)
+    positions = jnp.broadcast_to(base[None, :, None], (batch_size, seq_len, 3))
+  else:
+    positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch_size, seq_len))
+  segment_ids = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
+  weights = jnp.ones((batch_size, seq_len), dtype=jnp.float32)
+  return Batch(
+      inputs=inputs,
+      targets=targets,
+      positions=positions,
+      segment_ids=segment_ids,
+      weights=weights,
+      extras=extras,
+  )
+
+
+class BatchTest(parameterized.TestCase):
+  """Tests for `Batch` PyTree registration, immutability, sharding, and AOT."""
+
+  def test_pytree_roundtrip_and_immutability(self):
+    extras = {"images": jnp.zeros((4, 3, 2, 2), dtype=jnp.float32)}
+    for batch, expected_leaf_count in ((_sample_batch(), 5), (_sample_batch(extras=extras), 6)):
+      leaves, treedef = jax.tree_util.tree_flatten(batch)
+      self.assertLen(leaves, expected_leaf_count)
+      restored = jax.tree_util.tree_unflatten(treedef, leaves)
+      self.assertIsInstance(restored, Batch)
+      self.assertEqual(jax.tree_util.tree_structure(restored), treedef)
+      np.testing.assert_array_equal(restored.inputs, batch.inputs)
+      np.testing.assert_array_equal(restored.weights, batch.weights)
+      if batch.extras is None:
+        self.assertIsNone(restored.extras)
+      else:
+        assert restored.extras is not None
+        np.testing.assert_array_equal(restored.extras["images"], extras["images"])
+
+    batch = _sample_batch()
+    self.assertIsNone(batch.extras)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      batch.inputs = batch.targets  # type: ignore[misc]
+
+  def test_jit_and_tree_map_with_and_without_extras(self):
+    trace_count = 0
+
+    @jax.jit
+    def add_one(batch: Batch) -> Batch:
+      nonlocal trace_count
+      trace_count += 1
+      return jax.tree.map(lambda x: x + 1, batch)
+
+    b_none_1 = _sample_batch()
+    b_none_2 = _sample_batch()
+    out_none = add_one(b_none_1)
+    _ = add_one(b_none_2)
+    self.assertEqual(trace_count, 1)
+    self.assertIsNone(out_none.extras)
+    np.testing.assert_array_equal(out_none.inputs, b_none_1.inputs + 1)
+    np.testing.assert_array_equal(out_none.weights, b_none_1.weights + 1.0)
+
+    extras = {"images": jnp.full((4, 2), 3.0, dtype=jnp.float32)}
+    b_mm = _sample_batch(extras=extras)
+    out_mm = add_one(b_mm)
+    self.assertEqual(trace_count, 2)
+    assert out_mm.extras is not None
+    np.testing.assert_array_equal(out_mm.extras["images"], extras["images"] + 1.0)
+
+    # Default `extras=None` and explicit `extras=None` share one treedef.
+    self.assertEqual(jax.tree_util.tree_structure(b_none_1), jax.tree_util.tree_structure(_sample_batch(extras=None)))
+
+  @parameterized.parameters(False, True)
+  def test_2d_and_3d_mrope_positions(self, mrope: bool):
+    batch = _sample_batch(mrope=mrope)
+    expected_shape = (4, 8, 3) if mrope else (4, 8)
+    out = jax.jit(lambda b: b)(batch)
+    self.assertEqual(out.positions.shape, expected_shape)
+    self.assertEqual(out.positions.dtype, jnp.int32)
+
+  @parameterized.parameters(False, True)
+  def test_four_device_auto_and_explicit_named_sharding(self, explicit: bool):
+    if jax.device_count() < 4:
+      self.skipTest(f"needs at least 4 devices, found {jax.device_count()}")
+    mesh = create_mesh(ici={"fsdp": 2, "context": 2}, devices=jax.devices()[:4], explicit=explicit)
+    token_spec = project_spec_to_mesh(P("fsdp", "context"), mesh)
+    token_shd = NamedSharding(mesh, token_spec)
+    pos_3d_shd = NamedSharding(mesh, project_spec_to_mesh(P("fsdp", "context", None), mesh))
+    img_shd = NamedSharding(mesh, project_spec_to_mesh(P("fsdp", None, None, None), mesh))
+
+    raw = _sample_batch(mrope=True, extras={"images": jnp.zeros((4, 3, 2, 2), dtype=jnp.float32)})
+    sharding_tree = Batch(
+        inputs=token_shd,
+        targets=token_shd,
+        positions=pos_3d_shd,
+        segment_ids=token_shd,
+        weights=token_shd,
+        extras={"images": img_shd},
+    )
+    sharded = jax.device_put(raw, sharding_tree)
+    with jax.set_mesh(mesh):
+      out = jax.jit(lambda b: jax.tree.map(lambda x: x + 0, b))(sharded)
+
+    for field in ("inputs", "targets", "segment_ids", "weights"):
+      arr = getattr(out, field)
+      self.assertTrue(arr.sharding.is_equivalent_to(token_shd, arr.ndim), (field, arr.sharding, token_shd))
+    self.assertTrue(out.positions.sharding.is_equivalent_to(pos_3d_shd, out.positions.ndim))
+    assert out.extras is not None
+    self.assertTrue(out.extras["images"].sharding.is_equivalent_to(img_shd, out.extras["images"].ndim))
+
+  def test_shape_dtype_struct_and_eval_shape(self):
+    i32 = jax.ShapeDtypeStruct((4, 8), jnp.int32)
+    f32 = jax.ShapeDtypeStruct((4, 8), jnp.float32)
+    abstract = Batch(inputs=i32, targets=i32, positions=i32, segment_ids=i32, weights=f32)
+
+    out_aval = jax.eval_shape(lambda b: jnp.sum(b.weights), abstract)
+    self.assertEqual(out_aval.shape, ())
+    self.assertEqual(out_aval.dtype, jnp.float32)
+
+    lowered = jax.jit(lambda b: b.inputs + b.targets).lower(abstract)
+    self.assertEqual(lowered.out_info.shape, (4, 8))
+    self.assertEqual(lowered.out_info.dtype, jnp.int32)
+
+  def test_no_heavy_pipeline_imports(self):
+    probe = (
+        "import sys; import maxtext.m3.core.data; "
+        "bad = [m for m in ('tensorflow', 'grain', 'maxtext.input_pipeline') if m in sys.modules]; "
+        "assert not bad, f'unexpected imports: {bad}'"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self.assertEqual(result.returncode, 0, msg=result.stderr)
 
 
 if __name__ == "__main__":
