@@ -2071,6 +2071,7 @@ class WanModel(nnx.Module):
     inner_dim = num_attention_heads * attention_head_dim
     out_channels = out_channels or in_channels
     self.in_channels = in_channels
+    self.out_channels = out_channels
     self.patch_size = tuple(patch_size)
     self.num_layers = num_layers
     self.scan_layers = scan_layers
