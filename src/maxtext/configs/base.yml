@@ -1371,6 +1371,9 @@ use_sft: false
 sft_train_on_completion_only: false
 # How SFT locates trainable completion spans: 'generation_blocks' (default) or 'prefix'
 sft_label_mode: "generation_blocks"
+# Differentially Private LoRA SFT (DP-SFT)
+use_dp_sft: false
+dp_loss_normalization: "per_example_tokens"
 
 # dataset_type must be synthetic, hf, grain, tfds
 # details in: https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/guides/data_input_pipeline.md
