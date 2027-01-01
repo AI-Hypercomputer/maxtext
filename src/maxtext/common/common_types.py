@@ -178,7 +178,7 @@ def moe_qwag_flag(config: Config, require_tokamax: bool = True) -> str | None:
   """Returns the flag whose routed-expert weights get the fp8 weight all-gather (QWAG), or None.
 
   QWAG runs in the tokamax sparse-matmul gmm (TPU only) under the Qwix fp8_full rule, the only one that covers the
-  gmm, with fixed or exactly absmax weight calibration.
+  tokamax gmm (qwix_quantize_moe_gmm rejects use_tokamax_gmm), with fixed or exactly absmax weight calibration.
   """
   if not (config.shard_embed_moe_on_fsdp or config.shard_exp_on_fsdp):
     return None

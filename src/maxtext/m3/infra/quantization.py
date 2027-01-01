@@ -66,6 +66,7 @@ _UNSUPPORTED_WHEN_SET = {
     "quantize_mtp": False,
     "sa_qproj_bwd_bf16": False,
     "qwix_bwd_weight_grad_tile_count": 1,
+    "qwix_quantize_moe_gmm": False,
     "weight_quantization_calibration_method": "absmax",
     "act_quantization_calibration_method": "absmax",
     "bwd_quantization_calibration_method": "absmax",
