@@ -1691,13 +1691,15 @@ class AutoencoderKLWan(nnx.Module):
       x = patchify(x, patch_size=self.patch_size)
     x = x.astype(self.encoder.conv_in.conv.dtype)
 
+    factor = self.temporal_downsample_factor
     t = x.shape[1]
+    if t > 1:
+      # Drop trailing frames that do not fill a full temporal downsampling step, matching diffusers and `latent_shape`.
+      t = 1 + ((t - 1) // factor) * factor
+      x = x[:, :t, ...]
     CHUNK_SIZE = self.vae_encode_chunk
     if CHUNK_SIZE == -1:
-      # Round up the remaining sequence duration to the next multiple of downsampling factor
-      T_rest = max(1, t - 1)
-      factor = self.temporal_downsample_factor
-      CHUNK_SIZE = ((T_rest + factor - 1) // factor) * factor
+      CHUNK_SIZE = max(factor, t - 1)
     # Number of chunk iterations: 1 for init frame, then ceil((t-1)/CHUNK_SIZE) for the rest
     iter_ = 1 + ((t - 1 + CHUNK_SIZE - 1) // CHUNK_SIZE) if t > 1 else 1
     enc_feat_map = feat_cache._enc_feat_map  # pylint: disable=protected-access
