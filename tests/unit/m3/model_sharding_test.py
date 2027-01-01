@@ -324,7 +324,7 @@ class MeshFromConfigTest(parameterized.TestCase):
       ("qwen3-vl-2b", {"shard_mode": "explicit"}),
       ("granite-3.0-1b-a400m", {"shard_mode": "explicit"}),
       ("glm5.3-flash", {"shard_mode": "explicit"}),
-      ("qwen3.8-flash-next-mini", {"shard_mode": "explicit"}),
+      ("qwen3.8-flash-next", {"shard_mode": "explicit"}),
       ("granite-3.0-1b-a400m", {"ici_fsdp_transpose_parallelism": 2}),
       ("granite-3.0-1b-a400m", {"ici_tensor_sequence_parallelism": 2}),
       ("granite-3.0-1b-a400m", {"ici_context_parallelism": 2, "context_parallel_load_balance": False}),
@@ -1233,26 +1233,13 @@ class SequenceParallelismTest(parameterized.TestCase):
         ici={"fsdp": 2, "fsdp_transpose": n // 2},
         devices=self.devices,
     )
-    from maxtext.configs import pyconfig  # pylint: disable=import-outside-toplevel
-    from tests.utils.test_helpers import get_test_config_path  # pylint: disable=import-outside-toplevel
-
-    q38_cfg = pyconfig.initialize(
-        [
-            "",
-            get_test_config_path(),
-            "model_name=qwen3.8-flash-next-mini",
-            "use_m3_model=true",
-            "scan_layers=false",
-            "weight_dtype=bfloat16",
-            "per_device_batch_size=1",
-            "max_target_length=8",
-            "max_prefill_predict_length=4",
-            "base_output_directory=/tmp/m3_q38_test",
-            "enable_checkpointing=false",
-            "skip_jax_distributed_system=true",
-            "ici_fsdp_parallelism=2",
-            f"ici_fsdp_transpose_parallelism={n // 2}",
-        ]
+    q38_cfg = m3_test_utils.tiny_config(
+        "qwen3.8-flash-next",
+        max_target_length=8,
+        max_prefill_predict_length=4,
+        base_output_directory="/tmp/m3_q38_test",
+        ici_fsdp_parallelism=2,
+        ici_fsdp_transpose_parallelism=n // 2,
     )
     with jax.set_mesh(mesh_2d_fsdp):
       q38_model = m3_models.create_model(q38_cfg, mesh_2d_fsdp, rngs=nnx.Rngs(0))

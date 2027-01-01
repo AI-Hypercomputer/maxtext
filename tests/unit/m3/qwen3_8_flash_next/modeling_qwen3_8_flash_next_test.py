@@ -2886,17 +2886,23 @@ class Qwen3_8QSAAttentionTest(_SingleDeviceMeshTestCase):
     tgts_r = jnp.asarray(rng.integers(1, 64, size=(2, 48), dtype=np.int32))
     seg_arg = jnp.ones((2, 48), dtype=jnp.int32).at[:, 24:].set(2) if packed_segments else None
 
+    # Keep `index_qk_proj` width at `(2 + 1) * 32 = 96` (distinct from GDN `in_proj_qkv` width `192`) and
+    # `gdn_chunk_size=16` (3 chunks over seq_len=48) so the jaxpr `[2,48,96]` check and 1e-4 grad parity hold.
+    remat_cfg_kw = {
+        "scan_layers": True,
+        "base_num_decoder_layers": 8,
+        "use_ple_layer": False,
+        "qsa_attention_kernel": "flash",
+        "index_head_dim": 32,
+        "index_select_budget": 16,
+        "gdn_key_head_dim": 32,
+        "gdn_value_head_dim": 32,
+        "gdn_chunk_size": 16,
+    }
     cache_key = (aux_coeff, packed_segments)
     cached = type(self)._qsa_remat_ref_cache.get(cache_key)
     if cached is None:
-      cfg_none = _get_mini_config(
-          scan_layers=True,
-          base_num_decoder_layers=8,
-          use_ple_layer=False,
-          qsa_attention_kernel="flash",
-          index_select_budget=16,
-          remat_policy="none",
-      )
+      cfg_none = _get_mini_config(**remat_cfg_kw, remat_policy="none")
       m_none = m3_models.create_model(cfg_none, mesh=None)
       ref_state = nnx.state(m_none)
       gd_n, p_n, rest_n = nnx.split(m_none, nnx.Param, ...)
@@ -2917,14 +2923,7 @@ class Qwen3_8QSAAttentionTest(_SingleDeviceMeshTestCase):
       type(self)._qsa_remat_ref_cache[cache_key] = cached
 
     ref_state, l_ref, g_ref = cached
-    cfg_pol = _get_mini_config(
-        scan_layers=True,
-        base_num_decoder_layers=8,
-        use_ple_layer=False,
-        qsa_attention_kernel="flash",
-        index_select_budget=16,
-        remat_policy=pol_name,
-    )
+    cfg_pol = _get_mini_config(**remat_cfg_kw, remat_policy=pol_name)
     m_pol = m3_models.create_model(cfg_pol, mesh=None)
     m_pol = m3_remat.maybe_apply_remat(m_pol, cfg_pol)
     nnx.update(m_pol, ref_state)
@@ -3652,11 +3651,9 @@ def _get_mini_config(
     weight_dtype: str = "float32",
     **kwargs,
 ):
-  """Builds a test config initialized from the qwen3.8-flash-next-mini `ModelConfig` preset."""
-  return pyconfig.initialize(
-      [None, f"{maxtext_globals.MAXTEXT_CONFIGS_DIR}/base.yml"],
-      model_name="qwen3.8-flash-next-mini",
-      override_model_config=True,
+  """Builds a tiny test config from `m3_test_utils.tiny_config("qwen3.8-flash-next", ...)`."""
+  return m3_test_utils.tiny_config(
+      "qwen3.8-flash-next",
       scan_layers=scan_layers,
       packing=False,
       dtype=dtype,
@@ -3832,10 +3829,10 @@ class Qwen3_8BackboneTest(_SingleDeviceMeshTestCase):
 
   def test_scanned_vs_unscanned_parity_2_cycles(self):
     """Verifies scanned vs unscanned parity, 2-segment inputs, and registry dispatch."""
-    cu, cs = (_get_mini_config(scan_layers=s, base_num_decoder_layers=8) for s in (False, True))
+    cu, cs = (_get_mini_config(scan_layers=s, base_num_decoder_layers=8, gdn_num_value_heads=4) for s in (False, True))
     mu, ms = (m3_models.create_model(c, mesh=None) for c in (cu, cs))
     self.assertIsInstance(mu, modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel)
-    self.assertTrue({"qwen3.8-flash-next", "qwen3.8-flash-next-mini", "qwen4-35b-a3b"}.issubset(m3_models.MODEL_REGISTRY))
+    self.assertTrue({"qwen3.8-flash-next", "qwen4-35b-a3b"}.issubset(m3_models.MODEL_REGISTRY))
     modeling_qwen3_8_flash_next.copy_unscanned_to_scanned(mu, ms)
     toks = jnp.array([[3, 17, 42, 88, 3, 50, 61, 99]], dtype=jnp.int32)
     pos, cmask = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (1, 8)), jnp.ones((1, 8), dtype=jnp.int32)
@@ -4035,7 +4032,7 @@ class Qwen3_8BackboneTest(_SingleDeviceMeshTestCase):
     self.assertIsNotNone(torch)
     self.assertIsNotNone(modeling_qwen4_exp)
     self.assertIsNotNone(configuration_qwen4_exp)
-    cu, cs = (_get_mini_config(scan_layers=s, base_num_decoder_layers=8) for s in (False, True))
+    cu, cs = (_get_mini_config(scan_layers=s, base_num_decoder_layers=8, gdn_num_value_heads=4) for s in (False, True))
     mu, ms = (m3_models.create_model(c, mesh=None) for c in (cu, cs))
     torch.manual_seed(0)
     hf_model = modeling_qwen4_exp.Qwen4ExpForCausalLM(_make_matching_hf_config(cu)).eval()
@@ -4962,21 +4959,17 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
         TrainingConfig,
         TransformConfig,
     )
-    from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import (  # pylint: disable=import-outside-toplevel
-        Qwen3_8FlashNextConfig,
-    )
 
-    typed_cfg = Qwen3_8FlashNextConfig.qwen3_8_flash_next_mini().model_copy(
-        update={
-            "hidden_size": 128,
-            "vocab_size": 256,
-            "ple_embed_dim": 128,
-            "num_nextn_predict_layers": 1,
-            "compute_dtype": config_types.DType.FLOAT32,
-            "param_dtype": config_types.DType.FLOAT32,
-            "router_aux_loss_coef": 0.01,
-            "mtp_loss_scaling_factor": 0.3,
-        }
+    typed_cfg = m3_test_utils.tiny_model_config(
+        "qwen3.8-flash-next",
+        hidden_size=128,
+        vocab_size=256,
+        ple_embed_dim=128,
+        num_nextn_predict_layers=1,
+        compute_dtype=config_types.DType.FLOAT32,
+        param_dtype=config_types.DType.FLOAT32,
+        router_aux_loss_coef=0.01,
+        mtp_loss_scaling_factor=0.3,
     )
     train_base = TrainingConfig(
         moe=MoEConfig(kernel="dense"),

@@ -169,7 +169,7 @@ class Qwen3_8FlopsTest(absltest.TestCase):
 
   def test_qwen3_8_flash_next_uses_m3_flops_registry(self):
     """Registered Qwen3.8/Qwen4 family names route `calculate_tflops_training_per_device` through m3 FLOPs."""
-    for model_name in ("qwen3.8-flash-next", "qwen3.8-flash-next-mini", "qwen4-35b-a3b"):
+    for model_name in ("qwen3.8-flash-next", "qwen4-35b-a3b"):
       with self.subTest(model_name=model_name):
         self.assertIs(
             m3_models.MODEL_FLOPS_REGISTRY[model_name], qwen3_8_flops.calculate_qwen3_8_flash_next_tflops_per_device

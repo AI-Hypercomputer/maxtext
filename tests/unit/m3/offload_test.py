@@ -1420,7 +1420,7 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
           [
               "",
               get_test_config_path(),
-              "model_name=qwen3.8-flash-next-mini",
+              "model_name=qwen3.8-flash-next",
               "override_model_config=true",
               "use_m3_model=true",
               "enable_checkpointing=false",
@@ -3847,7 +3847,7 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
     def _init_rounding(rounding: str):
       return pyconfig.initialize(
           ["", get_test_config_path()],
-          model_name="qwen3.8-flash-next-mini",
+          model_name="qwen3.8-flash-next",
           override_model_config=True,
           use_m3_model=True,
           opt_type="adam_pax_low_memory",

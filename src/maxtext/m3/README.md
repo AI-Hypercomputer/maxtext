@@ -296,7 +296,7 @@ via `jax.lax.ragged_dot` inside `shard_map`.
 | any             | `false`           | `true`                              | any        | **refused** (`use_gmm_v2=true` requires `use_tokamax_gmm=true`) |
 
 Flag resolution follows legacy precedence (`use_tokamax_gmm` + `use_gmm_v2` overrides `megablox`).
-Model configs that run `MoEExecutor` on TPU (`qwen3.8-flash-next`, `qwen3.8-flash-next-mini`) set
+Model configs that run `MoEExecutor` on TPU (`qwen3.8-flash-next`, `qwen4-35b-a3b`) set
 `megablox: false`, `use_tokamax_gmm: true`, `use_gmm_v2: true` so default runs do not inherit
 `base.yml`'s `megablox: true`. `use_ragged_sort=true` enables SparseCore ragged sorting on
 `gmm_v2` / `tokamax` and is refused otherwise.

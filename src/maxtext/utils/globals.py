@@ -99,7 +99,6 @@ HF_IDS = {
     "qwen3-omni-30b-a3b": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
     "qwen3-next-80b-a3b": "Qwen/Qwen3-Next-80B-A3B-Instruct",
     "qwen3.8-flash-next": "Qwen/Qwen3.8-Flash-Next",
-    "qwen3.8-flash-next-mini": "Qwen/Qwen3.8-Flash-Next",
     "qwen4-35b-a3b": "Qwen/Qwen4-35B-A3B",
     "qwen3.5-397b-a17b": "Qwen/Qwen3.5-397B-A17B",
     "qwen3.5-397b-a17b-fp8": "Qwen/Qwen3.5-397B-A17B-FP8",

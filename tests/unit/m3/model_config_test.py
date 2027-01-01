@@ -211,7 +211,7 @@ class ModelConfigTest(parameterized.TestCase):
         "qwen3-0.6b": modeling_qwen3.create_qwen3_model,
         "qwen3-30b-a3b": modeling_qwen3_moe.create_qwen3_moe_model,
         "qwen3-vl-2b": modeling_qwen3_vl.create_qwen3_vl_model,
-        "qwen3.8-flash-next-mini": modeling_qwen3_8_flash_next.create_qwen3_8_flash_next_model,
+        "qwen3.8-flash-next": modeling_qwen3_8_flash_next.create_qwen3_8_flash_next_model,
     }
     for name, constructor in expected.items():
       with self.subTest(model=name):
@@ -261,7 +261,6 @@ class ModelConfigTest(parameterized.TestCase):
         "qwen3-0.6b": Qwen3Config,
         "qwen3-vl-2b": Qwen3VLConfig,
         "qwen3.8-flash-next": Qwen3_8FlashNextConfig,
-        "qwen3.8-flash-next-mini": Qwen3_8FlashNextConfig,
         "qwen3-30b-a3b": Qwen3MoeConfig,
         "qwen3-30b-a3b-base": Qwen3MoeConfig,
         "qwen3-235b-a22b": Qwen3MoeConfig,
@@ -340,44 +339,6 @@ class ModelConfigTest(parameterized.TestCase):
     for cls in (Glm5ModelConfig, GraniteMoeModelConfig, Qwen3_8FlashNextConfig):
       self.assertEmpty({"megablox", "use_tokamax_gmm", "use_gmm_v2"} & set(cls.PYCONFIG_CONSTANTS), cls.__name__)
 
-  def test_qwen3_8_mini_preset_is_a_one_cycle_twin(self):
-    full = ModelConfig.from_model_name("qwen3.8-flash-next").model_dump()
-    mini_cfg = ModelConfig.from_model_name("qwen3.8-flash-next-mini")
-    mini = mini_cfg.model_dump()
-    # One GDN/QSA cycle; only sizes (and the in-vocabulary EOS id) differ from the full model.
-    self.assertEqual(mini_cfg.num_hidden_layers, mini_cfg.full_attention_interval)
-    self.assertEqual(
-        {k for k in full if full[k] != mini[k]},
-        {
-            "model_name",
-            "vocab_size",
-            "hidden_size",
-            "num_hidden_layers",
-            "num_attention_heads",
-            "head_dim",
-            "hc_lowrank",
-            "shared_expert_intermediate_size",
-            "moe_intermediate_size",
-            "n_routed_experts",
-            "num_experts_per_tok",
-            "linear_key_head_dim",
-            "linear_value_head_dim",
-            "linear_num_key_heads",
-            "linear_num_value_heads",
-            "gdn_chunk_size",
-            "mrope_section",
-            "indexer_n_heads",
-            "indexer_head_dim",
-            "indexer_budget",
-            "ple_embed_dim",
-            "heads_per_ngram",
-            "ngram_vocab_size_base",
-            "make_ngram_vocab_size_divisible_by",
-            "split_ngram_parts",
-            "eos_token_id",
-        },
-    )
-
   def test_glm5_hf_json_parity(self):
     full_cfg = Glm5ModelConfig.glm5_3_flash()
     self.assertEqual(full_cfg.qk_head_dim, full_cfg.qk_nope_head_dim)
@@ -404,7 +365,7 @@ class ModelConfigTest(parameterized.TestCase):
         self.assertEqual(axes, m3_sharding.ordered_mesh_axes(axes))
     # Per-family mesh axes.
     self.assertEqual(m3_models.MODEL_SUPPORTED_MESH_AXES["qwen3-0.6b"], m3_sharding.MESH_AXIS_NAMES)
-    for name in ("llama3.1-8b", "qwen3.8-flash-next", "qwen3.8-flash-next-mini"):
+    for name in ("llama3.1-8b", "qwen3.8-flash-next", "qwen4-35b-a3b"):
       self.assertEqual(m3_models.MODEL_SUPPORTED_MESH_AXES[name], m3_sharding.DEFAULT_SHARDING_AXES)
     for name in ("glm5.3-flash", "granitemoe", "qwen3-30b-a3b", "qwen3-vl-2b", "deepseek3-tiny"):
       self.assertEqual(m3_models.MODEL_SUPPORTED_MESH_AXES[name], ("data", "fsdp", "tensor", "expert"))
@@ -777,7 +738,7 @@ class ModelConfigTest(parameterized.TestCase):
         "qwen3-30b-a3b",
         "granite-3.0-1b-a400m",
         "glm5.3-flash",
-        "qwen3.8-flash-next-mini",
+        "qwen3.8-flash-next",
     ):
       default = ModelConfig.from_model_name(model_name).default_moe_kernel()
       with self.subTest(model=model_name):

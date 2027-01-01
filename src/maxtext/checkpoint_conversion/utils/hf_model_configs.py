@@ -2716,50 +2716,6 @@ qwen3_8_flash_next_dict = {
 }
 qwen3_8_flash_next_config = PTConfig(**qwen3_8_flash_next_dict)
 
-qwen3_8_flash_next_mini_dict = {
-    **qwen3_8_flash_next_dict,
-    "text_config": {
-        **qwen3_8_flash_next_text_dict,
-        "eos_token_id": 3,
-        "hc_lowrank": 32,
-        "head_dim": 64,
-        "heads_per_ngram": 2,
-        "hidden_size": 256,
-        "indexer_budget": 16,
-        "indexer_head_dim": 32,
-        "indexer_n_heads": 2,
-        "layer_types": [
-            "linear_attention",
-            "linear_attention",
-            "linear_attention",
-            "full_attention",
-        ],
-        "linear_key_head_dim": 64,
-        "linear_num_key_heads": 2,
-        "linear_num_value_heads": 4,
-        "linear_value_head_dim": 64,
-        "make_ngram_vocab_size_divisible_by": 4,
-        "moe_intermediate_size": 64,
-        "ngram_vocab_size_base": 1000,
-        "num_attention_heads": 4,
-        "num_experts": 8,
-        "num_experts_per_tok": 2,
-        "num_hidden_layers": 4,
-        "ple_embed_dim": 256,
-        "rope_parameters": {
-            "mrope_interleaved": True,
-            "mrope_section": [3, 3, 2],
-            "partial_rotary_factor": 0.25,
-            "rope_theta": 10000000.0,
-            "rope_type": "default",
-        },
-        "shared_expert_intermediate_size": 64,
-        "split_ngram_parts": 4,
-        "vocab_size": 1024,
-    },
-}
-qwen3_8_flash_next_mini_config = PTConfig(**qwen3_8_flash_next_mini_dict)
-
 qwen4_35b_a3b_text_dict = {
     **{k: v for k, v in qwen3_8_flash_next_text_dict.items() if k != "mtp"},
     "hc_lowrank": 256,
@@ -3289,7 +3245,6 @@ HF_MODEL_CONFIGS = {
     "qwen3-omni-30b-a3b": qwen3_omni_30b_a3b_config,
     "qwen3-next-80b-a3b": qwen3_next_80b_a3b_config,
     "qwen3.8-flash-next": qwen3_8_flash_next_config,
-    "qwen3.8-flash-next-mini": qwen3_8_flash_next_mini_config,
     "qwen4-35b-a3b": qwen4_35b_a3b_config,
     "qwen3.5-397b-a17b": qwen3_5_397b_a17b_config,
     "qwen3.5-397b-a17b-fp8": qwen3_5_397b_a17b_config,

@@ -291,14 +291,15 @@ class OptimizerMaskTest(parameterized.TestCase):
     self.assertEqual(g_dims["layers"]["block_sparse_moe"]["experts"]["down_proj"], mdn((-2,), (-1,)))
     self.assertIsNone(g_dims["layers"]["input_layernorm"]["weight"])
 
-    q38_cfg = pyconfig.initialize(
-        ["", get_test_config_path("base.yml"), f"base_output_directory={out_dir}"]
-        + (
-            "run_name=m3_opt_qwen38 model_name=qwen3.8-flash-next-mini use_m3_model=true "
-            "override_model_config=true base_num_decoder_layers=8 scan_layers=true "
-            "ici_fsdp_parallelism=2 ici_tensor_parallelism=1 ici_expert_parallelism=2 "
-            "enable_checkpointing=false skip_jax_distributed_system=true"
-        ).split()
+    q38_cfg = m3_test_utils.tiny_config(
+        "qwen3.8-flash-next",
+        base_output_directory=out_dir,
+        run_name="m3_opt_qwen38",
+        base_num_decoder_layers=8,
+        scan_layers=True,
+        ici_fsdp_parallelism=2,
+        ici_tensor_parallelism=1,
+        ici_expert_parallelism=2,
     )
     q38_mesh = mesh_from_config(q38_cfg)
     q38_model = nnx.eval_shape(lambda: m3_models.create_model(q38_cfg, q38_mesh, rngs=nnx.Rngs(0)))
