@@ -301,6 +301,13 @@ class CheckpointConfig(_FrozenConfig):
       "",
       description="Explicit full-state Orbax checkpoint directory (weights, optimizer state, step).",
   )
+  load_full_state_with_data_iterator: bool = Field(
+      True,
+      description=(
+          "Only used with load_full_state_path. False keeps the optimizer state and step but starts the data from "
+          "the beginning."
+      ),
+  )
   load_parameters_path: str = Field(
       "",
       description="Explicit weights-only checkpoint directory (Orbax or `safetensors_dynamic`).",

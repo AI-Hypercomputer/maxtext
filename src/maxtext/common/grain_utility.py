@@ -340,16 +340,24 @@ def for_save(data_iterator: Any, expansion_factor_real_data: float) -> GrainChec
 
 
 def for_restore(
-    checkpoint_manager: Any, step: int, data_iterator: Any, expansion_factor_real_data: float
+    checkpoint_manager: Any,
+    step: int | None,
+    data_iterator: Any,
+    expansion_factor_real_data: float,
+    directory: Any = None,
 ) -> GrainCheckpointable:
-  """Builds the v1 ``GrainCheckpointable`` for restoring the grain iterator."""
+  """Builds the v1 ``GrainCheckpointable`` for restoring the grain iterator.
+
+  Reads the `iter` directory of `step` in `checkpoint_manager`, or `directory` when it is given.
+  """
   if isinstance(data_iterator, RemoteIteratorWrapper):
     return GrainCheckpointable(data_iterator)
 
   if (elastic_iterator := _elastic_iterator_of(data_iterator)) is not None:
     return GrainCheckpointable(elastic_iterator)
 
-  directory = checkpoint_manager.directory / str(step) / "iter"
+  if directory is None:
+    directory = checkpoint_manager.directory / str(step) / "iter"
   stored_files = {p.name for p in directory.glob("process_*-of-*.json")}
   iterators = data_iterator if isinstance(data_iterator, list) else [data_iterator]
   shards = [_checkpoint_shard(di) for di in iterators]

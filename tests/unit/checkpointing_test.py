@@ -16,6 +16,7 @@
 
 import json
 import os
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -25,6 +26,7 @@ from etils import epath
 from etils.epath import backend as epath_backend
 from flax import nnx
 from flax.training import train_state
+import grain
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
@@ -1779,6 +1781,126 @@ class NormalizeCheckpointRootTest(parameterized.TestCase):
     for inp, expected in cases:
       with self.subTest(inp=inp, expected=expected):
         self.assertEqual(normalize(inp), expected)
+
+
+class LoadFullStateDataIteratorTest(parameterized.TestCase):
+  """`load_full_state_from_path` continues the Grain data iterator saved beside the state."""
+
+  _STEP = 3
+
+  def setUp(self):
+    super().setUp()
+    self.mesh = Mesh(np.array(jax.devices()[:1]), axis_names=("x",))
+    self.state = jax.device_put(
+        {"w": jnp.arange(4.0), "step": jnp.asarray(self._STEP)}, NamedSharding(self.mesh, PartitionSpec())
+    )
+
+  def _data_iterator(self):
+    dataset = grain.MapDataset.range(40).shuffle(seed=0).batch(2).to_iter_dataset()
+    return checkpointing.MultiHostDataLoadIterator(dataset, self.mesh)
+
+  def _train_and_save(self, data_iterator, dataset_type="grain"):
+    """Reads one batch for each of the steps 0.._STEP, saves a checkpoint of the last one and returns its items path."""
+    for _ in range(self._STEP + 1):
+      next(data_iterator)
+    directory = self.create_tempdir().full_path
+    manager = checkpointing.create_orbax_checkpoint_manager(
+        directory, enable_checkpointing=True, use_async=False, save_interval_steps=1
+    )
+    self.addCleanup(manager.close)
+    config = SimpleNamespace(dataset_type=dataset_type, expansion_factor_real_data=-1)
+    self.assertTrue(checkpointing.save_checkpoint(manager, self._STEP, self.state, config, data_iterator, force=True))
+    return os.path.join(directory, str(self._STEP), "items")
+
+  def _load_full_state(self, items_path, data_iterator, **kwargs):
+    """Restores in a new run, which has no checkpoint of its own, and checks the restored state and step."""
+    restored, _ = checkpointing.load_state_if_possible(
+        checkpoint_manager=None,
+        data_iterator=data_iterator,
+        load_parameters_from_path="",
+        load_full_state_from_path=items_path,
+        checkpoint_storage_concurrent_gb=8,
+        abstract_unboxed_pre_state=jax.tree.map(ocp.utils.to_shape_dtype_struct, self.state),
+        dataset_type="grain",
+        **kwargs,
+    )
+    np.testing.assert_array_equal(restored["items"]["w"], self.state["w"])
+    self.assertEqual(restored["items"]["step"], self._STEP)
+
+  def _as_first_of_two_processes(self):
+    """Makes `grain_utility` see a run with 2 JAX processes. Orbax still sees the single process of this test."""
+    fake_jax = SimpleNamespace(process_index=lambda: 0, process_count=lambda: 2)
+    return mock.patch.object(checkpointing.grain_utility, "jax", fake_jax)
+
+  def test_continues_with_the_batch_after_the_checkpoint(self):
+    original = self._data_iterator()
+    items_path = self._train_and_save(original)
+    resumed = self._data_iterator()
+
+    self._load_full_state(items_path, resumed)
+
+    np.testing.assert_array_equal(next(resumed), next(original))
+
+  def test_warns_when_no_iterator_state_is_beside_the_items(self):
+    items_path = self._train_and_save(self._data_iterator(), dataset_type="tfds")
+    resumed = self._data_iterator()
+
+    with self.assertLogs(level="WARNING") as logs:
+      self._load_full_state(items_path, resumed)
+
+    self.assertRegex("\n".join(logs.output), "No data iterator state .*/3/iter.* starts from the beginning")
+    np.testing.assert_array_equal(next(resumed), next(self._data_iterator()))
+
+  def test_process_without_real_data_joins_the_iterator_load(self):
+    """Orbax loads are collective: a process that skipped this one would hang those that restore an iterator."""
+    items_path = self._train_and_save(self._data_iterator())
+    placeholder = mock.Mock(spec=checkpointing.PlaceHolderDataIterator)
+
+    load = checkpointing.ocp.load_checkpointables
+    with mock.patch.object(checkpointing.ocp, "load_checkpointables", side_effect=load) as mock_load:
+      self._load_full_state(items_path, placeholder)
+
+    self.assertEqual([list(call.args[1]) for call in mock_load.call_args_list], [["iter"]])
+    self.assertEmpty(placeholder.mock_calls)
+
+  def _assert_mismatch_error(self, items_path, original_text, original_type):
+    with self.assertRaisesRegex(ValueError, original_text) as caught:
+      self._load_full_state(items_path, self._data_iterator())
+    self.assertIsInstance(caught.exception.__cause__, original_type)
+    message = str(caught.exception)
+    self.assertIn(str(caught.exception.__cause__), message)
+    self.assertIn("expansion_factor_real_data", message)
+    self.assertIn("load_full_state_with_data_iterator", message)
+
+  def test_process_count_mismatch_names_both_ways_out(self):
+    items_path = self._train_and_save(self._data_iterator())
+
+    with self.subTest("more processes than saved"), self._as_first_of_two_processes():
+      self._assert_mismatch_error(items_path, r"number of JAX processes \(2\)", ValueError)
+
+    # A second state file makes it the checkpoint of 2 processes.
+    (epath.Path(items_path).parent / "iter" / "process_1-of-2.json").touch()
+    with self.subTest("fewer processes than saved"):
+      self._assert_mismatch_error(items_path, "2 processes found in Grain checkpoint directory", AssertionError)
+
+  def test_expansion_factor_restores_after_a_whole_factor_process_count_change(self):
+    """Saved by 1 process and continued by 2, of which 1 loads real data (expansion_factor_real_data=2)."""
+    original = self._data_iterator()
+    items_path = self._train_and_save(original)
+    resumed = self._data_iterator()
+
+    with self._as_first_of_two_processes():
+      self._load_full_state(items_path, resumed, expansion_factor_real_data=2)
+
+    np.testing.assert_array_equal(next(resumed), next(original))
+
+  def test_option_off_loads_the_state_and_starts_the_data_from_the_beginning(self):
+    items_path = self._train_and_save(self._data_iterator())
+    resumed = self._data_iterator()
+
+    self._load_full_state(items_path, resumed, maxtext_config=SimpleNamespace(load_full_state_with_data_iterator=False))
+
+    np.testing.assert_array_equal(next(resumed), next(self._data_iterator()))
 
 
 class CheckpointErrorHandlerTest(parameterized.TestCase):
