@@ -1,0 +1,103 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Automatically applies the "m3" label to PRs that add, modify, rename, or
+# delete files in the M3 paths (and removes it if those files are no longer
+# touched), so GitHub Project #1's built-in Auto-add workflow can filter on
+# `is:pr label:m3`.
+
+name: Add M3 Label
+
+on:
+  # zizmor: ignore[dangerous-triggers] Never checks out or executes PR code; only reads PR file
+  # paths and adds/removes the "m3" label via numeric PR IDs.
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: "Pull request number"
+        required: true
+        type: number
+
+permissions: {}
+
+jobs:
+  LabelM3:
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Update m3 label based on changed paths
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const pull_number =
+              context.payload.pull_request?.number ??
+              Number(context.payload.inputs?.pull_number);
+            if (!Number.isInteger(pull_number) || pull_number <= 0) {
+              core.setFailed('No valid pull request number in event payload');
+              return;
+            }
+
+            const isM3Path = (p) =>
+              Boolean(p) && (
+                p === 'src/maxtext/m3' ||
+                p.startsWith('src/maxtext/m3/') ||
+                p === 'tests/unit/m3' ||
+                p.startsWith('tests/unit/m3/') ||
+                p === 'src/maxtext/inference/sample.py' ||
+                p === 'src/maxtext/checkpoint_conversion/to_maxtext_diffusers.py'
+              );
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number,
+              per_page: 100,
+            });
+            const isM3 = files.some((f) => isM3Path(f.filename) || isM3Path(f.previous_filename));
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number,
+            });
+            const hasM3Label = (pr.labels || []).some((l) => l.name === 'm3');
+
+            if (isM3 && !hasM3Label) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pull_number,
+                labels: ['m3'],
+              });
+              core.info(`Added "m3" label to PR #${pull_number}.`);
+            } else if (!isM3 && hasM3Label) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pull_number,
+                  name: 'm3',
+                });
+                core.info(`Removed "m3" label from PR #${pull_number}.`);
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            } else {
+              core.info(`PR #${pull_number} label unchanged (isM3=${isM3}, hasM3Label=${hasM3Label}).`);
+            }
