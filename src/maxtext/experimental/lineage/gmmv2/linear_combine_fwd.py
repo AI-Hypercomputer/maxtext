@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from typing import Any
 
 import jax
 from jax import lax
@@ -265,6 +266,7 @@ class _Config:
   zero_rows: int
   accumulate: bool
   bucket_m: int
+  unique_destinations: bool = False
 
 
 def _kernel(
@@ -502,17 +504,18 @@ def _kernel(
       meta_ref[rmw_count_i + slot] = 0
     if not cfg.accumulate:
       zbuf[...] = jnp.zeros_like(zbuf)
+      if not cfg.unique_destinations:
 
-      @pl.loop(0, seen_ref.shape[0])
-      def _clear_seen(i):
-        seen_ref[i] = 0
+        @pl.loop(0, seen_ref.shape[0])
+        def _clear_seen(i):
+          seen_ref[i] = 0
 
     @pl.when(num_visits > 0)
     def _start_first():
       w_dma(0, 0).start()
       act_dma(0, 0).start()
       tok_dma(0).start()
-      if not cfg.accumulate:
+      if not cfg.accumulate and not cfg.unique_destinations:
         tok_dma(0).wait()
         classify_slow(0)
 
@@ -544,7 +547,7 @@ def _kernel(
       w_dma(wl, wslot).wait()
 
     act_dma(v, slot).wait()
-    if cfg.accumulate:
+    if cfg.accumulate or cfg.unique_destinations:
       tok_dma(v).wait()
 
     @pl.when(has_next)
@@ -566,27 +569,28 @@ def _kernel(
         zt_dma(v).start()
 
     tok_base = visit_tok_base(v)
-    rmw_base = slot * tile_m
-    # Read-modify-write rows: all of them when accumulating, else the rows
-    # classified during the previous visit (or the prologue).
-    if cfg.accumulate:
-      num_rmw = nrows
-      rmw_row = lambda j: j
-    else:
-      num_rmw = meta_ref[rmw_count_i + slot]
-      rmw_row = lambda j: rmw_rows_smem[rmw_base + j]
+    if not cfg.unique_destinations:
+      rmw_base = slot * tile_m
+      # Read-modify-write rows: all of them when accumulating, else the rows
+      # classified during the previous visit (or the prologue).
+      if cfg.accumulate:
+        num_rmw = nrows
+        rmw_row = lambda j: j
+      else:
+        num_rmw = meta_ref[rmw_count_i + slot]
+        rmw_row = lambda j: rmw_rows_smem[rmw_base + j]
 
-    # The previous visit may share tokens with this one only if it belongs to
-    # another expert: wait for its writes before reading y.
-    @pl.when(is_new_expert)
-    def _order_writes():
-      wait_writes(1 - slot)
+      # The previous visit may share tokens with this one only if it belongs to
+      # another expert: wait for its writes before reading y.
+      @pl.when(is_new_expert)
+      def _order_writes():
+        wait_writes(1 - slot)
 
-    def read_row(j):
-      t = tok_smem[tok_base + rmw_row(j)]
-      pltpu.make_async_copy(y_hbm.at[pl.ds(t, 1)], rbuf.at[pl.ds(j, 1)], rd_sem.at[0]).start()
+      def read_row(j):
+        t = tok_smem[tok_base + rmw_row(j)]
+        pltpu.make_async_copy(y_hbm.at[pl.ds(t, 1)], rbuf.at[pl.ds(j, 1)], rd_sem.at[0]).start()
 
-    _unrolled_loop(num_rmw, _ISSUE_UNROLL, read_row)
+      _unrolled_loop(num_rmw, _ISSUE_UNROLL, read_row)
 
     if not cfg.accumulate:
 
@@ -602,21 +606,25 @@ def _kernel(
         def _short_runs():
           meta_ref[zcount_i] = _unrolled_fori(compact_zero_runs(), _ISSUE_UNROLL, zero_run, meta_ref[zcount_i])
 
-      @pl.when(has_next)
-      def _wait_next_tokens():
-        tok_dma(v + 1).wait()
+      if not cfg.unique_destinations:
+
+        @pl.when(has_next)
+        def _wait_next_tokens():
+          tok_dma(v + 1).wait()
 
     # Classify the next visit's rows during the GMM: straight-line scalar code
     # co-issues with the MXU, while the TPU scalar core pays dearly for loops
     # and branches. Without a next visit, classify this visit again into the
     # unused list: idempotent.
-    nxt = jnp.minimum(v + 1, num_visits - 1)
-    classify_next = functools.partial(
-        classify_row,
-        visit_tok_base(nxt),
-        (1 - slot) * tile_m,
-        v2m_ref[nxt + 1] - v2m_ref[nxt],
-    )
+    do_classify = not cfg.accumulate and not cfg.unique_destinations
+    if do_classify:
+      nxt = jnp.minimum(v + 1, num_visits - 1)
+      classify_next = functools.partial(
+          classify_row,
+          visit_tok_base(nxt),
+          (1 - slot) * tile_m,
+          v2m_ref[nxt + 1] - v2m_ref[nxt],
+      )
     scale = scale_ref[0]
     num_groups = size_d // cfg.tile_n
 
@@ -642,10 +650,10 @@ def _kernel(
             bucket_m,
             c0 // LANES,
         )
-        if not cfg.accumulate:
+        if do_classify:
           for i in range(*piece):
             cnt = classify_next(i, cnt)
-      if not cfg.accumulate:
+      if do_classify:
         meta_ref[rmw_count_i + 1 - slot] = cnt
 
     # Partially filled visits only compute their rows, rounded up to buckets.
@@ -658,13 +666,14 @@ def _kernel(
           [functools.partial(gmm, b) for b in buckets],
       )
 
-    # Read-modify-write: add the current y rows in f32.
-    _wait_rows(rd_sem.at[0], rbuf, num_rmw, tile_m)
+    if not cfg.unique_destinations:
+      # Read-modify-write: add the current y rows in f32.
+      _wait_rows(rd_sem.at[0], rbuf, num_rmw, tile_m)
 
-    @pl.loop(0, num_rmw)
-    def _add(j):
-      r = lo + rmw_row(j)
-      obuf[slot, r] = (obuf[slot, r].astype(jnp.float32) + rbuf[j].astype(jnp.float32)).astype(jnp.bfloat16)
+      @pl.loop(0, num_rmw)
+      def _add(j):
+        r = lo + rmw_row(j)
+        obuf[slot, r] = (obuf[slot, r].astype(jnp.float32) + rbuf[j].astype(jnp.float32)).astype(jnp.bfloat16)
 
     _unrolled_loop(nrows, _ISSUE_UNROLL, functools.partial(write_row, lo, tok_base, slot))
     meta_ref[wpending_i + slot] = nrows
@@ -698,6 +707,8 @@ def linear_combine_fwd(
     out: jax.Array | None = None,
     tiles: Tiles | None = None,
     vmem_limit_bytes: int | None = None,
+    unique_destinations: bool = False,
+    interpret: Any = False,
 ) -> jax.Array:
   """Returns `out` plus the top-k combine of the linear GMM of `act`.
 
@@ -724,6 +735,10 @@ def linear_combine_fwd(
       None, the result starts at zero.
     tiles: Optional tile sizes.
     vmem_limit_bytes: Optional Pallas VMEM limit.
+    unique_destinations: When True (requires `out=None`), assumes each row maps
+      to a distinct output token and skips duplicate-token RMW reads and
+      classification.
+    interpret: Whether to execute the Pallas kernel in CPU interpret mode.
 
   Returns:
     The bf16 `[N, D // 128, 128]` result.
@@ -741,6 +756,8 @@ def linear_combine_fwd(
   d0 = size_d // LANES
   out_shape = (num_out_tokens, d0, LANES)
   accumulate = out is not None
+  if unique_destinations and accumulate:
+    raise ValueError("unique_destinations=True requires out=None (accumulate=False).")
   if accumulate:
     if out.shape != out_shape or out.dtype != jnp.bfloat16:
       raise ValueError(f"out must be bf16 {out_shape}, got {out.shape}.")
@@ -802,6 +819,7 @@ def linear_combine_fwd(
       zero_rows=zero_rows,
       accumulate=accumulate,
       bucket_m=bucket_m,
+      unique_destinations=unique_destinations,
   )
   dma = pltpu.SemaphoreType.DMA
   scratch_shapes = [
@@ -810,15 +828,15 @@ def linear_combine_fwd(
       pltpu.SMEM((max_visits + 1,), jnp.int32),  # v2m
       pltpu.SMEM((max_visits,), jnp.int32),  # v2w
       pltpu.SMEM((num_experts,), jnp.int32),  # w2e
-      pltpu.SMEM((pl.cdiv(num_out_tokens, _SEEN_BITS),), jnp.int32),  # seen
+      pltpu.SMEM((1 if unique_destinations else pl.cdiv(num_out_tokens, _SEEN_BITS),), jnp.int32),  # seen
       pltpu.SMEM((_TOK_SLOTS * tok_window,), jnp.int32),  # tok_smem
-      pltpu.SMEM((2 * tile_m,), jnp.int32),  # rmw_rows_smem
+      pltpu.SMEM((1 if unique_destinations else 2 * tile_m,), jnp.int32),  # rmw_rows_smem
       pltpu.SMEM((2 * zero_window,), jnp.int32),  # zwin_smem
       pltpu.SMEM((zero_window,), jnp.int32),  # zlist_smem
       pltpu.VMEM((2, tile_m, size_f), act.dtype),  # act_buf
       pltpu.VMEM((2, size_f, size_d), w_q.dtype),  # w_buf
       pltpu.VMEM((2, tile_m, d0, LANES), jnp.bfloat16),  # obuf
-      pltpu.VMEM((tile_m, d0, LANES), jnp.bfloat16),  # rbuf
+      pltpu.VMEM((1 if unique_destinations else tile_m, d0, LANES), jnp.bfloat16),  # rbuf
       pltpu.VMEM((zero_rows, d0, LANES), jnp.bfloat16),  # zbuf
       dma((2,)),  # act_sem
       dma((_TOK_SLOTS,)),  # tok_sem
@@ -828,7 +846,7 @@ def linear_combine_fwd(
       dma((1,)),  # zero_sem
       dma((1,)),  # zt_sem
   ]
-  if vmem_limit_bytes is None:
+  if vmem_limit_bytes is None and not interpret:
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.98)
   hbm = pl.BlockSpec(memory_space=pltpu.HBM)
   scalars = (
@@ -859,5 +877,6 @@ def linear_combine_fwd(
       ),
       input_output_aliases=({len(scalars) + len(inputs) - 1: 0} if accumulate else {}),
       cost_estimate=pl.CostEstimate(flops=flops, bytes_accessed=bytes_accessed, transcendentals=0),
+      interpret=interpret,
       name=name,
   )(*scalars, *inputs)

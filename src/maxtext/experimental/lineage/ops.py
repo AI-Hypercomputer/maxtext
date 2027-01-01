@@ -19,6 +19,7 @@ import dataclasses
 import functools
 import inspect
 import math
+import os
 import string
 from typing import Any, NamedTuple, Sequence, Union
 import jax
@@ -2180,6 +2181,26 @@ def ragged_silu_mul_bwd(
 
 # --- Pallas Kernels for Ragged FP8 Quantization ---
 
+_RAGGED_QUANT_VMEM_LIMIT_BYTES = int(0.9 * 64 * 1024 * 1024)
+
+
+def _resolve_quant_block_and_vmem(x: jax.Array, block_size_tokens: int | None) -> tuple[int, int]:
+  """Resolves block size and VMEM limit for `ragged_quantize` kernels."""
+  req_env = int(os.environ.get("MPMD_RAGGED_QUANT_BLOCK", "0") or "0")
+  if block_size_tokens is None:
+    default_block = req_env if req_env > 0 else (512 if x.ndim == 2 else 256)
+    block_size_tokens = math.gcd(default_block, x.shape[0])
+  vmem_limit = _RAGGED_QUANT_VMEM_LIMIT_BYTES
+  if req_env > 0 or block_size_tokens > (512 if x.ndim == 2 else 256):
+    try:
+      vmem_limit = max(
+          _RAGGED_QUANT_VMEM_LIMIT_BYTES,
+          int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.90),
+      )
+    except (AttributeError, RuntimeError, ValueError):
+      vmem_limit = _RAGGED_QUANT_VMEM_LIMIT_BYTES
+  return block_size_tokens, vmem_limit
+
 
 def _ragged_absmax_kernel(
     step: pltpu.PipelineStep,
@@ -2193,16 +2214,27 @@ def _ragged_absmax_kernel(
   abs_x = jnp.abs(x_val.astype(jnp.float32))
   block_tokens = x_val.shape[0]
   rem = num_tokens_ref[0] - step.index[0] * block_tokens
-  abs_x = jnp.where(
-      (rem >= block_tokens) | (jax.lax.broadcasted_iota(jnp.int32, x_val.shape, 0) < rem),
-      abs_x,
-      0.0,
-  )
-  if x_val.ndim == 2:
-    block_max = jnp.max(abs_x.reshape(-1, 8, x_val.shape[1]), axis=0)
-  else:
-    block_max = jnp.max(abs_x, axis=0)
-  amax_ref[...] = jnp.maximum(amax_ref[...], block_max)
+
+  @pl.when(rem >= block_tokens)
+  def _full():
+    if x_val.ndim == 2:
+      block_max = jnp.max(abs_x.reshape(-1, 8, x_val.shape[1]), axis=0)
+    else:
+      block_max = jnp.max(abs_x, axis=0)
+    amax_ref[...] = jnp.maximum(amax_ref[...], block_max)
+
+  @pl.when(rem < block_tokens)
+  def _tail():
+    masked = jnp.where(
+        jax.lax.broadcasted_iota(jnp.int32, x_val.shape, 0) < rem,
+        abs_x,
+        0.0,
+    )
+    if x_val.ndim == 2:
+      block_max = jnp.max(masked.reshape(-1, 8, x_val.shape[1]), axis=0)
+    else:
+      block_max = jnp.max(masked, axis=0)
+    amax_ref[...] = jnp.maximum(amax_ref[...], block_max)
 
 
 def _ragged_quantize_kernel(
@@ -2211,29 +2243,35 @@ def _ragged_quantize_kernel(
     out_ref: Any,
     *,
     num_tokens_ref: Any,
-    scale_ref: Any,
+    inv_scale_ref: Any,
     fmax: float,
 ) -> None:
-  """Quantizes valid rows of `x_ref` into `out_ref` using `scale_ref`."""
+  """Quantizes valid rows of `x_ref` into `out_ref` using `inv_scale_ref`."""
   x_val = x_ref[...]
-  inv_scale = 1.0 / scale_ref[...].astype(jnp.float32)
+  inv_scale = inv_scale_ref[...].astype(jnp.float32)
   if x_val.ndim == 3:
     inv_scale = inv_scale[None]
-  q = jnp.clip(x_val.astype(jnp.float32) * inv_scale, -fmax, fmax).astype(out_ref.dtype)
   block_tokens = x_val.shape[0]
   rem = num_tokens_ref[0] - step.index[0] * block_tokens
-  q = jnp.where(
-      (rem >= block_tokens) | (jax.lax.broadcasted_iota(jnp.int32, x_val.shape, 0) < rem),
-      q,
-      0,
-  )
-  out_ref[...] = q
+
+  @pl.when(rem >= block_tokens)
+  def _full():
+    out_ref[...] = jnp.clip(x_val.astype(jnp.float32) * inv_scale, -fmax, fmax).astype(out_ref.dtype)
+
+  @pl.when(rem < block_tokens)
+  def _tail():
+    x_masked = jnp.where(
+        jax.lax.broadcasted_iota(jnp.int32, x_val.shape, 0) < rem,
+        x_val.astype(jnp.float32),
+        0.0,
+    )
+    out_ref[...] = jnp.clip(x_masked * inv_scale, -fmax, fmax).astype(out_ref.dtype)
 
 
 def _ragged_quantize_pipeline(
     num_tokens_ref: Any,
     x_ref: Any,
-    scale_ref: Any,
+    inv_scale_ref: Any,
     out_ref: Any,
     *,
     block_size_tokens: int,
@@ -2252,7 +2290,7 @@ def _ragged_quantize_pipeline(
         functools.partial(
             _ragged_quantize_kernel,
             num_tokens_ref=num_tokens_ref,
-            scale_ref=scale_ref,
+            inv_scale_ref=inv_scale_ref,
             fmax=fmax,
         ),
         grid=(pl.cdiv(num_tokens, block_size_tokens),),
@@ -2268,6 +2306,7 @@ def _ragged_absmax_quantize_pipeline(
     out_ref: Any,
     scale_out_ref: Any,
     amax_ref: Any,
+    inv_scale_ref: Any,
     *,
     block_size_tokens: int,
     fmax: float,
@@ -2295,12 +2334,14 @@ def _ragged_absmax_quantize_pipeline(
         _explicit_indices=True,
     )(x_ref)
     amax = jnp.max(amax_ref[...], keepdims=True)
-    scale_out_ref[...] = jnp.where(amax > 0, amax / fmax, 1.0)
+    scale_val = jnp.where(amax > 0, amax / fmax, 1.0)
+    scale_out_ref[...] = scale_val
+    inv_scale_ref[...] = 1.0 / scale_val
     pltpu.emit_pipeline(
         functools.partial(
             _ragged_quantize_kernel,
             num_tokens_ref=num_tokens_ref,
-            scale_ref=scale_out_ref,
+            inv_scale_ref=inv_scale_ref,
             fmax=fmax,
         ),
         grid=(num_blocks,),
@@ -2317,13 +2358,13 @@ def ragged_quantize(
     num_tokens: jax.Array | int,
     *,
     block_size_tokens: int | None = None,
+    interpret: Any = False,
 ) -> jax.Array:
   """Quantizes the first `num_tokens` rows of `x` to `qtype` with `scale`."""
   qtype = jnp.dtype(qtype)
   fmax = float(jnp.finfo(qtype).max)
-  if block_size_tokens is None:
-    default_block = 512 if x.ndim == 2 else 256
-    block_size_tokens = math.gcd(default_block, x.shape[0])
+  block_size_tokens, vmem_limit = _resolve_quant_block_and_vmem(x, block_size_tokens)
+  inv_scale_2d = (1.0 / scale.astype(jnp.float32)).reshape(1, 1)
   hbm = pl.BlockSpec(memory_space=pltpu.HBM)
   manual_axis_type = getattr(jax.typeof(x), "manual_axis_type", None)
   return pl.pallas_call(
@@ -2338,14 +2379,13 @@ def ragged_quantize(
           in_specs=[hbm, pl.BlockSpec((1, 1), lambda *_: (0, 0))],
           out_specs=hbm,
       ),
-      compiler_params=pltpu.CompilerParams(
-          vmem_limit_bytes=int(0.9 * 64 * 1024 * 1024),
-      ),
+      compiler_params=pltpu.CompilerParams(vmem_limit_bytes=None if interpret else vmem_limit),
+      interpret=interpret,
       name="ragged_quantize",
   )(
       jnp.asarray(num_tokens, jnp.int32)[None],
       x,
-      scale.astype(jnp.float32).reshape(1, 1),
+      inv_scale_2d,
   )
 
 
@@ -2355,13 +2395,12 @@ def ragged_absmax_quantize(
     num_tokens: jax.Array | int,
     *,
     block_size_tokens: int | None = None,
+    interpret: Any = False,
 ) -> tuple[jax.Array, jax.Array]:
   """Dynamically quantizes the first `num_tokens` rows of `x` to `qtype`."""
   qtype = jnp.dtype(qtype)
   fmax = float(jnp.finfo(qtype).max)
-  if block_size_tokens is None:
-    default_block = 512 if x.ndim == 2 else 256
-    block_size_tokens = math.gcd(default_block, x.shape[0])
+  block_size_tokens, vmem_limit = _resolve_quant_block_and_vmem(x, block_size_tokens)
   amax_shape = (8, x.shape[1]) if x.ndim == 2 else x.shape[1:]
   hbm = pl.BlockSpec(memory_space=pltpu.HBM)
   manual_axis_type = getattr(jax.typeof(x), "manual_axis_type", None)
@@ -2379,11 +2418,13 @@ def ragged_absmax_quantize(
           num_scalar_prefetch=1,
           in_specs=[hbm],
           out_specs=[hbm, pl.BlockSpec((1, 1), lambda *_: (0, 0))],
-          scratch_shapes=[pltpu.VMEM(amax_shape, jnp.float32)],
+          scratch_shapes=[
+              pltpu.VMEM(amax_shape, jnp.float32),
+              pltpu.VMEM((1, 1), jnp.float32),
+          ],
       ),
-      compiler_params=pltpu.CompilerParams(
-          vmem_limit_bytes=int(0.9 * 64 * 1024 * 1024),
-      ),
+      compiler_params=pltpu.CompilerParams(vmem_limit_bytes=None if interpret else vmem_limit),
+      interpret=interpret,
       name="ragged_absmax_quantize",
   )(
       jnp.asarray(num_tokens, jnp.int32)[None],

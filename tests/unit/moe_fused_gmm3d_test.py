@@ -1397,6 +1397,181 @@ class FusedGmm3dRoutedMoeTest(parameterized.TestCase):
           self.assertNotEqual(v_on.dtype, jnp.float8_e4m3fn, f"unexpected fp8 grad for {k}")
           self.assertLess(_rel_err(v_on, v_off), 2e-2, f"grad mismatch for {k}")
 
+  @_requires_lineage_kernels
+  def test_ragged_quantize_and_absmax_pallas_interpret_full_tail_and_nan_padding(self):
+    """Verifies `ragged_quantize` and `ragged_absmax_quantize` in interpret mode across full, tail, and NaN padding."""
+    import os  # pylint: disable=import-outside-toplevel
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from jax.experimental.pallas import tpu as pltpu  # pylint: disable=import-outside-toplevel
+    from maxtext.experimental.lineage import ops as lineage_ops  # pylint: disable=import-outside-toplevel
+
+    tpu_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    qtype = jnp.float8_e4m3fn
+    fmax = float(jnp.finfo(qtype).max)
+    rng = np.random.default_rng(42)
+    with (
+        mock.patch.object(pltpu, "get_tpu_info", return_value=tpu_info),
+        mock.patch("jax._src.tpu_info.get_tpu_info", return_value=tpu_info),
+    ):
+      for shape in ((64, 128), (64, 2, 128)):
+        base_np = rng.standard_normal(shape).astype(np.float32) * 3.5
+        for num_tokens in (0, 32, 21):
+          arr_np = base_np.copy()
+          if num_tokens < shape[0]:
+            arr_np[num_tokens:] = np.nan
+            if num_tokens + 1 < shape[0]:
+              arr_np[num_tokens + 1] = np.inf
+          x = jnp.asarray(arr_np, dtype=jnp.bfloat16)
+          scale_in = jnp.asarray([[0.25]], dtype=jnp.float32)
+
+          q_stat = lineage_ops.ragged_quantize(x, scale_in, qtype, num_tokens, block_size_tokens=16, interpret=True)
+          q_dyn, sc_dyn = lineage_ops.ragged_absmax_quantize(x, qtype, num_tokens, block_size_tokens=16, interpret=True)
+          self.assertTrue(bool(jnp.all(jnp.isfinite(sc_dyn))))
+
+          if num_tokens == 0:
+            self.assertEqual(float(sc_dyn[0, 0]), 1.0)
+            continue
+
+          valid_f32 = x[:num_tokens].astype(jnp.float32)
+          ref_stat = jnp.clip(valid_f32 * jnp.float32(1.0 / 0.25), -fmax, fmax).astype(qtype)
+          amax = jnp.max(jnp.abs(valid_f32))
+          ref_sc_f32 = jnp.where(amax > 0, amax / jnp.float32(fmax), jnp.float32(1.0))
+          ref_inv_sc_f32 = jnp.float32(1.0) / ref_sc_f32
+          ref_dyn = jnp.clip(valid_f32 * ref_inv_sc_f32, -fmax, fmax).astype(qtype)
+
+          q_from_sc = lineage_ops.ragged_quantize(x, sc_dyn, qtype, num_tokens, block_size_tokens=16, interpret=True)
+          np.testing.assert_array_equal(np.asarray(q_stat[:num_tokens], np.float32), np.asarray(ref_stat, np.float32))
+          np.testing.assert_allclose(float(sc_dyn[0, 0]), float(ref_sc_f32), rtol=1e-6)
+          np.testing.assert_array_equal(
+              np.asarray(q_dyn[:num_tokens], np.float32),
+              np.asarray(q_from_sc[:num_tokens], np.float32),
+          )
+          np.testing.assert_allclose(
+              np.asarray(q_dyn[:num_tokens], np.float32), np.asarray(ref_dyn, np.float32), rtol=0.125, atol=1e-6
+          )
+
+          written_end = ((num_tokens + 15) // 16) * 16
+          if num_tokens < written_end:
+            tail_stat = np.asarray(q_stat[num_tokens:written_end], np.float32)
+            tail_dyn = np.asarray(q_dyn[num_tokens:written_end], np.float32)
+            self.assertTrue(np.all(tail_stat == 0.0))
+            self.assertTrue(np.all(tail_dyn == 0.0))
+
+      # Env override MPMD_RAGGED_QUANT_BLOCK selects requested block size cleanly.
+      x2d = jnp.asarray(rng.standard_normal((64, 128)), dtype=jnp.bfloat16)
+      with mock.patch.dict(os.environ, {"MPMD_RAGGED_QUANT_BLOCK": "32"}):
+        q_env, sc_env = lineage_ops.ragged_absmax_quantize(x2d, qtype, 40, interpret=True)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(q_env[:64].astype(jnp.float32)))))
+      self.assertTrue(bool(jnp.all(jnp.isfinite(sc_env))))
+
+  @_requires_lineage_kernels
+  def test_linear_combine_fwd_unique_destinations_parity_and_validation(self):
+    """Verifies `linear_combine_fwd(..., unique_destinations=True)` matches standard mode and rejects `out != None`."""
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from jax.experimental.pallas import tpu as pltpu  # pylint: disable=import-outside-toplevel
+    # pylint: disable-next=import-outside-toplevel
+    from maxtext.experimental.lineage.gmmv2 import linear_combine_fwd as lcf
+
+    rng = np.random.default_rng(123)
+    num_experts, size_c, size_f, size_d, num_out_tokens = 4, 64, 128, 256, 80
+    act = jnp.asarray(rng.standard_normal((size_c, size_f)), dtype=jnp.float8_e4m3fn)
+    w_q = jnp.asarray(rng.standard_normal((num_experts, size_f, size_d)), dtype=jnp.float8_e4m3fn)
+    group_sizes = jnp.asarray([16, 12, 20, 8], dtype=jnp.int32)  # active_rows = 56 <= 64
+    active_rows = int(jnp.sum(group_sizes))
+    # Distinct output token per active row, leaving 24 output tokens unvisited (must be zero-filled).
+    chosen = rng.choice(num_out_tokens, size=active_rows, replace=False).astype(np.int32)
+    padded_tok = np.zeros((size_c,), dtype=np.int32)
+    padded_tok[:active_rows] = chosen
+    sorted_tok = np.zeros((size_c,), dtype=np.int32)
+    sorted_tok[:active_rows] = np.sort(chosen)
+    token_indices = jnp.asarray(padded_tok, dtype=jnp.int32)
+    sorted_tokens = jnp.asarray(sorted_tok, dtype=jnp.int32)
+    out_scale = jnp.asarray([[0.125]], dtype=jnp.float32)
+    tiles = lcf.Tiles(tile_m=32, tile_n=256, bucket_m=32, zero_window=32, zero_rows=32)
+    interp = pltpu.InterpretParams()
+
+    with self.assertRaisesRegex(ValueError, "unique_destinations=True requires out=None"):
+      lcf.linear_combine_fwd(
+          act,
+          w_q,
+          group_sizes,
+          token_indices,
+          0,
+          sorted_tokens,
+          out_scale=out_scale,
+          num_out_tokens=num_out_tokens,
+          out=jnp.zeros((num_out_tokens, size_d // 128, 128), dtype=jnp.bfloat16),
+          tiles=tiles,
+          unique_destinations=True,
+          interpret=interp,
+      )
+
+    # 1) Unmocked TPU7x AOT lowering (including real sub-word relayout.store_2d_into_3d) for both modes.
+    tpu7x = jax.sharding.AbstractDevice(device_kind="TPU7x", num_cores=1, platform="tpu")
+
+    def _sds(a):
+      return jax.ShapeDtypeStruct(a.shape, a.dtype)
+
+    with jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((), (), abstract_device=tpu7x)):
+      for uniq in (False, True):
+        hlo_txt = (
+            jax.jit(
+                lambda a, w, gs, ti, st, s, u=uniq: lcf.linear_combine_fwd(
+                    a, w, gs, ti, 0, st, out_scale=s, num_out_tokens=num_out_tokens, tiles=tiles, unique_destinations=u
+                )
+            )
+            .trace(_sds(act), _sds(w_q), _sds(group_sizes), _sds(token_indices), _sds(sorted_tokens), _sds(out_scale))
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+        self.assertIn("linear_combine_fwd", hlo_txt)
+
+    # 2) Full Mosaic CPU interpret execution (replacing only sub-word Ref.bitcast store unsupported by mosaic/interpret).
+    def _direct_store_2d_into_3d(ref, x2d, tm, row_start):
+      n = x2d.shape[1] // 128
+      ref[0:tm, row_start : row_start + n, :] = x2d.reshape(tm, n, 128)
+
+    with mock.patch.object(lcf.relayout, "store_2d_into_3d", side_effect=_direct_store_2d_into_3d):
+      y_std = lcf.linear_combine_fwd(
+          act,
+          w_q,
+          group_sizes,
+          token_indices,
+          0,
+          sorted_tokens,
+          out_scale=out_scale,
+          num_out_tokens=num_out_tokens,
+          tiles=tiles,
+          unique_destinations=False,
+          interpret=interp,
+      )
+      y_uniq = lcf.linear_combine_fwd(
+          act,
+          w_q,
+          group_sizes,
+          token_indices,
+          0,
+          sorted_tokens,
+          out_scale=out_scale,
+          num_out_tokens=num_out_tokens,
+          tiles=tiles,
+          unique_destinations=True,
+          interpret=interp,
+      )
+    np.testing.assert_array_equal(np.asarray(y_uniq, np.float32), np.asarray(y_std, np.float32))
+
+    # Direct FP32 -> BF16 reference comparison across all visited and unvisited output tokens.
+    ref = np.zeros((num_out_tokens, size_d), dtype=np.float32)
+    off = 0
+    act_f = np.asarray(act.astype(jnp.float32))
+    w_f = np.asarray(w_q.astype(jnp.float32))
+    for e, g in enumerate(np.asarray(group_sizes)):
+      if g > 0:
+        rows_bf16 = jnp.asarray((act_f[off : off + g] @ w_f[e]) * 0.125, dtype=jnp.bfloat16)
+        ref[chosen[off : off + g]] = np.asarray(rows_bf16, dtype=np.float32)
+        off += int(g)
+    np.testing.assert_allclose(np.asarray(y_uniq, np.float32).reshape(num_out_tokens, size_d), ref, rtol=1e-2, atol=1e-2)
+
 
 if __name__ == "__main__":
   absltest.main()

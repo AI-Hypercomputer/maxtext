@@ -611,8 +611,8 @@ class HbmWalkInputsDriver(unittest.TestCase):
     held, most = [0] * p.S, [0] * p.S
     real_file, real_pop = dsp.Pipeline._file, dsp._Box.pop
 
-    def file(pipe, box, key, src, dst, x):
-      real_file(pipe, box, key, src, dst, x)
+    def file(pipe, box, key, src, dst, x, **kw):
+      real_file(pipe, box, key, src, dst, x, **kw)
       held[dst] += 1
       most[dst] = max(most[dst], held[dst])
 
