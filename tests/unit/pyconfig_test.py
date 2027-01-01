@@ -19,16 +19,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types as pytypes
 import unittest
 from unittest import mock
 import warnings
 import jax.numpy as jnp
+import pytest  # pylint: disable=unused-import  # Loads pytest under other test runners too.
 import yaml
 
 from maxtext.common.common_types import DecoderBlockType
 from maxtext.configs import pyconfig
 from maxtext.configs.pyconfig import (
     _CONFIG_FILE_MAPPING,
+    _is_running_in_test,
     _module_from_path,
     resolve_config_path,
     resolve_model_config_path,
@@ -42,6 +45,43 @@ from tests.utils.test_helpers import get_test_config_path, get_post_train_test_c
 
 class PyconfigTest(unittest.TestCase):
   """Tests for 'pyconfig.py'."""
+
+  @mock.patch("jax.distributed.is_initialized", return_value=False)
+  @mock.patch("jax.distributed.initialize")
+  def test_distributed_startup_with_pytest_imported(self, initialize, _is_initialized):
+    for version, current_test, skip, expected_calls in (
+        ("", "", False, [mock.call(initialization_timeout=123)]),
+        ("", "", True, []),
+        ("9.2.0", "", False, []),
+        ("", "test_decode (call)", False, []),
+    ):
+      with self.subTest(version=version, current_test=current_test, skip=skip):
+        initialize.reset_mock()
+        with mock.patch.dict(os.environ, PYTEST_VERSION=version, PYTEST_CURRENT_TEST=current_test):
+          pyconfig.initialize(
+              ["decode.py", get_test_config_path()],
+              hardware="gpu_multiprocess",
+              skip_jax_distributed_system=skip,
+              jax_distributed_initialization_timeout=123,
+          )
+        self.assertEqual(initialize.call_args_list, expected_calls)
+
+  def test_running_in_test_requires_active_test_runner(self):
+    for version, current_test, main_spec, expected in (
+        ("", "", None, False),
+        ("9.2.0", "", None, True),
+        ("", "test_decode (call)", None, True),
+        ("", "", "unittest.__main__", True),
+    ):
+      main_module = pytypes.SimpleNamespace(__file__="decode.py", __spec__=pytypes.SimpleNamespace(name=main_spec))
+      with (
+          self.subTest(version=version, current_test=current_test, main_spec=main_spec),
+          mock.patch.dict(
+              os.environ, PYTEST_VERSION=version, PYTEST_CURRENT_TEST=current_test, MAXTEXT_TEST_DISABLE_GOODPUT=""
+          ),
+          mock.patch.dict(sys.modules, {"__main__": main_module}),
+      ):
+        self.assertEqual(_is_running_in_test(), expected)
 
   def test_empty_string_parse_as_empty_string(self):
     config = pyconfig.initialize(

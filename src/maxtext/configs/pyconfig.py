@@ -228,13 +228,24 @@ def _get_child_yaml_keys(config_name: str) -> set[str]:
   return keys
 
 
+def _is_running_under_pytest() -> bool:
+  """Returns True in a pytest session, but not when a dependency merely imports pytest."""
+  # pytest >= 8.2 sets PYTEST_VERSION for the whole session, including collection.
+  # PYTEST_CURRENT_TEST is set only while a test runs, and covers older versions.
+  return "pytest" in sys.modules and bool(os.environ.get("PYTEST_VERSION") or os.environ.get("PYTEST_CURRENT_TEST"))
+
+
 def _is_running_in_test() -> bool:
   """Returns True when running inside a test runner or when MAXTEXT_TEST_DISABLE_GOODPUT=1 is set."""
-  if "pytest" in sys.modules or "unittest.__main__" in sys.modules:
+  if _is_running_under_pytest():
     return True
   if os.environ.get("MAXTEXT_TEST_DISABLE_GOODPUT") == "1":
     return True
-  main_file = getattr(sys.modules.get("__main__"), "__file__", None) or (sys.argv[0] if sys.argv else "")
+  main_module = sys.modules.get("__main__")
+  # `python -m unittest` registers its entry point as `__main__`, not as `unittest.__main__`.
+  if getattr(getattr(main_module, "__spec__", None), "name", None) == "unittest.__main__":
+    return True
+  main_file = getattr(main_module, "__file__", None) or (sys.argv[0] if sys.argv else "")
   return os.path.basename(main_file).endswith(("_test.py", "_tests.py"))
 
 
@@ -780,7 +791,7 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
   if pydantic_kwargs.get("jax_debug_log_modules"):
     jax.config.update("jax_debug_log_modules", pydantic_kwargs["jax_debug_log_modules"])
   # Do not initialize jax distributed system during pytest runs.
-  if "pytest" not in sys.modules:
+  if not _is_running_under_pytest():
     max_utils.maybe_initialize_jax_distributed_system(pydantic_kwargs)
   if pydantic_kwargs.get("jax_cache_dir"):
     if pydantic_kwargs.get("dump_hlo"):
