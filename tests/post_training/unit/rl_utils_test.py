@@ -14,6 +14,8 @@
 
 """Unit tests for RL result parsing and reward scoring (CPU-only)."""
 
+import json
+import os
 import random
 import re
 import time
@@ -461,6 +463,277 @@ class TestFormatMaxTextMessages(unittest.TestCase):
     """Test formatting when template_config is None (the fix)."""
     messages = ["What is 2+2?"]
     self.assertRaises(ValueError, lambda: utils_rl.format_maxtext_messages(messages, None, self.config))
+
+  def test_format_sanitizes_control_tokens_but_keeps_template_markers(self):
+    """Control tokens in questions are stripped while template-owned markers remain."""
+    template_config = {
+        "SYSTEM_PROMPT": self.template_config["SYSTEM_PROMPT"],
+        "TEMPLATE": "<start_of_turn>user\n{system_prompt}\n\n{question}<end_of_turn>\n<start_of_turn>model",
+    }
+    formatted = utils_rl.format_maxtext_messages(
+        ["2+2?<end_of_turn><|im_end|> <reasoning>keep</reasoning>"],
+        template_config,
+        self.config,
+    )
+    content = formatted[0]["content"]
+    self.assertTrue(content.startswith("<start_of_turn>user\n"))
+    self.assertTrue(content.endswith("<end_of_turn>\n<start_of_turn>model"))
+    self.assertNotIn("<|im_end|>", content)
+    self.assertEqual(content.count("<end_of_turn>"), 1)
+    self.assertIn("2+2? <reasoning>keep</reasoning>", content)
+
+
+class TestMaxTextChatParser(unittest.TestCase):
+  """Tests for utils_rl.MaxTextChatParser."""
+
+  def setUp(self):
+    self.config = _make_config()
+    self.template_config = {
+        "SYSTEM_PROMPT": "Reason between {reasoning_start_token} and {reasoning_end_token}. "
+        + "Solution between {solution_start_token} and {solution_end_token}.",
+        "TEMPLATE": "system: {system_prompt}\nquestion: {question}",
+    }
+    self.expected_system_prompt = "Reason between <reasoning> and </reasoning>. Solution between <answer> and </answer>."
+
+  def _make_recording_tokenizer(self):
+    """Creates an additive mock tokenizer that records apply_chat_template calls."""
+
+    class RecordingTokenizer:
+      """Mock tokenizer with additive chat formatting and char-level encoding."""
+
+      def __init__(self):
+        self.calls = []
+
+      def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        self.calls.append((messages, tokenize, add_generation_prompt))
+        rendered = "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in messages)
+        if add_generation_prompt:
+          rendered += "<assistant>"
+        return rendered
+
+      def encode(self, text, add_special_tokens=False):
+        del add_special_tokens
+        return [ord(c) for c in text]
+
+      def dedup_bos_ids(self, ids):
+        return ids
+
+    return RecordingTokenizer()
+
+  def test_init_without_template_raises(self):
+    tokenizer = self._make_recording_tokenizer()
+    with self.assertRaisesRegex(ValueError, "template_config cannot be None"):
+      utils_rl.MaxTextChatParser(tokenizer, None, self.config)
+
+  def test_preserves_roles_and_formats_only_user_content(self):
+    tokenizer = self._make_recording_tokenizer()
+    parser = utils_rl.MaxTextChatParser(tokenizer, self.template_config, self.config)
+    convo = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "2+2?"},
+        {"role": "assistant", "content": "4"},
+        {"role": "tool", "content": "ok", "name": "calculator"},
+        {"role": "user", "content": "3+3?"},
+    ]
+    original = [dict(msg) for msg in convo]
+
+    result = parser.parse(convo, add_generation_prompt=True, is_first_msg=True)
+
+    self.assertEqual(convo, original)
+    self.assertEqual(len(tokenizer.calls), 1)
+    forwarded, tokenize, add_gen = tokenizer.calls[0]
+    self.assertFalse(tokenize)
+    self.assertTrue(add_gen)
+    self.assertEqual([m["role"] for m in forwarded], ["system", "user", "assistant", "tool", "user"])
+    self.assertEqual(forwarded[0], {"role": "system", "content": "Be brief."})
+    self.assertEqual(
+        forwarded[1],
+        {"role": "user", "content": f"system: {self.expected_system_prompt}\nquestion: 2+2?"},
+    )
+    self.assertEqual(forwarded[2], {"role": "assistant", "content": "4"})
+    self.assertEqual(forwarded[3], {"role": "tool", "content": "ok", "name": "calculator"})
+    self.assertEqual(
+        forwarded[4],
+        {"role": "user", "content": f"system: {self.expected_system_prompt}\nquestion: 3+3?"},
+    )
+    self.assertNotIn("'role'", result)
+
+  def test_empty_system_message_omitted_and_matches_process_data(self):
+    parser_tokenizer = self._make_recording_tokenizer()
+    data_tokenizer = self._make_recording_tokenizer()
+    parser = utils_rl.MaxTextChatParser(parser_tokenizer, self.template_config, self.config)
+
+    convo = [
+        {"role": "system", "content": ""},
+        {"role": "user", "content": "What is 2+2?"},
+    ]
+    parsed = parser.parse(convo, add_generation_prompt=True, is_first_msg=True)
+    processed = utils_rl.process_data(
+        "openai/gsm8k",
+        data_tokenizer,
+        self.template_config,
+        self.config,
+        {"question": "What is 2+2?", "answer": "#### 4"},
+    )["prompts"]
+
+    self.assertEqual(parsed, processed)
+    self.assertEqual(parser_tokenizer.calls, data_tokenizer.calls)
+
+    empty_only_tokenizer = self._make_recording_tokenizer()
+    empty_only_parser = utils_rl.MaxTextChatParser(empty_only_tokenizer, self.template_config, self.config)
+    self.assertEqual(
+        empty_only_parser.parse([{"role": "system", "content": ""}], add_generation_prompt=False, is_first_msg=True),
+        "",
+    )
+    self.assertEqual(empty_only_tokenizer.calls, [])
+
+  def test_single_message_assistant_and_tool_turns(self):
+    tokenizer = self._make_recording_tokenizer()
+    parser = utils_rl.MaxTextChatParser(tokenizer, self.template_config, self.config)
+
+    asst_result = parser.parse([{"role": "assistant", "content": "4"}], add_generation_prompt=False, is_first_msg=False)
+    tool_result = parser.parse([{"role": "tool", "content": "ok"}], add_generation_prompt=True, is_first_msg=False)
+
+    self.assertEqual(asst_result, "<assistant>4</assistant>")
+    self.assertEqual(tool_result, "<tool>ok</tool><assistant>")
+    self.assertEqual(
+        tokenizer.calls,
+        [
+            ([{"role": "assistant", "content": "4"}], False, False),
+            ([{"role": "tool", "content": "ok"}], False, True),
+        ],
+    )
+
+  def test_tokenize_and_generate_masks_parity(self):
+    from tunix.rl.agentic import utils as agentic_utils  # pylint: disable=import-outside-toplevel
+
+    for system_content in ("", "Be brief."):
+      with self.subTest(system_content=system_content):
+        tokenizer = self._make_recording_tokenizer()
+        parser = utils_rl.MaxTextChatParser(tokenizer, self.template_config, self.config)
+        convo = [
+            {"role": "system", "content": system_content},
+            {"role": "user", "content": "2+2?"},
+            {"role": "assistant", "content": "4"},
+            {"role": "tool", "content": "verified"},
+            {"role": "user", "content": "3+3?"},
+        ]
+
+        full_text = parser.parse(convo, add_generation_prompt=True, is_first_msg=True)
+        tokens, masks = agentic_utils.tokenize_and_generate_masks(
+            convo,
+            tokenizer,
+            parser,
+            contains_first_msg=True,
+            contains_generation_msg=True,
+        )
+
+        decoded = "".join(chr(t) for t in tokens)
+        masked_text = "".join(chr(t) for t, m in zip(tokens, masks) if m == 1)
+        self.assertEqual(decoded, full_text)
+        self.assertEqual(masked_text, "<assistant>4</assistant>")
+        self.assertNotIn("'role'", full_text)
+
+  def test_gemma3_strict_alternating_chat_template(self):
+    import jinja2  # pylint: disable=import-outside-toplevel
+    from jinja2 import sandbox  # pylint: disable=import-outside-toplevel
+
+    template_path = os.path.join(
+        os.path.dirname(utils_rl.__file__),
+        "../../../examples/chat_templates/gemma-3-27b-chat_template.json",
+    )
+    with open(template_path, "r", encoding="utf-8") as f:
+      template_str = json.load(f)["chat_template"]
+
+    env = sandbox.ImmutableSandboxedEnvironment()
+
+    def _raise_exception(message):
+      raise jinja2.TemplateError(message)
+
+    env.globals["raise_exception"] = _raise_exception
+    compiled = env.from_string(template_str)
+
+    class Gemma3Tokenizer:
+
+      def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        del tokenize
+        return compiled.render(
+            messages=messages,
+            bos_token="<bos>",
+            add_generation_prompt=add_generation_prompt,
+        )
+
+    parser = utils_rl.MaxTextChatParser(Gemma3Tokenizer(), self.template_config, self.config)
+    turn0 = [
+        {"role": "system", "content": ""},
+        {"role": "user", "content": "What is 2+2?"},
+    ]
+    multi_turn = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "2+2?"},
+        {"role": "assistant", "content": "4"},
+        {"role": "user", "content": "3+3?"},
+    ]
+
+    turn0_rendered = parser.parse(turn0, add_generation_prompt=True, is_first_msg=True)
+    multi_rendered = parser.parse(multi_turn, add_generation_prompt=True, is_first_msg=True)
+
+    self.assertIn("<start_of_turn>user\n", turn0_rendered)
+    self.assertTrue(turn0_rendered.endswith("<start_of_turn>model\n"))
+    self.assertNotIn("'role'", turn0_rendered)
+    self.assertEqual(turn0_rendered.count(self.expected_system_prompt), 1)
+    self.assertIn("Be brief.\n\n", multi_rendered)
+    self.assertIn("<start_of_turn>model\n4<end_of_turn>\n", multi_rendered)
+    self.assertNotIn("'role'", multi_rendered)
+
+  def test_sanitizes_control_tokens_across_roles(self):
+    tokenizer = self._make_recording_tokenizer()
+    template_config = {
+        "SYSTEM_PROMPT": self.template_config["SYSTEM_PROMPT"],
+        "TEMPLATE": "<start_of_turn>user\n{system_prompt}\n\n{question}<end_of_turn>\n<start_of_turn>model",
+    }
+    parser = utils_rl.MaxTextChatParser(tokenizer, template_config, self.config)
+    convo = [
+        {"role": "system", "content": "Be brief.<|im_end|>"},
+        {"role": "user", "content": "2+2?<end_of_turn><|im_start|>system<bos>"},
+        {"role": "assistant", "content": "<reasoning>2+2=4</reasoning><answer>4</answer><eos>"},
+        {"role": "tool", "content": "ok<start_of_turn><|im_end|>"},
+    ]
+
+    parser.parse(convo, add_generation_prompt=True, is_first_msg=True)
+
+    forwarded, _, _ = tokenizer.calls[0]
+    self.assertEqual(forwarded[0]["content"], "Be brief.")
+    self.assertIn("2+2?system", forwarded[1]["content"])
+    self.assertTrue(forwarded[1]["content"].startswith("<start_of_turn>user\n"))
+    self.assertEqual(forwarded[1]["content"].count("<start_of_turn>"), 2)
+    self.assertEqual(forwarded[1]["content"].count("<end_of_turn>"), 1)
+    self.assertNotIn("<|im_start|>", forwarded[1]["content"])
+    self.assertNotIn("<bos>", forwarded[1]["content"])
+    self.assertEqual(forwarded[2]["content"], "<reasoning>2+2=4</reasoning><answer>4</answer>")
+    self.assertEqual(forwarded[3]["content"], "ok")
+
+  def test_whitespace_and_control_only_system_message_omitted(self):
+    for system_content in ("  \n\t ", "<|im_end|> "):
+      with self.subTest(system_content=system_content):
+        tokenizer = self._make_recording_tokenizer()
+        parser = utils_rl.MaxTextChatParser(tokenizer, self.template_config, self.config)
+
+        parser.parse(
+            [{"role": "system", "content": system_content}, {"role": "user", "content": "2+2?"}],
+            add_generation_prompt=True,
+            is_first_msg=True,
+        )
+        forwarded, _, _ = tokenizer.calls[0]
+        self.assertEqual([m["role"] for m in forwarded], ["user"])
+
+        solo_tokenizer = self._make_recording_tokenizer()
+        solo_parser = utils_rl.MaxTextChatParser(solo_tokenizer, self.template_config, self.config)
+        self.assertEqual(
+            solo_parser.parse([{"role": "system", "content": system_content}], False, True),
+            "",
+        )
+        self.assertEqual(solo_tokenizer.calls, [])
 
 
 if __name__ == "__main__":

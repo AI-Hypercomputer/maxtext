@@ -30,6 +30,7 @@ from math_verify.parser import ExprExtractionConfig, LatexExtractionConfig
 from math_verify import parse
 
 from tunix.rl.agentic.parser.chat_template_parser import parser as agentic_chat_template_parser
+from tunix.utils import token_sanitization
 
 from maxtext.optimizers import optimizers
 from maxtext.trainers.post_train.rl.math_verify_pool import math_verify_pool, verify_math_worker
@@ -678,6 +679,20 @@ def get_optimizer(tmvp_config: Any, model: Any = None) -> optax.GradientTransfor
   return optax.inject_hyperparams(make_optimizer)(learning_rate=schedule)
 
 
+def _format_maxtext_user_content(question: str, template_config: dict[str, Any], tmvp_config: Any) -> str:
+  """Formats a single user message string using MaxText's template and special tokens."""
+  sanitized_question = token_sanitization.sanitize_control_tokens(question)
+  return template_config["TEMPLATE"].format(
+      system_prompt=template_config["SYSTEM_PROMPT"].format(
+          reasoning_start_token=tmvp_config.reasoning_start_token,
+          reasoning_end_token=tmvp_config.reasoning_end_token,
+          solution_start_token=tmvp_config.solution_start_token,
+          solution_end_token=tmvp_config.solution_end_token,
+      ),
+      question=sanitized_question,
+  )
+
+
 def format_maxtext_messages(
     messages: list[str], template_config: dict[str, Any], tmvp_config: Any
 ) -> list[dict[str, str]]:
@@ -685,19 +700,9 @@ def format_maxtext_messages(
   if template_config is None:
     raise ValueError("template_config cannot be None for format_maxtext_messages.")
 
-  formatted_messages = []
-  for msg in messages:
-    formatted_content = template_config["TEMPLATE"].format(
-        system_prompt=template_config["SYSTEM_PROMPT"].format(
-            reasoning_start_token=tmvp_config.reasoning_start_token,
-            reasoning_end_token=tmvp_config.reasoning_end_token,
-            solution_start_token=tmvp_config.solution_start_token,
-            solution_end_token=tmvp_config.solution_end_token,
-        ),
-        question=msg,
-    )
-    formatted_messages.append({"role": "user", "content": formatted_content})
-  return formatted_messages
+  return [
+      {"role": "user", "content": _format_maxtext_user_content(msg, template_config, tmvp_config)} for msg in messages
+  ]
 
 
 def process_answer(question: str, answer: str, question_type: str) -> list[str]:
@@ -845,13 +850,20 @@ def get_correctness_metrics(
 
 
 class MaxTextChatParser(agentic_chat_template_parser.DefaultChatTemplateParser):
-  """
-  Custom Chat Parser for MaxText that intercepts message lists dynamically
-  during agentic rollouts and injects the necessary system templates and
-  special tokens using the shared helper.
+  """Custom Chat Parser for MaxText agentic rollouts.
+
+  Sanitizes chat control tokens in message contents, formats ``user`` messages
+  using MaxText's template and special tokens, and preserves ``system``,
+  ``assistant``, and ``tool`` roles unchanged. Empty or whitespace-only
+  ``system`` placeholder messages (including prompts reduced to whitespace after
+  control-token stripping, such as Tunix ``ModelAgent`` defaults when
+  ``rl.system_prompt`` is empty) are omitted so Turn-0 prompts match
+  ``process_data`` and strict alternating-role templates succeed.
   """
 
   def __init__(self, model_tokenizer: Any, template_config: dict[str, Any], tmvp_config: Any) -> None:
+    if template_config is None:
+      raise ValueError("template_config cannot be None for MaxTextChatParser.")
     super().__init__(model_tokenizer)
     self.template_config = template_config
     self.tmvp_config = tmvp_config
@@ -862,9 +874,22 @@ class MaxTextChatParser(agentic_chat_template_parser.DefaultChatTemplateParser):
       add_generation_prompt: bool = False,
       is_first_msg: bool = False,
   ) -> str:
-    """Overrides the default parse method to apply MaxText-specific formatting to the messages."""
-    # Apply MaxText specific formatting to the messages
-    formatted_messages = format_maxtext_messages(messages, self.template_config, self.tmvp_config)
+    """Sanitizes message contents and applies MaxText formatting to user messages."""
+    formatted_messages: list[dict[str, str]] = []
+    for msg in messages:
+      role = msg["role"]
+      content = token_sanitization.sanitize_control_tokens(msg["content"])
+      if role == "system" and not content.strip():
+        continue
+      if role == "user":
+        formatted_messages.append(
+            {**msg, "content": _format_maxtext_user_content(content, self.template_config, self.tmvp_config)}
+        )
+      else:
+        formatted_messages.append({**msg, "content": content})
+
+    if not formatted_messages:
+      return ""
 
     # Delegate to Tunix default parser to apply the tokenizer's chat template
     return super().parse(
