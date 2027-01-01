@@ -153,6 +153,155 @@ class RegisterTest(unittest.TestCase):
     mock_patch_kcm.assert_called_once_with()
     mock_patch_reciprocal.assert_called_once_with()
 
+  def test_register_gates_multimodal_on_use_multimodal(self):
+    fake_handler = mock.Mock()
+    model_cls = maxtext_vllm_adapter.MaxTextForCausalLM
+    had_factory = "_processor_factory" in model_cls.__dict__
+    orig_factory = model_cls.__dict__.get("_processor_factory")
+
+    def _restore_factory():
+      if had_factory:
+        setattr(model_cls, "_processor_factory", orig_factory)
+      elif "_processor_factory" in model_cls.__dict__:
+        delattr(model_cls, "_processor_factory")
+
+    self.addCleanup(_restore_factory)
+    with (
+        mock.patch.dict(os.environ, {}, clear=False),
+        mock.patch.object(maxtext_vllm_adapter, "get_multimodal_handler", return_value=fake_handler),
+        mock.patch.object(maxtext_vllm_adapter, "register_model"),
+        mock.patch.object(model_cls, "supports_multimodal", False),
+        mock.patch.object(maxtext_vllm_adapter, "tpu_inference_supports_jax_hybrid_models", return_value=True),
+        mock.patch.object(adapter, "patch_vllm_hybrid_model_config"),
+        mock.patch.object(adapter, "patch_pallas_tpu_reciprocal"),
+    ):
+      os.environ.pop("MAXTEXT_MODEL_NAME", None)
+      os.environ.pop("MAXTEXT_USE_MULTIMODAL", None)
+
+      maxtext_vllm_adapter.register(SimpleNamespace(model_name="qwen3-vl-2b", use_multimodal=False))
+      self.assertEqual(os.environ["MAXTEXT_USE_MULTIMODAL"], "0")
+      self.assertFalse(model_cls.supports_multimodal)
+      fake_handler.register_processor.assert_not_called()
+
+      # Spawned worker invoking register() with config=None inherits MAXTEXT_USE_MULTIMODAL="0".
+      maxtext_vllm_adapter.register()
+      self.assertFalse(model_cls.supports_multimodal)
+      fake_handler.register_processor.assert_not_called()
+
+      maxtext_vllm_adapter.register(SimpleNamespace(model_name="qwen3-vl-2b", use_multimodal=True))
+      self.assertEqual(os.environ["MAXTEXT_USE_MULTIMODAL"], "1")
+      self.assertTrue(model_cls.supports_multimodal)
+      fake_handler.register_processor.assert_called_once_with(model_cls)
+
+      setattr(model_cls, "_processor_factory", object())
+      maxtext_vllm_adapter.register(SimpleNamespace(model_name="qwen3-vl-2b", use_multimodal=False))
+      self.assertNotIn("_processor_factory", model_cls.__dict__)
+      self.assertFalse(model_cls.supports_multimodal)
+
+      # Unset MAXTEXT_USE_MULTIMODAL preserves default-enabled behavior for config=None callers.
+      os.environ.pop("MAXTEXT_USE_MULTIMODAL", None)
+      maxtext_vllm_adapter.register()
+      self.assertTrue(model_cls.supports_multimodal)
+      self.assertEqual(fake_handler.register_processor.call_count, 2)
+
+      for raw, expected in (("f", False), ("n", False), ("off", False), ("true", True), ("y", True), ("on", True)):
+        os.environ["MAXTEXT_USE_MULTIMODAL"] = raw
+        maxtext_vllm_adapter.register()
+        self.assertEqual(model_cls.supports_multimodal, expected)
+
+      for invalid in ("", "   ", "maybe", "disabled", "none"):
+        os.environ["MAXTEXT_USE_MULTIMODAL"] = invalid
+        with self.assertRaisesRegex(ValueError, "Invalid MAXTEXT_USE_MULTIMODAL"):
+          maxtext_vllm_adapter.register()
+
+  def test_init_gates_multimodal_handler_and_validates_vllm_config(self):
+    # pylint: disable=import-outside-toplevel,protected-access
+    from vllm.config import MultiModalConfig
+    from vllm.config.model import ModelConfig
+
+    class _ModelConfigStub:
+      """Minimal ModelConfig stub delegating supports_multimodal_inputs to vLLM."""
+
+      def __init__(self, mm_cfg):
+        self.hf_config = SimpleNamespace()
+        self.multimodal_config = mm_cfg
+        self.is_multimodal_model = mm_cfg is not None
+        self.runner_type = "generate"
+        self.model = "qwen3-vl-2b"
+
+      def get_multimodal_config(self):
+        """Returns the attached MultiModalConfig."""
+        return self.multimodal_config
+
+      @property
+      def supports_multimodal_inputs(self) -> bool:
+        return ModelConfig._supports_multimodal_inputs(self)
+
+    fake_handler = SimpleNamespace(num_deepstack_layers=lambda _: 3)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ("data",))
+
+    def _build(
+        *,
+        use_multimodal: bool,
+        is_multimodal_model: bool,
+        limit_per_prompt=None,
+        enable_mm_embeds: bool = False,
+        language_model_only: bool = False,
+    ):
+      mm_cfg = (
+          MultiModalConfig(
+              limit_per_prompt=limit_per_prompt or {},
+              enable_mm_embeds=enable_mm_embeds,
+              language_model_only=language_model_only,
+          )
+          if is_multimodal_model
+          else None
+      )
+      vllm_config = SimpleNamespace(
+          model_config=_ModelConfigStub(mm_cfg),
+          additional_config={},
+          load_config=SimpleNamespace(load_format="auto"),
+      )
+      maxtext_cfg = SimpleNamespace(
+          model_name="qwen3-vl-2b",
+          decoder_block="qwen3_vl",
+          use_multimodal=use_multimodal,
+          load_parameters_path="ckpt",
+      )
+      with (
+          mock.patch.object(adapter, "_maxtext_config_for", return_value=maxtext_cfg),
+          mock.patch.object(adapter, "validate_hybrid_detection"),
+          mock.patch.object(adapter, "get_multimodal_handler", return_value=fake_handler),
+          mock.patch(
+              "vllm.multimodal.MULTIMODAL_REGISTRY.get_processing_info",
+              return_value=SimpleNamespace(supported_mm_limits={"image": None}),
+          ),
+      ):
+        return adapter.MaxTextForCausalLM(vllm_config, jax.random.key(0), mesh)
+
+    text_only = _build(use_multimodal=False, is_multimodal_model=False)
+    self.assertIsNone(text_only.multimodal_handler)
+    self.assertEqual(text_only.num_deepstack_layers, 0)
+
+    zeroed = _build(use_multimodal=False, is_multimodal_model=True, limit_per_prompt={"image": 0})
+    self.assertIsNone(zeroed.multimodal_handler)
+    self.assertEqual(zeroed.num_deepstack_layers, 0)
+
+    for kwargs in (
+        {"limit_per_prompt": {}},
+        {"limit_per_prompt": {"image": 1}},
+        {"limit_per_prompt": {"video": 0}},
+        {"limit_per_prompt": {"image": 0}, "enable_mm_embeds": True},
+        {"language_model_only": True},
+    ):
+      with self.subTest(kwargs=kwargs):
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+          _build(use_multimodal=False, is_multimodal_model=True, **kwargs)
+
+    enabled = _build(use_multimodal=True, is_multimodal_model=True, limit_per_prompt={"image": 2})
+    self.assertIs(enabled.multimodal_handler, fake_handler)
+    self.assertEqual(enabled.num_deepstack_layers, 3)
+
   def test_patch_kv_cache_manager_skips_when_native_hooks_exist(self):
     def original_spec(_self):
       return {}
@@ -566,7 +715,7 @@ class MaxTextForCausalLMScannedCheckpointTest(unittest.TestCase):
     if extra_overrides:
       maxtext_overrides.update(extra_overrides)
     vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(), is_multimodal_model=False),
         additional_config={"maxtext_config": maxtext_overrides},
         load_config=SimpleNamespace(load_format="auto"),
     )
@@ -750,6 +899,7 @@ class MaxTextForCausalLMScannedCheckpointTest(unittest.TestCase):
           parallel_config=SimpleNamespace(enable_expert_parallel=len(devices) > 1),
           model_config=SimpleNamespace(
               is_hybrid=False,
+              is_multimodal_model=False,
               hf_config=SimpleNamespace(num_key_value_heads=2, moe_intermediate_size=32),
           ),
           cache_config=SimpleNamespace(enable_prefix_caching=False, block_size=16, mamba_block_size=None),

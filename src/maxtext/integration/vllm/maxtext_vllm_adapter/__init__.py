@@ -24,6 +24,31 @@ from .multimodal import get_multimodal_handler
 
 
 logger = init_logger(__name__)
+_USE_MULTIMODAL_ENV = "MAXTEXT_USE_MULTIMODAL"
+_TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on", "t", "y"})
+_FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off", "f", "n"})
+
+
+def _resolve_use_multimodal(config) -> bool:
+  """Resolves whether multimodal registration is enabled and persists it for spawned workers.
+
+  Ray deployments that forward ``MAXTEXT_MODEL_NAME`` (for example via ``VLLM_RAY_EXTRA_ENV_VARS_TO_COPY``
+  or ``VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY``) must also forward ``MAXTEXT_USE_MULTIMODAL``; when the
+  variable is unset and ``config`` is ``None``, registration defaults to enabled.
+  """
+  if config is not None:
+    use_multimodal = bool(config.use_multimodal)
+    os.environ[_USE_MULTIMODAL_ENV] = "1" if use_multimodal else "0"
+    return use_multimodal
+  raw = os.environ.get(_USE_MULTIMODAL_ENV)
+  if raw is None:
+    return True
+  normalized = raw.strip().lower()
+  if normalized in _TRUE_ENV_VALUES:
+    return True
+  if normalized in _FALSE_ENV_VALUES:
+    return False
+  raise ValueError(f"Invalid {_USE_MULTIMODAL_ENV}={raw!r}; expected a boolean string (e.g. '1' or '0').")
 
 
 def register(config=None):
@@ -38,7 +63,8 @@ def register(config=None):
     model_name = config.model_name
     os.environ["MAXTEXT_MODEL_NAME"] = model_name
 
-  multimodal_handler = get_multimodal_handler(model_name)
+  use_multimodal = _resolve_use_multimodal(config)
+  multimodal_handler = get_multimodal_handler(model_name) if use_multimodal else None
   MaxTextForCausalLM.supports_multimodal = multimodal_handler is not None
   if multimodal_handler is not None:
     logger.info("Setting supports_multimodal = True for %s", model_name)
@@ -59,5 +85,7 @@ def register(config=None):
 
   if multimodal_handler is not None:
     multimodal_handler.register_processor(MaxTextForCausalLM)
+  elif "_processor_factory" in MaxTextForCausalLM.__dict__:
+    delattr(MaxTextForCausalLM, "_processor_factory")
 
   logger.info("Successfully registered MaxTextForCausalLM model.")

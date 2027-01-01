@@ -682,6 +682,7 @@ class Qwen3_5MTPTest(unittest.TestCase):
         model_config=types.SimpleNamespace(
             model="",
             trust_remote_code=True,
+            is_multimodal_model=False,
             hf_text_config=types.SimpleNamespace(full_attention_interval=4),
         ),
         load_config=types.SimpleNamespace(load_format="dummy"),
