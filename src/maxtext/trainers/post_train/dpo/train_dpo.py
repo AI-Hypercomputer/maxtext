@@ -202,6 +202,12 @@ def train(mt_config, goodput_recorder=None, test_only_training_hooks_class=None)
 
 def validate_config(config):
   """Validates the configuration parameters for DPO training."""
+  use_dp_sft = getattr(config, "use_dp_sft", False)
+  if isinstance(use_dp_sft, bool) and use_dp_sft:
+    raise ValueError(
+        "use_dp_sft=True is not supported in train_dpo.py; "
+        "differentially private SFT is only supported on the dedicated DP-SFT path."
+    )
   if config.gradient_accumulation_steps > 1 and not config.use_tunix_gradient_accumulation:
     raise ValueError(
         "train_dpo accumulates gradients across Tunix micro-batches and requires "
