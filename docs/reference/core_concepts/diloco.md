@@ -374,7 +374,61 @@ Reported scalars come from replica 0. In addition, a per-island loss is emitted 
 
 ______________________________________________________________________
 
-## 6. References
+## 6. Decoupled Threaded DiLoCo
+
+When `enable_threaded_diloco=true`, MaxText runs one host thread per learner driving its local accelerator slice while a dedicated outer syncer executes the outer optimizer on colocated CPU devices. Decoupled Threaded DiLoCo extends this architecture with quorum-based fault isolation, weighted/decoupled parameter merging, and Orbax outer-state checkpointing.
+
+### Quorum-Based Fault-Isolated Outer Sync
+
+- `diloco_min_ready_learners` (default `0`):
+  - **`0` (legacy mode)**: Every learner must submit each fragment; a failure in any learner aborts the shared transport and stops the run.
+  - **`> 0` (quorum mode)**: Enables `MinimumReadyPolicy` and per-learner fault isolation. An outer sync round proceeds as soon as at least `diloco_min_ready_learners` healthy learners submit their fragment. Failed learners are marked unavailable and skipped during broadcasts so healthy learners continue training as long as the quorum remains reachable.
+
+### Weighted and Decoupled Outer Parameter Merging
+
+- `diloco_weight_strategy` (default `"uniform"`): Controls how participating learners are weighted when merging fragments during an outer step:
+  - `"uniform"`: Equal weight across all participating learners in the quorum.
+  - `"tokens"`: Proportional to the tokens processed by each learner since the last sync.
+  - `"fragment_effective_tokens"`: Proportional to each learner's per-fragment effective token count across the fragment's sync window.
+- `diloco_use_decoupled_lerp` (default `false`): When `true`, merges learner fragments by separately interpolating parameter directions and L2 norms (`decoupled_lerp`), preserving parameter magnitude under heterogeneous learner updates.
+- `diloco_decoupled_lerp_eps` (default `1e-8`): Strictly positive lower L2-norm clamp used by `decoupled_lerp` for numerical stability.
+
+### Outer Synchronizer Checkpointing (Orbax)
+
+- `diloco_outer_checkpoint_dir` (default `""`): Optional directory for Orbax outer-state checkpoints (outer parameters, outer optimizer momentum trace, monotonic syncer policy state, and token counters). An empty string disables outer checkpointing.
+- `diloco_outer_checkpoint_period` (default `0`): Save an outer checkpoint every $N$ outer sync rounds when `diloco_outer_checkpoint_dir` is non-empty (setting `> 0` requires a non-empty `diloco_outer_checkpoint_dir`). On restart, the outer syncer restores from the latest saved step and continues monotonically without overwriting restored state with initial learner weights.
+
+### Configuration Summary
+
+| Config knob                      | Default     | Purpose                                                                            |
+| :------------------------------- | :---------- | :--------------------------------------------------------------------------------- |
+| `enable_threaded_diloco`         | `false`     | Enable threaded streaming DiLoCo with colocated CPU outer syncer                   |
+| `diloco_min_ready_learners`      | `0`         | Quorum size for fault-isolated outer sync (`0` = all learners, fail-all)           |
+| `diloco_weight_strategy`         | `"uniform"` | Merge weighting: `"uniform"`, `"tokens"`, or `"fragment_effective_tokens"`         |
+| `diloco_use_decoupled_lerp`      | `false`     | Enable decoupled direction/norm outer merging                                      |
+| `diloco_decoupled_lerp_eps`      | `1e-8`      | Strictly positive lower L2-norm clamp for `decoupled_lerp`                         |
+| `diloco_outer_checkpoint_dir`    | `""`        | Directory for Orbax outer synchronizer checkpoints (empty disables)                |
+| `diloco_outer_checkpoint_period` | `0`         | Outer checkpoint interval in outer sync rounds (requires non-empty checkpoint dir) |
+
+### CLI Usage Example
+
+Use [`src/maxtext/trainers/diloco/scripts/run_decoupled_threaded_diloco.sh`](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/trainers/diloco/scripts/run_decoupled_threaded_diloco.sh) to launch a Decoupled Threaded DiLoCo run with environment-variable overrides:
+
+```bash
+RUN_NAME="decoupled-diloco-01" \
+BASE_OUTPUT_DIRECTORY="gs://your-bucket/maxtext-logs" \
+OUTER_CKPT_DIR="gs://your-bucket/maxtext-logs/outer_ckpt" \
+STEPS=1000 \
+DILOCO_SYNC_PERIOD=36 \
+MIN_READY_LEARNERS=2 \
+WEIGHT_STRATEGY="fragment_effective_tokens" \
+USE_DECOUPLED_LERP=true \
+bash src/maxtext/trainers/diloco/scripts/run_decoupled_threaded_diloco.sh
+```
+
+______________________________________________________________________
+
+## 7. References
 
 1. **DiLoCo**: Douillard, A., Feng, Q., Rusu, A. A., et al. *DiLoCo: Distributed Low-Communication Training of Language Models*. [arXiv:2311.08105](https://arxiv.org/abs/2311.08105), 2023.
 2. **Streaming DiLoCo**: Douillard, A., Donchev, Y., Rush, K., et al. *Streaming DiLoCo with overlapping communication: Towards a Distributed Free Lunch*. [arXiv:2501.18512](https://arxiv.org/abs/2501.18512), 2025.
