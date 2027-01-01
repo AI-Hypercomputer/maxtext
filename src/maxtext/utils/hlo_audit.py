@@ -32,10 +32,13 @@ post-optimization text dumps (`after_optimizations.txt` or
    and unified/SparseCore (`async-start`/`async-update`/`async-done`) collectives.
 5. Cross-dump `diff` for HBM, collective, and exposed-collective deltas across
    PRs or configs.
+6. `diff --cross-scale`: per-site collective lowering-class diff between two
+   topologies (e.g. a 16-device tuning slice vs. a 256-device target slice).
 
 Usage:
   python3 -m maxtext.utils.hlo_audit inspect <dump_dir> [--hbm-limit-gib 94.74] [--json]
   python3 -m maxtext.utils.hlo_audit diff <dir_a> <dir_b> [--hbm-limit-gib 94.74] [--json]
+  python3 -m maxtext.utils.hlo_audit diff <ref_dir_or_hlo> <target_dir_or_hlo> --cross-scale [--json]
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import glob
+import gzip
 import json
 import os
 import re
@@ -140,6 +144,12 @@ _AFTER_OPT_RE = re.compile(
     rf"(?:[._](?:\d+\.)?after_optimizations" rf"|(?:\.\d+\.(?:[^.]+\.)?|[._])after_{_LHS_PASS_NAME}(?=$|\.)).*$"
 )
 _CUSTOM_CALL_TARGET_RE = re.compile(r'custom_call_target="([^"]+)"')
+_OP_NAME_RE = re.compile(r'op_name="([^"]+)"')
+_GTE_INDEX_RE = re.compile(r"\bindex=(\d+)")
+_DIMS_ATTR_RE = re.compile(r"\bdimensions=\{(\d+)")
+_ICI_RING_DIM_RE = re.compile(r"ICI_RING_DIM_[A-Z_]+")
+_SPARSECORE_RE = re.compile(r"sparse_?core|collective_offload_config", re.IGNORECASE)
+_BYTE_AMP_RATIO = 1.5
 
 # XLA bookkeeping / allocation custom-call targets that perform zero compute work
 # and must not mark an enclosing async collective as overlapped.
@@ -573,7 +583,8 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
   cur_comp: str | None = None
   inst_brace_depth = 0
 
-  with open(path, encoding="utf-8", errors="replace") as f:
+  opener = gzip.open if path.endswith(".gz") else open
+  with opener(path, "rt", encoding="utf-8", errors="replace") as f:
     for lineno, raw in enumerate(f, 1):
       if cur_comp is None:
         if in_header and not cur_sec and "is_scheduled=true" in raw:
@@ -713,6 +724,7 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
   coll_summary: dict[str, dict[str, int]] = {}
   suspicious_ops: list[dict[str, Any]] = []
   scheduling_events: list[dict[str, Any]] = []
+  sites: list[dict[str, Any]] = []  # One entry per collective, consumed by `--cross-scale`.
   while_count = 0
 
   def _resolve_first_source(metadata_texts: tuple[str, ...]) -> str:
@@ -734,7 +746,11 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
       computation: str,
       intervening_ops: int,
       intervening_compute_ops: int,
+      name: str,
   ) -> None:
+    sites.append(
+        {"op": op, "shape": shape_expr, "texts": metadata_texts, "name": name, "comp": computation, "thread": thread}
+    )
     sz = _sum_shape_bytes(shape_expr)
     rec = coll_summary.setdefault(op, {"count": 0, "bytes": 0})
     rec["count"] += count
@@ -803,6 +819,7 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
             computation=cname,
             intervening_ops=0,
             intervening_compute_ops=0,
+            name=inst.name,
         )
       elif op.endswith("-start") and op != "async-start" and op[:-6] in _COLLECTIVE_OPS:
         mt = _ASYNC_THREAD_RE.search(inst.rest)
@@ -829,6 +846,7 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
               computation=cname,
               intervening_ops=inter_ops,
               intervening_compute_ops=inter_compute,
+              name=inst.name,
           )
       elif op == "async-start":
         mc = _CALLS_RE.search(inst.rest)
@@ -863,6 +881,7 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
                 computation=cname,
                 intervening_ops=inter_ops,
                 intervening_compute_ops=inter_compute,
+                name=inst.name,
             )
       elif op == "copy":
         sz = _sum_shape_bytes(inst.shape_expr)
@@ -894,6 +913,7 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
           computation=cname,
           intervening_ops=inter_ops,
           intervening_compute_ops=inter_compute,
+          name=start_inst.name,
       )
     for thread, handoff_pos, start_inst, inner_list in open_async.values():
       inter_ops, inter_compute = _count_intervening(insts, handoff_pos, len(insts))
@@ -909,6 +929,7 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
             computation=cname,
             intervening_ops=inter_ops,
             intervening_compute_ops=inter_compute,
+            name=start_inst.name,
         )
 
   # Separate SPMD collectives from giant copies so copies never crowd out collectives.
@@ -932,6 +953,9 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
       "scheduling": _summarize_scheduling(is_scheduled, hlo_file, scheduling_events),
       "top_suspicious_ops": top_colls + top_copies,
       "while_loop_count": while_count,
+      "sites": sites,
+      "sections": sections,
+      "comps": comps,
   }
 
 
@@ -1412,6 +1436,218 @@ def format_diff_markdown(diff_obj: dict[str, Any]) -> str:
   return "\n".join(lines)
 
 
+def _group_size(text: str) -> int:
+  """Returns the device count of the first replica group of a collective."""
+  m = re.search(r"replica_groups=\[\d+,(\d+)\]", text)
+  if m:
+    return int(m.group(1))
+  m = re.search(r"replica_groups=\{\{([^}]*)\}", text)
+  if m:
+    return len(m.group(1).split(","))
+  m = re.search(r"replica_groups=mesh\[([^\]]*)\]\s*\{([^}]*)\}", text)
+  if m:
+    axis_sizes = dict(re.findall(r"'(\w+)'=(\d+)", m.group(1)))
+    size = 1
+    for axis in re.findall(r"'(\w+)'", m.group(2)):
+      size *= int(axis_sizes.get(axis, 1))
+    return size
+  return 1
+
+
+def _op_name(text: str) -> str:
+  """Returns `metadata={op_name=...}` with per-compile `.N` suffixes removed."""
+  m = _OP_NAME_RE.search(text)
+  return re.sub(r"\.\d+(?=/|$)", "", m.group(1)) if m else ""
+
+
+def extract_collective_sites(hlo_path: str) -> list[dict[str, Any]]:
+  """Returns one lowering-class record per collective tuple slot in an HLO dump (`.txt` or `.gz`)."""
+  hlo = _parse_hlo_module(hlo_path)
+  sections, comps = hlo["sections"], hlo["comps"]
+  gte_by_comp: dict[str, dict[tuple[str | None, int], _HloInstruction]] = {}
+  sites: list[dict[str, Any]] = []
+  for rec in hlo["sites"]:
+    if rec["comp"] not in gte_by_comp:
+      gtes: dict[tuple[str | None, int], _HloInstruction] = {}
+      for inst in comps.get(rec["comp"], ()):
+        idx_m = _GTE_INDEX_RE.search(inst.rest)
+        if inst.opcode == "get-tuple-element" and idx_m:
+          gtes.setdefault((_first_operand_name(inst.rest), int(idx_m.group(1))), inst)
+      gte_by_comp[rec["comp"]] = gtes
+
+    texts = rec["texts"]
+    joined = " ".join(texts)
+    ring_dims = len(set(_ICI_RING_DIM_RE.findall(joined)))
+    if ring_dims >= 2:
+      schedule = "ND"
+    elif ring_dims or "ici_strategy_config" in joined:
+      schedule = "1D"
+    else:
+      schedule = "DEFAULT"
+    # SparseCore offload shows up as the collective's execution thread (async computation
+    # `execution_thread="sparsecore"`) or as an offload hint in its backend config.
+    engine = "SPARSECORE" if rec["thread"] == "sparsecore" or _SPARSECORE_RE.search(joined) else "TENSORCORE"
+    base_name = next((n for n in map(_op_name, texts) if n), "")
+    base_src = next((s for s in (_resolve_source_location(t, sections) for t in texts) if s != "unknown"), "unknown")
+    dims_m = _DIMS_ATTR_RE.search(joined)
+    scatter_dim = int(dims_m.group(1)) if dims_m else 0
+    group = _group_size(joined)
+
+    slots = list(_SHAPE_RE.finditer(rec["shape"]))
+    for idx, m in enumerate(slots):
+      # Combined (tuple) collectives: take each slot's provenance from its get-tuple-element.
+      gte = gte_by_comp[rec["comp"]].get((rec["name"], idx)) if len(slots) > 1 else None
+      op_name = _op_name(gte.rest) if gte else ""
+      source = _resolve_source_location(gte.rest, sections) if gte else "unknown"
+      dims = [int(d) for d in m.group(2).split(",") if d]
+      if rec["op"] == "reduce-scatter" and scatter_dim < len(dims):
+        dims[scatter_dim] *= group  # Topology-invariant global shape.
+      has_global_shape = rec["op"] not in ("collective-permute", "all-to-all")
+      sites.append(
+          {
+              "op": rec["op"],
+              "engine": engine,
+              "schedule": schedule,
+              "bytes": _shape_nbytes(m.group(0)),
+              "op_name": op_name or (f"{base_name}#{idx}" if base_name and len(slots) > 1 else base_name),
+              "source": source if source != "unknown" else base_src,
+              "global_shape": f"{m.group(1)}{sorted(dims)}" if has_global_shape else "",
+          }
+      )
+  return sites
+
+
+def _primitive_rank(site: dict[str, Any]) -> int:
+  if site["op"] == "collective-permute":
+    return 0
+  return 1 if site["op"] == "all-reduce" and site["engine"] == "TENSORCORE" else 2
+
+
+def diff_cross_scale(ref_hlo: str, target_hlo: str, min_coverage: float = 0.5) -> dict[str, Any]:
+  """Aligns collective sites across two topologies and flags lowering-class regressions.
+
+  Sites are matched by `op_name`, then StackFrames `file:line`, then global tensor shape
+  (for metadata-stripped collectives).
+
+  Args:
+    ref_hlo: Reference (small-topology) HLO text dump path.
+    target_hlo: Target (large-topology) HLO text dump path.
+    min_coverage: Minimum fraction of reference sites that must align.
+
+  Returns:
+    Dict with `status` (LOWERING_REGRESSION, INSUFFICIENT_COVERAGE, or EQUIVALENT),
+    alignment coverage, per-topology summaries, and regressions.
+  """
+  ref, tgt = extract_collective_sites(ref_hlo), extract_collective_sites(target_hlo)
+  free = set(range(len(tgt)))
+  pending = list(range(len(ref)))
+  pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+  matched_by = {"op_name": 0, "source": 0, "global_shape": 0}
+  for key in matched_by:
+    index: dict[str, list[int]] = {}
+    for ti in sorted(free):
+      index.setdefault(tgt[ti][key], []).append(ti)
+    unmatched = []
+    for ri in pending:
+      r = ref[ri]
+      # Global tensor shapes are scale-invariant, so they must agree whenever both are known.
+      cands = []
+      if r[key] not in ("", "unknown"):
+        cands = [
+            ti
+            for ti in index.get(r[key], ())
+            if ti in free and (not r["global_shape"] or tgt[ti]["global_shape"] in ("", r["global_shape"]))
+        ]
+      if not cands:
+        unmatched.append(ri)
+        continue
+      best = min(cands, key=lambda ti, r=r: (tgt[ti]["op"] != r["op"], abs(tgt[ti]["bytes"] - r["bytes"])))
+      free.discard(best)
+      pairs.append((r, tgt[best]))
+      matched_by[key] += 1
+    pending = unmatched
+
+  regressions = []
+  for r, t in pairs:
+    reasons = []
+    if r["engine"] == "SPARSECORE" and t["engine"] == "TENSORCORE":
+      reasons.append("ENGINE_DOWNGRADE")
+    if r["schedule"] == "ND" and t["schedule"] == "1D":
+      reasons.append("SCHEDULE_DOWNGRADE")
+    if _primitive_rank(t) < _primitive_rank(r):
+      reasons.append("PRIMITIVE_DOWNGRADE")
+    if t["op"] != r["op"] and r["bytes"] > 0 and t["bytes"] > _BYTE_AMP_RATIO * r["bytes"]:
+      reasons.append(f"BYTE_AMPLIFICATION({t['bytes'] / r['bytes']:.1f}x)")
+    if reasons:
+      regressions.append(
+          {
+              "site": r["source"] if r["source"] != "unknown" else (r["op_name"] or r["global_shape"]),
+              "ref": f"{r['op']}@{r['engine']}/{r['schedule']}",
+              "target": f"{t['op']}@{t['engine']}/{t['schedule']}",
+              "reasons": reasons,
+          }
+      )
+
+  def _summary(sites: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "sparsecore": sum(s["engine"] == "SPARSECORE" for s in sites),
+        "tensorcore": sum(s["engine"] == "TENSORCORE" for s in sites),
+        "collective_permute": sum(s["op"] == "collective-permute" for s in sites),
+    }
+
+  ref_sum, tgt_sum = _summary(ref), _summary(tgt)
+  ref_cp = ref_sum["collective_permute"]
+  permute_surge = tgt_sum["collective_permute"] > max(2 * ref_cp, ref_cp + 4)
+  coverage = len(pairs) / len(ref) if ref else 1.0
+  if regressions or permute_surge:
+    status = "LOWERING_REGRESSION"
+  elif coverage < min_coverage:
+    status = "INSUFFICIENT_COVERAGE"
+  else:
+    status = "EQUIVALENT"
+  return {
+      "status": status,
+      "alignment_coverage": round(coverage, 4),
+      "matched_sites": len(pairs),
+      "ref_sites": len(ref),
+      "matched_by": matched_by,
+      "permute_surge": permute_surge,
+      "ref_summary": ref_sum,
+      "target_summary": tgt_sum,
+      "regressions": regressions,
+  }
+
+
+def format_cross_scale_markdown(res: dict[str, Any], label_a: str, label_b: str) -> str:
+  """Formats a `diff_cross_scale` result as readable Markdown."""
+  rs, ts = res["ref_summary"], res["target_summary"]
+  lines = [
+      f"## Cross-Scale Lowering Diff: {label_a} -> {label_b} [{res['status']}]",
+      (
+          f"- **Alignment coverage:** `{100 * res['alignment_coverage']:.1f}%` "
+          f"(`{res['matched_sites']}/{res['ref_sites']}` sites; matched by {res['matched_by']})"
+      ),
+      (
+          f"- **SC/TC collectives:** `{rs['sparsecore']}/{rs['tensorcore']}` -> "
+          f"`{ts['sparsecore']}/{ts['tensorcore']}` | **collective-permute:** "
+          f"`{rs['collective_permute']}` -> `{ts['collective_permute']}`"
+          + (" [PERMUTE_SURGE]" if res["permute_surge"] else "")
+      ),
+  ]
+  for reg in res["regressions"][:20]:
+    lines.append(f"- **{reg['site']}:** `{reg['ref']}` -> `{reg['target']}` [{', '.join(reg['reasons'])}]")
+  return "\n".join(lines)
+
+
+def _resolve_hlo_path(path: str, module_hint: str) -> str:
+  if os.path.isfile(path):
+    return path
+  hlo_p = _select_dump_files(path, module_hint)[2]
+  if not hlo_p:
+    raise FileNotFoundError(f"No after_optimizations or post-LHS HLO dump in {path}")
+  return hlo_p
+
+
 def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description="Deterministic Zero-TPU XLA HLO HBM & Collective Auditor.")
   sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1440,6 +1676,17 @@ def main(argv: list[str] | None = None) -> int:
       default=None,
       help="Usable per-device HBM cap in GiB for OOM check on candidate dump.",
   )
+  p_df.add_argument(
+      "--cross-scale",
+      action="store_true",
+      help="Compare per-site collective lowering classes across topologies (inputs may be dirs or HLO files).",
+  )
+  p_df.add_argument(
+      "--min-coverage",
+      type=float,
+      default=0.5,
+      help="Minimum fraction of reference collective sites that must align under --cross-scale.",
+  )
   p_df.add_argument("--json", action="store_true", help="Emit structured JSON output.")
 
   args = parser.parse_args(argv)
@@ -1451,6 +1698,15 @@ def main(argv: list[str] | None = None) -> int:
       label = args.label or os.path.basename(os.path.normpath(args.dump_dir))
       print(format_inspect_markdown(res, label))
     return 2 if res["oom"] else 0
+
+  if args.cross_scale:
+    cs = diff_cross_scale(
+        _resolve_hlo_path(args.dir_a, args.module_hint),
+        _resolve_hlo_path(args.dir_b, args.module_hint),
+        args.min_coverage,
+    )
+    print(json.dumps(cs, indent=2) if args.json else format_cross_scale_markdown(cs, args.label_a, args.label_b))
+    return 0 if cs["status"] == "EQUIVALENT" else 1
 
   ra = audit_dump(args.dir_a, args.module_hint, args.hbm_limit_gib)
   rb = audit_dump(args.dir_b, args.module_hint, args.hbm_limit_gib)

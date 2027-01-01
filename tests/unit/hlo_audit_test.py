@@ -15,6 +15,7 @@
 """Unit tests for the zero-dependency XLA HLO HBM, collective, and scheduling auditor."""
 
 from contextlib import redirect_stdout
+import gzip
 import io
 import json
 import os
@@ -1183,6 +1184,144 @@ ENTRY %main (p0: bf16[1,8], p1: bf16[150,1024,1024], p2: bf16[8]) -> bf16[150,10
       self.assertIn("600.0 MiB (300.0 MiB x2)", mfu_recs[0]["action"])
       md = hlo_audit.format_inspect_markdown(res, "interleaved_commented")
       self.assertIn("`collective-permute` 600.0 MiB (300.0 MiB x2)", md)
+
+
+_SC_ND = (
+    '{"device_type":"DEVICE_TYPE_SPARSECORE","ici_strategy_config":'
+    '{"r":["ICI_RING_DIM_X_MESH","ICI_RING_DIM_Y_MESH"]}}'
+)
+_SC_1D = '{"device_type":"DEVICE_TYPE_SPARSECORE","ici_strategy_config":{"ring_type":"UNIDIR"}}'
+
+
+def _hlo(body: str, header: str = "") -> str:
+  return f"HloModule jit_train_step, is_scheduled=true\n{header}\nENTRY %main (p: bf16[2048,2048]) -> () {{\n{body}}}\n"
+
+
+class CrossScaleDiffTest(unittest.TestCase):
+
+  def test_equivalent_via_stack_frame_and_global_shape_gzip(self):
+    """Renamed op_name aligns by StackFrames; metadata-free reduce-scatter aligns by global shape."""
+    header = (
+        'FileNames\n  1 "maxtext/layers/linears.py"\n'
+        "FileLocations\n  1 {file_name_id=1 function_name_id=1 line=523}\n"
+        "StackFrames\n  7 {file_location_id=1 parent_frame_id=0}\n"
+    )
+
+    def body(n: int, op_name: str) -> str:
+      mesh = f"replica_groups=mesh['fsdp'={n}] {{'fsdp'}}"
+      return (
+          "  %p = bf16[2048,2048]{1,0} parameter(0)\n"
+          f'  %ag = bf16[2048,2048]{{1,0}} all-gather(%p), {mesh}, metadata={{op_name="{op_name}" stack_frame_id=7}}, '
+          f"backend_config={_SC_ND}\n"
+          f"  ROOT %rs = bf16[{2048 // n},2048]{{1,0}} reduce-scatter(%p), dimensions={{0}}, {mesh}, "
+          f"backend_config={_SC_ND}\n"
+      )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      ref_p, tgt_p = os.path.join(tmpdir, "ref.hlo.gz"), os.path.join(tmpdir, "tgt.hlo.gz")
+      with gzip.open(ref_p, "wt") as f:
+        f.write(_hlo(body(16, "ag_16d"), header))
+      with gzip.open(tgt_p, "wt") as f:
+        f.write(_hlo(body(128, "ag_128d"), header))
+      res = hlo_audit.diff_cross_scale(ref_p, tgt_p)
+    self.assertEqual(res["status"], "EQUIVALENT")
+    self.assertEqual(res["matched_by"], {"op_name": 0, "source": 1, "global_shape": 1})
+
+  def test_regressions_permute_surge_and_combined_tuple_slots(self):
+    """Flags SC->TC, ND->1D, RS->AR byte amplification, and permute surge; unpacks tuple slots."""
+    ref = _hlo(
+        "  %p = bf16[2048,2048]{1,0} parameter(0)\n"
+        f'  %ag = bf16[2048,2048]{{1,0}} all-gather(%p), metadata={{op_name="qkv"}}, backend_config={_SC_ND}\n'
+        f"  %rs1 = bf16[128,2048]{{1,0}} reduce-scatter(%p), dimensions={{0}}, replica_groups=[1,16]<=[16], "
+        f'metadata={{op_name="up"}}, backend_config={_SC_ND}\n'
+        f"  %rs2 = bf16[128,2048]{{1,0}} reduce-scatter(%p), dimensions={{0}}, replica_groups=[1,16]<=[16], "
+        f'metadata={{op_name="down"}}, backend_config={_SC_1D}\n'
+        f'  %a = bf16[64]{{0}} all-gather(%p), metadata={{op_name="a"}}, backend_config={_SC_ND}\n'
+        f'  ROOT %b = bf16[32]{{0}} all-gather(%p), metadata={{op_name="b"}}, backend_config={_SC_ND}\n'
+    )
+    permutes = "".join(f"  %cp{i} = bf16[8,8]{{1,0}} collective-permute(%p)\n" for i in range(6))
+    tgt = _hlo(
+        "  %p = bf16[2048,2048]{1,0} parameter(0)\n"
+        '  %ag = bf16[2048,2048]{1,0} all-gather(%p), metadata={op_name="qkv"}\n'
+        f"  %rs1 = bf16[128,2048]{{1,0}} reduce-scatter(%p), dimensions={{0}}, replica_groups=[1,16]<=[16], "
+        f'metadata={{op_name="up"}}, backend_config={_SC_1D}\n'
+        f'  %ar2 = bf16[2048,2048]{{1,0}} all-reduce(%p), metadata={{op_name="down"}}, backend_config={_SC_ND}\n'
+        f"  %ab = (bf16[64]{{0}}, bf16[32]{{0}}) all-gather(%p, %p), backend_config={_SC_ND}\n"
+        '  %g0 = bf16[64]{0} get-tuple-element(%ab), index=0, metadata={op_name="a"}\n'
+        '  ROOT %g1 = bf16[32]{0} get-tuple-element(%ab), index=1, metadata={op_name="b"}\n' + permutes
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      res = hlo_audit.diff_cross_scale(_write_file(tmpdir, "r.txt", ref), _write_file(tmpdir, "t.txt", tgt))
+    self.assertEqual(res["status"], "LOWERING_REGRESSION")
+    self.assertTrue(res["permute_surge"])
+    self.assertEqual(res["matched_by"]["op_name"], 5)
+    reasons = {r["site"]: r["reasons"] for r in res["regressions"]}
+    self.assertEqual(
+        reasons,
+        {
+            "qkv": ["ENGINE_DOWNGRADE"],
+            "up": ["SCHEDULE_DOWNGRADE"],
+            "down": ["BYTE_AMPLIFICATION(16.0x)"],
+        },
+    )
+    self.assertEqual(res["ref_summary"], {"sparsecore": 5, "tensorcore": 0, "collective_permute": 0})
+    self.assertEqual(res["target_summary"], {"sparsecore": 4, "tensorcore": 7, "collective_permute": 6})
+
+  def test_sparsecore_execution_thread_and_permute_surge_alone(self):
+    """SparseCore comes from the async computation's thread; a permute surge alone is a regression."""
+    ag = 'all-gather(%p), dimensions={0}, metadata={op_name="qkv"}'
+    sc_ref = (
+        "HloModule jit_train_step, is_scheduled=true\n\n"
+        "%async_ag (p: bf16[2048,2048]) -> bf16[2048,2048] {\n"
+        "  %p = bf16[2048,2048]{1,0} parameter(0)\n"
+        f"  ROOT %ag = bf16[2048,2048]{{1,0}} {ag}\n"
+        '}, execution_thread="sparsecore"\n\n'
+        "ENTRY %main (p: bf16[2048,2048]) -> bf16[2048,2048] {\n"
+        "  %p = bf16[2048,2048]{1,0} parameter(0)\n"
+        "  %s = ((bf16[2048,2048]{1,0}), bf16[2048,2048]{1,0}) async-start(%p), calls=%async_ag\n"
+        "  ROOT %d = bf16[2048,2048]{1,0} async-done(%s)\n"
+        "}\n"
+    )
+
+    def tc(n_permutes: int) -> str:
+      permutes = "".join(f"  %cp{i} = bf16[8,8]{{1,0}} collective-permute(%p)\n" for i in range(n_permutes))
+      return _hlo("  %p = bf16[2048,2048]{1,0} parameter(0)\n" + permutes + f"  ROOT %ag = bf16[2048,2048]{{1,0}} {ag}\n")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      sc_p = _write_file(tmpdir, "sc.txt", sc_ref)
+      tc_p = _write_file(tmpdir, "tc.txt", tc(0))
+      engine = hlo_audit.diff_cross_scale(sc_p, _write_file(tmpdir, "tc4.txt", tc(4)))
+      below = hlo_audit.diff_cross_scale(tc_p, _write_file(tmpdir, "tc4b.txt", tc(4)))
+      surge = hlo_audit.diff_cross_scale(tc_p, _write_file(tmpdir, "tc5.txt", tc(5)))
+
+    self.assertEqual(engine["ref_summary"], {"sparsecore": 1, "tensorcore": 0, "collective_permute": 0})
+    self.assertEqual(engine["target_summary"], {"sparsecore": 0, "tensorcore": 5, "collective_permute": 4})
+    self.assertFalse(engine["permute_surge"])
+    self.assertEqual([r["reasons"] for r in engine["regressions"]], [["ENGINE_DOWNGRADE"]])
+    self.assertEqual(engine["status"], "LOWERING_REGRESSION")
+
+    self.assertFalse(below["permute_surge"])
+    self.assertEqual(below["status"], "EQUIVALENT")
+
+    self.assertTrue(surge["permute_surge"])
+    self.assertEqual(surge["regressions"], [])
+    self.assertEqual(surge["alignment_coverage"], 1.0)
+    self.assertEqual(surge["status"], "LOWERING_REGRESSION")
+
+  def test_cli_insufficient_coverage_exit_code(self):
+    """Unaligned sites return INSUFFICIENT_COVERAGE with exit code 1 from dump directories."""
+    with tempfile.TemporaryDirectory() as dir_a, tempfile.TemporaryDirectory() as dir_b:
+      for d, name, n in ((dir_a, "site_a", 512), (dir_b, "site_b", 256)):
+        _write_file(
+            d,
+            "module_0000.jit_train_step.after_optimizations.txt",
+            _hlo(f'  ROOT %ag = bf16[{n}]{{0}} all-gather(%p), metadata={{op_name="{name}"}}\n'),
+        )
+      buf = io.StringIO()
+      with redirect_stdout(buf):
+        rc = hlo_audit.main(["diff", dir_a, dir_b, "--cross-scale", "--json"])
+    self.assertEqual(rc, 1)
+    self.assertEqual(json.loads(buf.getvalue())["status"], "INSUFFICIENT_COVERAGE")
 
 
 if __name__ == "__main__":
