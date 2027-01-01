@@ -12,24 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the diffusers -> MaxText checkpoint conversion of Wan 2.1 (WAN2_1_HF_TO_MAXTEXT)."""
+"""Tests for diffusers -> MaxText checkpoint conversion of Wan 2.1."""
 
 import json
 import os
 import tempfile
+from typing import Any
 import unittest
 
 import pytest
 
-diffusers = pytest.importorskip("diffusers")  # maxtext.m3.models.wan needs diffusers (TPU pre-training requirements).
+pytest.importorskip("diffusers")  # maxtext.m3.models.wan needs diffusers (TPU pre-training requirements).
 
 # pylint: disable=wrong-import-position
 from absl.testing import absltest
 from absl.testing import parameterized
+import diffusers
 from flax import nnx
 from flax.traverse_util import flatten_dict, unflatten_dict
 import jax
+import jax.numpy as jnp
 import numpy as np
+from safetensors import numpy as safetensors_numpy
 import transformers
 
 from maxtext.checkpoint_conversion.to_maxtext_diffusers import (
@@ -37,7 +41,10 @@ from maxtext.checkpoint_conversion.to_maxtext_diffusers import (
     model_index_components,
     model_init_config,
 )
-from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING, WAN2_1_HF_TO_MAXTEXT
+from maxtext.checkpoint_conversion.utils.param_mapping import (
+    DIFFUSERS_PARAM_MAPPING,
+    WAN2_1_HF_TO_MAXTEXT,
+)
 from maxtext.checkpoint_conversion.utils.utils import validate_and_filter_param_map_keys
 from maxtext.m3.models.wan import AutoencoderKLWan, CLIPVisionModel, UMT5EncoderModel, WanModel
 from maxtext.m3.models.wan.autoencoder_kl_wan import AutoencoderKLWanCache
@@ -49,7 +56,7 @@ except ImportError:
 # pylint: enable=wrong-import-position
 
 # Tiny configs with the Wan 2.1 diffusers config keys (real model: 40 layers, 40 heads x 128, ...).
-_TRANSFORMER_CONFIG = {
+_TRANSFORMER_CONFIG: dict[str, Any] = {
     "added_kv_proj_dim": None,
     "attention_head_dim": 8,
     "cross_attn_norm": True,
@@ -66,8 +73,8 @@ _TRANSFORMER_CONFIG = {
     "rope_max_seq_len": 64,
     "text_dim": 16,
 }
-_I2V_CONFIG = dict(_TRANSFORMER_CONFIG, image_dim=8, added_kv_proj_dim=16)
-_VAE_CONFIG = {
+_I2V_CONFIG: dict[str, Any] = dict(_TRANSFORMER_CONFIG, image_dim=8, added_kv_proj_dim=16)
+_VAE_CONFIG: dict[str, Any] = {
     "attn_scales": [],
     "base_dim": 8,
     "dim_mult": [1, 2, 4, 4],
@@ -79,7 +86,7 @@ _VAE_CONFIG = {
     "latents_mean": [0.0] * 4,
     "latents_std": [1.0] * 4,
 }
-_VAE_RESIDUAL_CONFIG = {
+_VAE_RESIDUAL_CONFIG: dict[str, Any] = {
     "attn_scales": [],
     "base_dim": 8,
     "decoder_base_dim": 16,
@@ -98,7 +105,7 @@ _VAE_RESIDUAL_CONFIG = {
     "latents_std": [1.0] * 12,
 }
 # UMT5 text encoder (umt5-xxl: d_model 4096, 24 layers, 64 heads x 64, d_ff 10240).
-_TEXT_ENCODER_CONFIG = {
+_TEXT_ENCODER_CONFIG: dict[str, Any] = {
     "d_ff": 24,
     "d_kv": 4,
     "d_model": 16,
@@ -112,7 +119,7 @@ _TEXT_ENCODER_CONFIG = {
     "vocab_size": 64,
 }
 # CLIP vision encoder (ViT-H/14 in Wan 2.1 I2V: hidden_size 1280, 32 layers, 16 heads, image_size 224, patch_size 14).
-_IMAGE_ENCODER_CONFIG = {
+_IMAGE_ENCODER_CONFIG: dict[str, Any] = {
     "hidden_act": "gelu",
     "hidden_size": 16,
     "image_size": 28,
@@ -129,8 +136,10 @@ _IMAGE_ENCODER_CONFIG = {
 def _abstract_shapes(component, config, scan_layers):
   """`{flat maxtext key: shape}` of the NNX module for `component`, built abstractly (no weights)."""
   if component == "transformer":
-    extra = {"image_seq_len": 4} if config["image_dim"] else {}
-    model = nnx.eval_shape(lambda: WanModel(**config, rngs=nnx.Rngs(0), scan_layers=scan_layers, **extra))
+    image_seq_len = 4 if config["image_dim"] else None
+    model = nnx.eval_shape(
+        lambda: WanModel(**config, rngs=nnx.Rngs(0), scan_layers=scan_layers, image_seq_len=image_seq_len)
+    )
   elif component == "text_encoder":
     model = nnx.eval_shape(lambda: UMT5EncoderModel(**config, rngs=nnx.Rngs(0)))
   elif component == "image_encoder":
@@ -208,6 +217,22 @@ class Wan21ParamMappingTest(parameterized.TestCase):
     self.assertEqual(model_init_config(WanModel, hf_config), _TRANSFORMER_CONFIG)
     self.assertEqual(model_init_config(AutoencoderKLWan, dict(_VAE_CONFIG, _class_name="AutoencoderKLWan")), _VAE_CONFIG)
 
+  def test_missing_wan_transformer_does_not_fall_back_to_lingbot_expert(self):
+    with tempfile.TemporaryDirectory() as repo_dir:
+      expert_dir = os.path.join(repo_dir, "high_noise_model")
+      os.makedirs(expert_dir)
+      with open(os.path.join(expert_dir, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(_TRANSFORMER_CONFIG, f)
+      safetensors_numpy.save_file(
+          {"decoy": np.ones(1, dtype=np.float32)}, os.path.join(expert_dir, "diffusion_pytorch_model.safetensors")
+      )
+
+      with self.assertRaises(FileNotFoundError) as error:
+        convert_diffusers_component(
+            repo_dir, "transformer", WAN2_1_HF_TO_MAXTEXT, scan_layers=False, weights_dtype=np.float32
+        )
+      self.assertEqual(error.exception.filename, os.path.join(repo_dir, "transformer", "config.json"))
+
   def test_model_index_components(self):
     """The converter converts what model_index.json lists, so I2V-only `image_encoder` is skipped for T2V repos."""
     model_indexes = {  # Trimmed from the Hugging Face repos.
@@ -247,11 +272,16 @@ class Wan21ParamMappingTest(parameterized.TestCase):
         self.assertEqual(model_index_components(repo_dir) & set(WAN2_1_HF_TO_MAXTEXT.COMPONENTS), expected[name])
 
 
+def _hf_encoder(model_cls, config_cls, config: dict[str, Any]):
+  """Constructs the reference encoder with its matching Transformers config class."""
+  return model_cls(config_cls.from_dict(config)).eval()
+
+
 @unittest.skipIf(torch is None, "needs torch (Hugging Face reference UMT5EncoderModel)")
 class UMT5ConversionParityTest(unittest.TestCase):
   """Converts a tiny HF `UMT5EncoderModel` with the checkpoint converter and compares the NNX model with it."""
 
-  _HF_CONFIG = {
+  _HF_CONFIG: dict[str, Any] = {
       "vocab_size": 96,
       "d_model": 32,
       "d_kv": 8,
@@ -266,8 +296,9 @@ class UMT5ConversionParityTest(unittest.TestCase):
   }
 
   def test_converted_text_encoder_matches_hf(self):
+    self.assertIsNotNone(torch)
     torch.manual_seed(0)
-    hf_model = transformers.UMT5EncoderModel(transformers.UMT5Config.from_dict(self._HF_CONFIG)).eval()
+    hf_model = _hf_encoder(transformers.UMT5EncoderModel, transformers.UMT5Config, self._HF_CONFIG)
     with torch.no_grad():  # Norm scales init to ones: randomize them so the mapping of every param is checked.
       for name, param in hf_model.named_parameters():
         if "layer_norm" in name:
@@ -295,7 +326,8 @@ class UMT5ConversionParityTest(unittest.TestCase):
     input_ids = np.where(mask > 0, input_ids, 0)
     with torch.no_grad():
       expected = hf_model(torch.from_numpy(input_ids), torch.from_numpy(mask)).last_hidden_state.numpy()
-    np.testing.assert_allclose(np.asarray(jax.jit(model.__call__)(input_ids, mask)), expected, atol=1e-5, rtol=1e-5)
+    actual = jax.jit(model.__call__)(jnp.asarray(input_ids), jnp.asarray(mask))
+    np.testing.assert_allclose(np.asarray(actual), expected, atol=1e-5, rtol=1e-5)
 
 
 @unittest.skipIf(torch is None, "needs torch (Hugging Face reference CLIPVisionModelWithProjection)")
@@ -303,10 +335,11 @@ class CLIPConversionParityTest(unittest.TestCase):
   """Converts a tiny HF `CLIPVisionModelWithProjection` and compares the NNX `CLIPVisionModel` with it."""
 
   def test_converted_image_encoder_matches_hf(self):
+    self.assertIsNotNone(torch)
     torch.manual_seed(0)
-    hf_model = transformers.CLIPVisionModelWithProjection(
-        transformers.CLIPVisionConfig.from_dict(_IMAGE_ENCODER_CONFIG)
-    ).eval()
+    hf_model = _hf_encoder(
+        transformers.CLIPVisionModelWithProjection, transformers.CLIPVisionConfig, _IMAGE_ENCODER_CONFIG
+    )
     _randomize_torch_params(hf_model)
     with tempfile.TemporaryDirectory() as repo_dir:
       hf_model.save_pretrained(os.path.join(repo_dir, "image_encoder"))
@@ -323,7 +356,9 @@ class CLIPConversionParityTest(unittest.TestCase):
     )
     with torch.no_grad():
       hf_out = hf_model(torch.from_numpy(pixel_values), output_hidden_states=True)
-    out = model(pixel_values, output_hidden_states=True)
+    out = model(jnp.asarray(pixel_values), output_hidden_states=True)
+    self.assertIsNotNone(out.hidden_states)
+    self.assertIsNotNone(hf_out.hidden_states)
     np.testing.assert_allclose(np.asarray(out.last_hidden_state), hf_out.last_hidden_state.numpy(), atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(np.asarray(out.image_embeds), hf_out.image_embeds.numpy(), atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(np.asarray(out.hidden_states[-2]), hf_out.hidden_states[-2].numpy(), atol=1e-5, rtol=1e-5)
@@ -331,6 +366,8 @@ class CLIPConversionParityTest(unittest.TestCase):
 
 def _randomize_torch_params(model):
   """Norm scales init to ones and some biases to zeros: randomize them so the mapping of every param is checked."""
+  if torch is None:
+    raise RuntimeError("Randomizing reference parameters requires torch")
   with torch.no_grad():
     for name, param in model.named_parameters():
       if "norm" in name:
@@ -345,6 +382,21 @@ def _load_converted(model, state):
   params = nnx.state(model, nnx.Param)
   nnx.replace_by_pure_dict(params, unflatten_dict(flat))
   nnx.update(model, params)
+  return model
+
+
+@nnx.jit
+def _vae_outputs(model, video, reference_latents):
+  """Compare encoder and decoder independently without dispatching every 3D convolution eagerly."""
+  mean = model.encode(video, AutoencoderKLWanCache(model)).latent_dist.mode()
+  decoded = model.decode(reference_latents, AutoencoderKLWanCache(model)).sample
+  return mean, decoded
+
+
+def _diffusers_reference(model_cls, config: dict[str, Any]):
+  """Builds an eval-mode reference with nontrivial norms and biases."""
+  model = model_cls(**config).eval()
+  _randomize_torch_params(model)
   return model
 
 
@@ -364,10 +416,10 @@ class DiffusersConversionParityTest(unittest.TestCase):
   """
 
   def test_converted_transformer_matches_diffusers(self):
+    self.assertIsNotNone(torch)
     torch.manual_seed(0)
-    hf_config = dict(_TRANSFORMER_CONFIG, patch_size=tuple(_TRANSFORMER_CONFIG["patch_size"]))
-    hf_model = diffusers.WanTransformer3DModel(**hf_config).eval()
-    _randomize_torch_params(hf_model)
+    hf_config: dict[str, Any] = dict(_TRANSFORMER_CONFIG, patch_size=tuple(_TRANSFORMER_CONFIG["patch_size"]))
+    hf_model = _diffusers_reference(diffusers.WanTransformer3DModel, hf_config)
     state, model_config = _convert(hf_model, "transformer")
 
     axes = ("data", "fsdp", "context", "tensor")  # `mesh_axes` of wan2.1-t2v-14b.yml; constraints are no-ops on 1 device
@@ -379,7 +431,7 @@ class DiffusersConversionParityTest(unittest.TestCase):
     with jax.set_mesh(mesh), jax.default_matmul_precision("float32"):
       model = WanModel(**model_config, attention="dot_product", rngs=nnx.Rngs(0))  # model_config has scan_layers
       _load_converted(model, state)
-      actual = np.asarray(model(latents, timestep, text))
+      actual = np.asarray(model(jnp.asarray(latents), jnp.asarray(timestep), jnp.asarray(text)))
     with torch.no_grad():
       expected = hf_model(
           torch.from_numpy(latents), torch.from_numpy(timestep), torch.from_numpy(text), return_dict=False
@@ -387,10 +439,10 @@ class DiffusersConversionParityTest(unittest.TestCase):
     np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
 
   def test_converted_i2v_transformer_matches_diffusers(self):
+    self.assertIsNotNone(torch)
     torch.manual_seed(0)
-    hf_config = dict(_I2V_CONFIG, in_channels=12, patch_size=tuple(_I2V_CONFIG["patch_size"]))
-    hf_model = diffusers.WanTransformer3DModel(**hf_config).eval()
-    _randomize_torch_params(hf_model)
+    hf_config: dict[str, Any] = dict(_I2V_CONFIG, in_channels=12, patch_size=tuple(_I2V_CONFIG["patch_size"]))
+    hf_model = _diffusers_reference(diffusers.WanTransformer3DModel, hf_config)
     state, model_config = _convert(hf_model, "transformer")
 
     axes = ("data", "fsdp", "context", "tensor")
@@ -422,16 +474,24 @@ class DiffusersConversionParityTest(unittest.TestCase):
               rngs=nnx.Rngs(0),
           )
           _load_converted(model, state)
-          actual = np.asarray(model(latents, timestep, text, encoder_hidden_states_image=image_embeds))
+          actual = np.asarray(
+              model(
+                  jnp.asarray(latents),
+                  jnp.asarray(timestep),
+                  jnp.asarray(text),
+                  encoder_hidden_states_image=jnp.asarray(image_embeds),
+              )
+          )
         np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
 
   def test_converted_vae_matches_diffusers(self):
+    self.assertIsNotNone(torch)
     torch.manual_seed(0)
-    vae_config = dict(_VAE_CONFIG, num_res_blocks=1)
-    hf_model = diffusers.AutoencoderKLWan(**vae_config).eval()
-    _randomize_torch_params(hf_model)
+    vae_config: dict[str, Any] = dict(_VAE_CONFIG, num_res_blocks=1)
+    hf_model = _diffusers_reference(diffusers.AutoencoderKLWan, vae_config)
     state, model_config = _convert(hf_model, "vae")
-    model = _load_converted(AutoencoderKLWan(**model_config, rngs=nnx.Rngs(0)), state)
+    # All weights come from the checkpoint, so initializing random convolution kernels would be wasted work.
+    model = _load_converted(nnx.eval_shape(lambda: AutoencoderKLWan(**model_config, rngs=nnx.Rngs(0))), state)
 
     video = np.random.default_rng(0).uniform(-1.0, 1.0, (1, 3, 5, 16, 16)).astype(np.float32)  # (B, C, F, H, W)
     with torch.no_grad():
@@ -439,19 +499,20 @@ class DiffusersConversionParityTest(unittest.TestCase):
       expected_video = hf_model.decode(expected_mean).sample.numpy()
     expected_mean = expected_mean.numpy()
     with jax.default_matmul_precision("float32"):
-      mean = model.encode(video, AutoencoderKLWanCache(model)).latent_dist.mode()  # channels-last (B, F, H, W, z)
       # Decode the reference latents so the decoder is compared on identical inputs.
-      decoded = model.decode(np.transpose(expected_mean, (0, 2, 3, 4, 1)), AutoencoderKLWanCache(model)).sample
+      latents = jnp.transpose(jnp.asarray(expected_mean), (0, 2, 3, 4, 1))
+      mean, decoded = _vae_outputs(model, jnp.asarray(video), latents)
     np.testing.assert_allclose(np.transpose(np.asarray(mean), (0, 4, 1, 2, 3)), expected_mean, atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(np.transpose(np.asarray(decoded), (0, 4, 1, 2, 3)), expected_video, atol=1e-4, rtol=1e-4)
 
   def test_converted_residual_vae_matches_diffusers(self):
+    self.assertIsNotNone(torch)
     torch.manual_seed(0)
-    vae_config = dict(_VAE_RESIDUAL_CONFIG, num_res_blocks=1)
-    hf_model = diffusers.AutoencoderKLWan(**vae_config).eval()
-    _randomize_torch_params(hf_model)
+    vae_config: dict[str, Any] = dict(_VAE_RESIDUAL_CONFIG, num_res_blocks=1)
+    hf_model = _diffusers_reference(diffusers.AutoencoderKLWan, vae_config)
     state, model_config = _convert(hf_model, "vae")
-    model = _load_converted(AutoencoderKLWan(**model_config, rngs=nnx.Rngs(0)), state)
+    # All weights come from the checkpoint, so initializing random convolution kernels would be wasted work.
+    model = _load_converted(nnx.eval_shape(lambda: AutoencoderKLWan(**model_config, rngs=nnx.Rngs(0))), state)
 
     video = np.random.default_rng(0).uniform(-1.0, 1.0, (1, 3, 5, 32, 32)).astype(np.float32)  # (B, C, F, H, W)
     with torch.no_grad():
@@ -459,8 +520,8 @@ class DiffusersConversionParityTest(unittest.TestCase):
       expected_video = hf_model.decode(expected_mean).sample.numpy()
     expected_mean = expected_mean.numpy()
     with jax.default_matmul_precision("float32"):
-      mean = model.encode(video, AutoencoderKLWanCache(model)).latent_dist.mode()  # channels-last (B, F, H, W, z)
-      decoded = model.decode(np.transpose(expected_mean, (0, 2, 3, 4, 1)), AutoencoderKLWanCache(model)).sample
+      latents = jnp.transpose(jnp.asarray(expected_mean), (0, 2, 3, 4, 1))
+      mean, decoded = _vae_outputs(model, jnp.asarray(video), latents)
     np.testing.assert_allclose(np.transpose(np.asarray(mean), (0, 4, 1, 2, 3)), expected_mean, atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(np.transpose(np.asarray(decoded), (0, 4, 1, 2, 3)), expected_video, atol=1e-4, rtol=1e-4)
 

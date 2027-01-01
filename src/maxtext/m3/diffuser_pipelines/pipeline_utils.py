@@ -391,6 +391,31 @@ class DiffusionPipeline:
   # Pipeline attributes holding the transformer(s) that `_load_and_init` returns after the pipeline object.
   _transformer_keys = ["transformer"]
 
+  supports_aot_warmup: bool = True
+
+  @abstractmethod
+  def __call__(self, *args, **kwargs):
+    """Generate a batch using the concrete pipeline's conditioning inputs."""
+    raise NotImplementedError
+
+  def run_from_config(self, config, scheduler_config, prompt, negative_prompt, *, num_inference_steps: int):
+    """Generate export-ready videos (optionally with a timing trace) from the CLI config sections."""
+    return self(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        height=config.height,
+        width=config.width,
+        num_frames=config.num_frames,
+        num_inference_steps=num_inference_steps,
+        guidance_scale=scheduler_config.guidance_scale,
+        use_cfg_cache=config.use_cfg_cache,
+        use_magcache=config.use_magcache,
+        magcache_thresh=config.magcache_thresh,
+        magcache_K=config.magcache_K,
+        retention_ratio=config.retention_ratio,
+        use_kv_cache=config.use_kv_cache,
+    )
+
   @staticmethod
   def numpy_to_pil(images):
     """

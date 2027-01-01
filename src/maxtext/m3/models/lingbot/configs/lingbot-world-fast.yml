@@ -19,6 +19,10 @@ defaults:
   - ../../wan/configs/wan
   - _self_
 
+# The published Fast repo contains only the transformer. For conversion, stage its config and shards at the root
+# of a local directory, with compatible Wan VAE and UMT5 weights (config.json and safetensors) under vae/ and
+# text_encoder/. Set pipeline.pretrained_model_name_or_path to that directory. For sampling, set
+# text_encoder.tokenizer_path to the matching UMT5 tokenizer or place it under tokenizer/ in the Orbax directory.
 pipeline:
   pretrained_model_name_or_path: "robbyant/lingbot-world-fast"
   model_name: "lingbot-world-fast"

@@ -448,8 +448,12 @@ class ParamMappingLingBotSmokeTest(absltest.TestCase):
     map_2 = param_mapping.LINGBOT_HF_TO_MAXTEXT.param_mapping("transformer", {"num_layers": 2}, scan_layers=False)
     self.assertLen(map_2, 21 + 35 * 2)
     map_40 = param_mapping.LINGBOT_HF_TO_MAXTEXT.param_mapping("transformer", {"num_layers": 40}, scan_layers=True)
-    expanded_40 = sum(len(v) if isinstance(v, list) else 1 for v in map_40.values())
-    self.assertEqual(expanded_40, 1421)
+    names = [name for value in map_40.values() for name in (value if isinstance(value, list) else [value])]
+    self.assertLen(names, 1421)
+    self.assertLen(set(names), 1421)
+    full_model = nnx.eval_shape(lambda: transformer_lingbot.LingBotModel(rngs=nnx.Rngs(0), scan_layers=True))
+    full_params = flatten_dict(nnx.state(full_model, nnx.Param).to_pure_dict())
+    self.assertEqual(set(map_40), {"-".join(map(str, path)) for path in full_params})
 
     # `vae` and `text_encoder` delegate directly to `WAN2_1_HF_TO_MAXTEXT`.
     vae_cfg = {"dim_mult": [1, 2, 4, 4], "num_res_blocks": 2}
@@ -462,23 +466,50 @@ class ParamMappingLingBotSmokeTest(absltest.TestCase):
         param_mapping.LINGBOT_HF_TO_MAXTEXT.param_mapping("text_encoder", te_cfg),
         param_mapping.WAN2_1_HF_TO_MAXTEXT.param_mapping("text_encoder", te_cfg),
     )
-    self.assertEqual(
-        param_mapping.LINGBOT_HF_TO_MAXTEXT.param_dtype("transformer", "blocks-modulation", "bfloat16"),
-        np.dtype(np.float32),
-    )
-    self.assertEqual(
-        param_mapping.LINGBOT_HF_TO_MAXTEXT.param_dtype("transformer", "blocks-self_attn-q-kernel", "bfloat16"),
-        np.dtype(jnp.bfloat16),
-    )
     self.assertIsNone(param_mapping.LINGBOT_HF_TO_MAXTEXT.param_dtype("vae", "encoder-conv_in-conv-kernel", "bfloat16"))
 
-    # Verify mapped keys match `LingBotModel`'s actual NNX parameter paths for both `scan_layers` modes.
-    for scan_layers in (False, True):
-      with self.subTest(scan_layers=scan_layers):
+  def test_mixed_precision_parameter_storage(self):
+    dtype_fn = param_mapping.LINGBOT_HF_TO_MAXTEXT.param_dtype
+    for bf16_key in (
+        "patch_embedding-kernel",
+        "patch_embedding_wancamctrl-kernel",
+        "c2ws_hidden_states_layer1-kernel",
+        "blocks-self_attn-q-kernel",
+        "blocks-cross_attn-k-kernel",
+        "blocks-ffn-act_fn-proj-kernel",
+        "blocks-ffn-proj_out-kernel",
+        "condition_embedder-text_embedder-linear_1-kernel",
+        "blocks-cam_scale_layer-kernel",
+    ):
+      self.assertEqual(dtype_fn("transformer", bf16_key, "bfloat16"), np.dtype(jnp.bfloat16), bf16_key)
+
+    for fp32_key in (
+        "condition_embedder-time_embedder-linear_1-kernel",
+        "condition_embedder-time_embedder-linear_2-bias",
+        "condition_embedder-time_proj-kernel",
+        "blocks-self_attn-norm_q-scale",
+        "blocks-norm3-layer_norm-scale",
+        "blocks-norm3-layer_norm-bias",
+        "blocks-modulation",
+        "head-modulation",
+        "head-head-kernel",
+        "head-head-bias",
+    ):
+      self.assertEqual(dtype_fn("transformer", fp32_key, "bfloat16"), np.dtype(np.float32), fp32_key)
+
+  def test_invalid_patch_kernel_rank(self):
+    hooks = param_mapping.LINGBOT_HF_TO_MAXTEXT.hook_fns("transformer", {"num_layers": 2})
+    for shape in ((4,), (4, 4)):
+      with self.subTest(shape=shape), self.assertRaisesRegex(ValueError, "at least 3D"):
+        hooks["patch_embedding-kernel"](np.zeros(shape, np.float32), (4, 4))
+
+  def test_mapping_matches_model(self):
+    for scan_layers, control in ((False, "cam"), (True, "cam"), (True, "act")):
+      with self.subTest(scan_layers=scan_layers, control=control):
         abstract_model = nnx.eval_shape(
-            lambda sl=scan_layers: transformer_lingbot.LingBotModel(
+            lambda sl=scan_layers, mode=control: transformer_lingbot.LingBotModel(
                 model_type="i2v",
-                control_type="cam",
+                control_type=mode,
                 patch_size=(1, 2, 2),
                 text_len=8,
                 in_dim=36,
@@ -494,13 +525,22 @@ class ParamMappingLingBotSmokeTest(absltest.TestCase):
                 rngs=nnx.Rngs(0),
             )
         )
-        nnx_keys = {
-            "-".join(map(str, path)) for path in flatten_dict(nnx.state(abstract_model, nnx.Param).to_pure_dict())
-        }
-        mapped_keys = set(
-            param_mapping.LINGBOT_HF_TO_MAXTEXT.param_mapping("transformer", {"num_layers": 2}, scan_layers=scan_layers)
-        )
-        self.assertEqual(mapped_keys, nnx_keys)
+        params = flatten_dict(nnx.state(abstract_model, nnx.Param).to_pure_dict())
+        shapes = {"-".join(map(str, path)): value.shape for path, value in params.items()}
+        mapping_cls = param_mapping.LINGBOT_HF_TO_MAXTEXT
+        config = {"num_layers": 2}
+        mapping = mapping_cls.param_mapping("transformer", config, scan_layers)
+        self.assertEqual(set(mapping), set(shapes))
+        self.assertEqual(mapping, mapping_cls.param_mapping("transformer_2", config, scan_layers))
+        hooks = mapping_cls.hook_fns("transformer", config, scan_layers)
+        for key, hook in hooks.items():
+          shape = shapes[key]
+          if isinstance(mapping[key], list):
+            self.assertLen(mapping[key], shape[0])
+            shape = shape[1:]
+          # Linear and convolution weights use (out, in, *spatial) in the source.
+          source = np.zeros((shape[-1], shape[-2], *shape[:-2]), dtype=np.float32)
+          self.assertEqual(hook(source, shape).shape, shape, key)
 
 
 class _StubTokenizer:
@@ -518,6 +558,7 @@ class PipelineLingBotSmokeTest(absltest.TestCase):
   """Smoke tests for `FlowMatchLingBotScheduler`, `LingBotPipeline`, and DiffusionPipeline lifecycle hooks."""
 
   _mini_pipeline: lingbot_pipeline.LingBotPipeline
+  _low_noise_expert: transformer_lingbot.LingBotModel
 
   @classmethod
   def setUpClass(cls):
@@ -539,8 +580,8 @@ class PipelineLingBotSmokeTest(absltest.TestCase):
     vae_mesh = jax.sharding.Mesh(dev.reshape((1, 1)), utils_wan.VAE_MESH_AXES)
 
     with jax.set_mesh(mesh):
-      dit = nnx.jit(
-          lambda: transformer_lingbot.LingBotModel(
+      init_dit = nnx.jit(
+          lambda key: transformer_lingbot.LingBotModel(
               model_type="i2v",
               control_type="cam",
               patch_size=(1, 2, 2),
@@ -558,9 +599,11 @@ class PipelineLingBotSmokeTest(absltest.TestCase):
               dtype=jnp.float32,
               weights_dtype=jnp.float32,
               precision=jax.lax.Precision.HIGHEST,
-              rngs=nnx.Rngs(0),
+              rngs=nnx.Rngs(key),
           )
-      )()
+      )
+      dit = init_dit(jax.random.key(0))
+      cls._low_noise_expert = init_dit(jax.random.key(3))
       t5 = nnx.jit(
           lambda: text_encoder_wan.UMT5EncoderModel(
               vocab_size=32,
@@ -611,6 +654,13 @@ class PipelineLingBotSmokeTest(absltest.TestCase):
     sched.set_timesteps(num_train_timesteps=1000, shift=10.0, timesteps_index=(0, 179, 358, 679))
     np.testing.assert_array_equal(np.asarray(sched.timesteps), np.array([999, 978, 947, 825], dtype=np.int64))
     self.assertEqual([sched.index_for_timestep(t) for t in [999, 978, 947, 825]], [1, 177, 355, 679])
+    # With duplicate integer timesteps, sigma lookup uses the first match but noise injection uses the second.
+    np.testing.assert_allclose(
+        [sched.sigma_for_timestep(t) for t in sched.timesteps],
+        [0.99989992, 0.97897100, 0.94790888, 0.82585257],
+        atol=1e-7,
+    )
+    self.assertAlmostEqual(float(sched.all_sigmas[sched.index_for_timestep(825)]), 0.82519257, places=6)
 
     pipe = self._mini_pipeline
     img = np.full((16, 16, 3), 127, dtype=np.uint8)
@@ -618,26 +668,57 @@ class PipelineLingBotSmokeTest(absltest.TestCase):
     poses[:, 2, 3] = np.linspace(0.0, 0.5, 5, dtype=np.float32)
     intrinsics = np.array([[20.0, 20.0, 8.0, 8.0]], dtype=np.float32)
 
-    video = np.asarray(
-        pipe(
-            prompt="camera moves forward",
-            image=img,
-            poses=poses,
-            intrinsics=intrinsics,
-            num_frames=5,
-            height=16,
-            width=16,
-            chunk_size=1,
-            timesteps_index=(0, 679),
-            max_sequence_length=8,
-            seed=3,
-            output_type="np",
-        )
-    )
+    kwargs = {
+        "prompt": "camera moves forward",
+        "image": img,
+        "poses": poses,
+        "intrinsics": intrinsics,
+        "num_frames": 5,
+        "height": 16,
+        "width": 16,
+        "chunk_size": 1,
+        "timesteps_index": (0, 679),
+        "max_sequence_length": 8,
+        "seed": 3,
+        "output_type": "np",
+    }
+    video = pipe(**kwargs)
     self.assertEqual(video.shape, (1, 5, 16, 16, 3))
     self.assertTrue(np.all(np.isfinite(video)))
-    # Outputs are clipped to [-1, 1]; guard against degenerate constant rollouts instead.
+    self.assertGreaterEqual(float(video.min()), -1.0)
+    self.assertLessEqual(float(video.max()), 1.0)
     self.assertGreater(float(np.std(video)), 0.0)
+    np.testing.assert_array_equal(video, pipe(**kwargs))
+
+  def test_dual_expert_boundary_routing(self):
+    pipe = self._mini_pipeline
+    # One chunk at t=947 and 825: equality belongs to the high-noise expert.
+    kwargs = {
+        "prompt": "camera moves forward",
+        "image": np.full((16, 16, 3), 127, dtype=np.uint8),
+        "poses": np.repeat(np.eye(4, dtype=np.float32)[None], 5, axis=0),
+        "intrinsics": np.array([[20.0, 20.0, 8.0, 8.0]], dtype=np.float32),
+        "num_frames": 5,
+        "height": 16,
+        "width": 16,
+        "chunk_size": 2,
+        "shift": 10.0,
+        "timesteps_index": (358, 679),
+        "max_sequence_length": 8,
+        "seed": 17,
+        "output_type": "latent",
+    }
+    high_only = pipe(**kwargs)
+    with mock.patch.object(pipe, "transformer", self._low_noise_expert):
+      low_only = pipe(**kwargs)
+    with mock.patch.object(pipe, "transformer_2", self._low_noise_expert):
+      mixed = pipe(**kwargs, boundary_timestep=947.0)
+      np.testing.assert_array_equal(mixed, pipe(**kwargs, boundary_timestep=0.947))
+      np.testing.assert_array_equal(high_only, pipe(**kwargs, boundary_timestep=800.0))
+      np.testing.assert_array_equal(high_only, pipe(**kwargs, boundary_timestep=0.8))
+      np.testing.assert_array_equal(low_only, pipe(**kwargs, boundary_timestep=1000.0))
+    self.assertGreater(float(np.max(np.abs(mixed - low_only))), 1e-3)
+    self.assertGreater(float(np.max(np.abs(mixed - high_only))), 1e-3)
 
   def test_from_checkpoint_vae_only_and_window_override_sentinels(self):
     pipe_src = self._mini_pipeline
@@ -934,6 +1015,20 @@ class PipelineLingBotSmokeTest(absltest.TestCase):
       np.testing.assert_array_equal(p_out, poses)
       np.testing.assert_array_equal(i_out, intr)
       np.testing.assert_array_equal(a_out, actions)
+
+      fake_pipe.config.pipeline = types.SimpleNamespace(
+          poses_path=os.path.join(tmp, "poses.npy"),
+          intrinsics_path=os.path.join(tmp, "intrinsics.npy"),
+          wasd_action_path=os.path.join(tmp, "action.npy"),
+      )
+      direct = resolve(fake_pipe, poses=None, intrinsics=None, wasd_action=None, action_path=None)
+      self.assertFalse(direct[3])
+      for actual, expected in zip(direct[:3], (poses, intr, actions)):
+        np.testing.assert_array_equal(actual, expected)
+      for field in ("poses_path", "intrinsics_path", "wasd_action_path", "action_path"):
+        with self.subTest(field=field), self.assertRaises(FileNotFoundError):
+          fake_pipe.config.pipeline = types.SimpleNamespace(**{field: os.path.join(tmp, "missing")})
+          resolve(fake_pipe, poses=None, intrinsics=None, wasd_action=None, action_path=None)
     # pylint: enable=protected-access
 
   def test_load_tokenizer_explicit_path_fails_fast_and_fallbacks_skip_uris(self):
