@@ -14,15 +14,22 @@
 
 """Tests for kernels"""
 
+import json
+import os
+import sys
+import tempfile
 import unittest
-from types import SimpleNamespace
+from types import SimpleNamespace  # pylint: disable=no-name-in-module
+from unittest import mock
 from unittest.mock import MagicMock
 import numpy as np
+from safetensors.numpy import save_file as numpy_save_file
 from maxtext.utils.max_utils import permute_to_match_maxtext_rope, unpermute_from_match_maxtext_rope
 from maxtext.checkpoint_conversion import to_huggingface as to_hf
 from maxtext.checkpoint_conversion.to_huggingface import (
     _apply_yarn_rope_config,
     _get_lora_delta,
+    _transform_and_save_weights,
     _transform_weights_to_adapter,
     _transform_weights_to_full_model,
     _validate_or_update_architecture,
@@ -31,13 +38,16 @@ from maxtext.checkpoint_conversion.to_maxtext import (
     convert_hf_lora_key_to_maxtext,
     _process_and_stack_weights,
 )
+from maxtext.checkpoint_conversion.utils import hf_model_configs
 from maxtext.checkpoint_conversion.utils.hf_shape import (
     GEMMA4_HF_WEIGHTS_TO_SHAPE,
     _get_gemma4_layer_attention_dims,
 )
+from maxtext.checkpoint_conversion.utils import utils as conv_utils
 from maxtext.checkpoint_conversion.utils.utils import (
     _recursive_update,
     load_orbax_checkpoint,
+    load_passthrough_hf_weights_by_prefix,
 )
 
 
@@ -644,6 +654,280 @@ class Gemma3And4CheckpointConversionTest(unittest.TestCase):
     self.assertEqual(q, 16 * 512)
     self.assertEqual(kv, 2 * 512)
     self.assertEqual(norm, 512)
+
+  def test_gemma4_12b_validate_or_update_architecture_no_override(self):
+    from maxtext.configs import pyconfig  # pylint: disable=import-outside-toplevel
+    from tests.utils.test_helpers import get_test_config_path  # pylint: disable=import-outside-toplevel
+
+    real_cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        model_name="gemma4-12b",
+        run_name="test",
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+    )
+    hf_cfg = hf_model_configs.HF_MODEL_CONFIGS["gemma4-12b"]
+    with self.subTest(name="text_config_is_attribute_object"):
+      self.assertEqual(hf_cfg.text_config.hidden_size, real_cfg.base_emb_dim)
+      self.assertEqual(hf_cfg.text_config.num_hidden_layers, real_cfg.base_num_decoder_layers)
+    with self.subTest(name="registry_config"):
+      _validate_or_update_architecture(hf_cfg, real_cfg, override=False)
+
+  def test_gemma4_12b_validate_or_update_architecture_rejects_mismatch(self):
+    # pylint: disable=import-outside-toplevel
+    from maxtext.configs import pyconfig
+    from tests.utils.test_helpers import get_test_config_path
+
+    real_cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        model_name="gemma4-12b",
+        run_name="test",
+        enable_checkpointing=False,
+        base_num_decoder_layers=4,
+        skip_jax_distributed_system=True,
+        override_model_config=True,
+    )
+    hf_cfg = hf_model_configs.HF_MODEL_CONFIGS["gemma4-12b"]
+    with self.assertRaisesRegex(ValueError, "num_hidden_layers"):
+      _validate_or_update_architecture(hf_cfg, real_cfg, override=False)
+
+  def test_gemma4_12b_encoder_free_passthrough(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      kept = {
+          "model.vision_embedder.patch_dense.weight": np.arange(12, dtype=np.float32).reshape(3, 4),
+          "model.embed_vision.embedding_projection.weight": np.ones((4, 4), dtype=np.float32),
+          "model.embed_audio.embedding_projection.weight": np.full((4, 2), 2.5, dtype=np.float32),
+      }
+      ignored = {"model.language_model.layers.0.mlp.gate_proj.weight": np.zeros((4, 4), dtype=np.float32)}
+      numpy_save_file({**kept, **ignored}, os.path.join(tmpdir, "model.safetensors"))
+      # pylint: disable=protected-access
+      loaded = load_passthrough_hf_weights_by_prefix(tmpdir, to_hf._ENCODER_FREE_PASSTHROUGH_PREFIXES)
+      self.assertEqual(set(loaded), set(kept))
+      np.testing.assert_array_equal(
+          loaded["model.vision_embedder.patch_dense.weight"], kept["model.vision_embedder.patch_dense.weight"]
+      )
+      np.testing.assert_array_equal(
+          loaded["model.embed_vision.embedding_projection.weight"],
+          kept["model.embed_vision.embedding_projection.weight"],
+      )
+      np.testing.assert_array_equal(
+          loaded["model.embed_audio.embedding_projection.weight"],
+          kept["model.embed_audio.embedding_projection.weight"],
+      )
+
+  def test_passthrough_skips_gcs_source(self):
+    # pylint: disable=protected-access
+    with mock.patch.object(conv_utils.max_logging, "warning") as mock_warn:
+      loaded = load_passthrough_hf_weights_by_prefix("gs://bucket/model", to_hf._ENCODER_FREE_PASSTHROUGH_PREFIXES)
+    self.assertEqual(loaded, {})
+    mock_warn.assert_called_once()
+
+  def test_passthrough_hub_downloads_only_matching_shards(self):
+    """Hub repo passthrough uses model.safetensors.index.json to download only needed shards."""
+    # pylint: disable=protected-access
+    with tempfile.TemporaryDirectory() as tmpdir:
+      shard_needed = os.path.join(tmpdir, "model-00001-of-00002.safetensors")
+      shard_unused = os.path.join(tmpdir, "model-00002-of-00002.safetensors")
+      index_file = os.path.join(tmpdir, "model.safetensors.index.json")
+      kept_arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+      numpy_save_file({"model.vision_embedder.patch_dense.weight": kept_arr}, shard_needed)
+      numpy_save_file({"model.language_model.layers.0.mlp.gate_proj.weight": np.zeros((2, 2), np.float32)}, shard_unused)
+      with open(index_file, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "weight_map": {
+                    "model.vision_embedder.patch_dense.weight": "model-00001-of-00002.safetensors",
+                    "model.language_model.layers.0.mlp.gate_proj.weight": "model-00002-of-00002.safetensors",
+                }
+            },
+            f,
+        )
+
+      downloaded = []
+
+      def _fake_download(repo_id, filename, token=None):
+        del repo_id, token
+        downloaded.append(filename)
+        return os.path.join(tmpdir, filename)
+
+      with mock.patch.object(conv_utils, "hf_hub_download", side_effect=_fake_download):
+        loaded = load_passthrough_hf_weights_by_prefix("org/fake-repo", to_hf._ENCODER_FREE_PASSTHROUGH_PREFIXES)
+      self.assertEqual(downloaded, ["model.safetensors.index.json", "model-00001-of-00002.safetensors"])
+      self.assertEqual(set(loaded), {"model.vision_embedder.patch_dense.weight"})
+      np.testing.assert_array_equal(loaded["model.vision_embedder.patch_dense.weight"], kept_arr)
+
+  def test_passthrough_local_skips_existing_keys(self):
+    """Local passthrough omits keys already present in `existing_keys`."""
+    # pylint: disable=protected-access
+    with tempfile.TemporaryDirectory() as tmpdir:
+      existing_key = "model.vision_embedder.patch_dense.weight"
+      fresh_key = "model.embed_vision.embedding_projection.weight"
+      fresh_arr = np.arange(8, dtype=np.float32).reshape(2, 4)
+      numpy_save_file(
+          {existing_key: np.ones((2, 2), dtype=np.float32), fresh_key: fresh_arr},
+          os.path.join(tmpdir, "model.safetensors"),
+      )
+      loaded = load_passthrough_hf_weights_by_prefix(
+          tmpdir,
+          to_hf._ENCODER_FREE_PASSTHROUGH_PREFIXES,
+          existing_keys={existing_key},
+      )
+      with self.subTest(name="only_fresh_key_loaded"):
+        self.assertEqual(set(loaded), {fresh_key})
+      with self.subTest(name="values_match"):
+        np.testing.assert_array_equal(loaded[fresh_key], fresh_arr)
+
+  def test_passthrough_hub_existing_keys_skips_shard_download(self):
+    """Hub passthrough skips downloading shards whose matching keys are all in `existing_keys`."""
+    # pylint: disable=protected-access
+    with tempfile.TemporaryDirectory() as tmpdir:
+      existing_key = "model.vision_embedder.patch_dense.weight"
+      fresh_key = "model.embed_vision.embedding_projection.weight"
+      fresh_arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+      shard_skipped = os.path.join(tmpdir, "model-00001-of-00002.safetensors")
+      shard_needed = os.path.join(tmpdir, "model-00002-of-00002.safetensors")
+      index_file = os.path.join(tmpdir, "model.safetensors.index.json")
+      numpy_save_file({existing_key: np.ones((2, 2), dtype=np.float32)}, shard_skipped)
+      numpy_save_file({fresh_key: fresh_arr}, shard_needed)
+      with open(index_file, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "weight_map": {
+                    existing_key: "model-00001-of-00002.safetensors",
+                    fresh_key: "model-00002-of-00002.safetensors",
+                }
+            },
+            f,
+        )
+      downloaded = []
+
+      def _fake_download(repo_id, filename, token=None):
+        del repo_id, token
+        downloaded.append(filename)
+        return os.path.join(tmpdir, filename)
+
+      with mock.patch.object(conv_utils, "hf_hub_download", side_effect=_fake_download):
+        loaded = load_passthrough_hf_weights_by_prefix(
+            "org/fake-repo",
+            to_hf._ENCODER_FREE_PASSTHROUGH_PREFIXES,
+            existing_keys={existing_key},
+        )
+      with self.subTest(name="skipped_existing_shard"):
+        self.assertEqual(downloaded, ["model.safetensors.index.json", "model-00002-of-00002.safetensors"])
+      with self.subTest(name="loaded_only_fresh_key"):
+        self.assertEqual(set(loaded), {fresh_key})
+        np.testing.assert_array_equal(loaded[fresh_key], fresh_arr)
+
+  def test_passthrough_hub_falls_back_to_single_file_safetensors(self):
+    # pylint: disable=protected-access
+    with tempfile.TemporaryDirectory() as tmpdir:
+      single_file = os.path.join(tmpdir, "model.safetensors")
+      kept_arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+      numpy_save_file({"model.vision_embedder.patch_dense.weight": kept_arr}, single_file)
+      downloaded = []
+
+      def _fake_download(repo_id, filename, token=None):
+        del repo_id, token
+        downloaded.append(filename)
+        if filename == "model.safetensors.index.json":
+          raise FileNotFoundError("no index")
+        return single_file
+
+      with mock.patch.object(conv_utils, "hf_hub_download", side_effect=_fake_download):
+        loaded = load_passthrough_hf_weights_by_prefix("org/single-file", to_hf._ENCODER_FREE_PASSTHROUGH_PREFIXES)
+      self.assertEqual(downloaded, ["model.safetensors.index.json", "model.safetensors"])
+      self.assertEqual(set(loaded), {"model.vision_embedder.patch_dense.weight"})
+      np.testing.assert_array_equal(loaded["model.vision_embedder.patch_dense.weight"], kept_arr)
+
+  def test_passthrough_hub_returns_empty_when_no_safetensors_exist(self):
+    # pylint: disable=protected-access
+    with (
+        mock.patch.object(conv_utils, "hf_hub_download", side_effect=conv_utils.EntryNotFoundError("missing")),
+        mock.patch.object(conv_utils.max_logging, "warning") as mock_warn,
+    ):
+      loaded = load_passthrough_hf_weights_by_prefix("org/tokenizer-only", to_hf._ENCODER_FREE_PASSTHROUGH_PREFIXES)
+    with self.subTest(name="empty_dict"):
+      self.assertEqual(loaded, {})
+    with self.subTest(name="warning_logged"):
+      mock_warn.assert_called_once()
+
+  def test_passthrough_falls_back_to_raw_slice_on_type_error(self):
+    # pylint: disable=protected-access
+    with tempfile.TemporaryDirectory() as tmpdir:
+      ckpt = os.path.join(tmpdir, "model.safetensors")
+      kept_arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+      numpy_save_file({"model.vision_embedder.patch_dense.weight": kept_arr}, ckpt)
+
+      class _FailingHandle:
+        """Minimal safe_open stub whose get_tensor raises TypeError to exercise raw-slice fallback."""
+
+        def __enter__(self):
+          return self
+
+        def __exit__(self, exc_type, exc, tb):
+          return False
+
+        def keys(self):
+          return ["model.vision_embedder.patch_dense.weight"]
+
+        def get_tensor(self, key):
+          del key
+          raise TypeError("unsupported dtype")
+
+      with mock.patch.object(conv_utils, "safe_open", return_value=_FailingHandle()):
+        loaded = load_passthrough_hf_weights_by_prefix(tmpdir, to_hf._ENCODER_FREE_PASSTHROUGH_PREFIXES)
+      self.assertEqual(set(loaded), {"model.vision_embedder.patch_dense.weight"})
+      np.testing.assert_array_equal(loaded["model.vision_embedder.patch_dense.weight"], kept_arr)
+
+  def _run_transform_and_save_for_model_type(self, model_type: str, vision_config: dict):
+    """Helper calling _transform_and_save_weights with stubbed transform/save and returning passthrough mock."""
+    config = SimpleNamespace(use_multimodal=False)
+    hf_config_obj = SimpleNamespace(to_dict=lambda: {"model_type": model_type, "vision_config": vision_config})
+    base_weights = {"model.language_model.embed_tokens.weight": np.zeros((2, 2), dtype=np.float32)}
+    extra_weights = {"model.vision_embedder.patch_dense.weight": np.ones((2, 2), dtype=np.float32)}
+    with (
+        mock.patch.object(to_hf, "_transform_weights_to_full_model", return_value=dict(base_weights)),
+        mock.patch.object(to_hf, "load_passthrough_hf_weights_by_prefix", return_value=extra_weights) as mock_pass,
+        mock.patch.object(to_hf, "save_model_files") as mock_save,
+    ):
+      _transform_and_save_weights(
+          config=config,
+          lora_restore_path="",
+          load_parameters_path="/fake/ckpt",
+          param_map={},
+          maxtext_state_dict={},
+          filtered_map_keys=[],
+          hook_fn_map={},
+          shape_map={},
+          output_directory="/fake/out",
+          hf_config_obj=hf_config_obj,
+          tokenizer=None,
+          processor=None,
+          passthrough_source="/fake/src",
+          hf_token=None,
+      )
+    return mock_pass, mock_save
+
+  def test_transform_and_save_weights_calls_passthrough_for_gemma4_unified(self):
+    mock_pass, mock_save = self._run_transform_and_save_for_model_type("gemma4_unified", {"mm_embed_dim": 3840})
+    mock_pass.assert_called_once()
+    saved_weights = mock_save.call_args.args[0]
+    self.assertIn("model.vision_embedder.patch_dense.weight", saved_weights)
+
+  def test_transform_and_save_weights_skips_passthrough_for_qwen3_vl(self):
+    mock_pass, mock_save = self._run_transform_and_save_for_model_type("qwen3_vl", {"depth": 24})
+    mock_pass.assert_not_called()
+    self.assertNotIn("model.vision_embedder.patch_dense.weight", mock_save.call_args.args[0])
+
+  def test_transform_and_save_weights_skips_passthrough_for_qwen3_5(self):
+    mock_pass, mock_save = self._run_transform_and_save_for_model_type("qwen3_5", {"depth": 24})
+    mock_pass.assert_not_called()
+    self.assertNotIn("model.vision_embedder.patch_dense.weight", mock_save.call_args.args[0])
+
+  def test_transform_and_save_weights_skips_passthrough_for_gemma4(self):
+    mock_pass, mock_save = self._run_transform_and_save_for_model_type("gemma4", {"num_hidden_layers": 27})
+    mock_pass.assert_not_called()
+    self.assertNotIn("model.vision_embedder.patch_dense.weight", mock_save.call_args.args[0])
 
 
 if __name__ == "__main__":

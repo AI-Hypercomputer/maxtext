@@ -1,11 +1,24 @@
+certifi>=2026.10.18
 datasets>=5.0.1
+filelock>=4.3.0
 fsspec==2026.6.0
 gcsfs==2026.6.0
-orbax-checkpoint>=0.12.8
+orbax-checkpoint>=0.12.12
+etils[epath]>=1.15.0
 markdown>=3.10.2
-oauthlib>=4.0.0
+ml-dtypes>=0.7.0
+numpy>=2.3.5
+oauthlib>=4.0.1
+pillow>=13.0.0
 setuptools>=84.0.0
 urllib3>=2.8.0
+virtualenv>=21.15.1
 werkzeug>=3.1.9
 wheel>=0.48.0
-xprof>=2.23.1
+xprof==2.24.0
+# tokamax 0.0.19's gmm_v2 kernel needs a newer JAX than the 0.12.0.1 that the TPU
+# requirements pin: with it, Pallas TPU lowering fails with "Unimplemented primitive
+# in Pallas TPU lowering for tc: dynamic_slice", which breaks the MoE tests. Hold
+# tokamax at 0.0.18 until the TPU requirements move to a newer JAX. Like the pins in
+# cuda12_overrides.txt, this relies on --resolution=lowest.
+tokamax==0.0.18

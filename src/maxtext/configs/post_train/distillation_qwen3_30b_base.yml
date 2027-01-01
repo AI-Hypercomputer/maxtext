@@ -42,6 +42,7 @@ tokenizer_type: "huggingface"
 max_target_length: 8192
 per_device_batch_size: 6
 gradient_accumulation_steps: 1
+use_tunix_gradient_accumulation: true
 
 # Keep attention outputs on device instead of rematerializing them: the
 # backward pass skips the splash-forward re-runs. Fits with the teacher

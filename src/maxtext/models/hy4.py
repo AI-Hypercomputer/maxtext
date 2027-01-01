@@ -33,13 +33,15 @@ Text decoder layer `i`:
 # pylint: disable=no-name-in-module
 
 import functools
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from flax import nnx
 import jax
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from jax.sharding import Mesh
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec
 
 from maxtext.common.common_types import (
     Array,
@@ -53,7 +55,9 @@ from maxtext.common.common_types import (
     MODEL_MODE_TRAIN,
     PREFILL_KV_BATCH,
     PREFILL_LENGTH,
+    ShardMode,
 )
+from maxtext.kernels.mhc import ihc_kernels
 from maxtext.layers import attention_mla
 from maxtext.layers import initializers
 from maxtext.layers import linears
@@ -105,6 +109,49 @@ def scan_layout(config: Config) -> tuple[int, int, int]:
 # -----------------------------------------
 
 
+def _padded_partitions(x: Array, ndim: int) -> tuple[Any, tuple[Any, ...]]:
+  """Returns `(mesh, spec.partitions)` padded with `None` to `ndim`."""
+  sharding = getattr(jax.typeof(x), "sharding", None)
+  if isinstance(sharding, NamedSharding) and sharding.spec is not None:
+    parts = sharding.spec.partitions
+    return sharding.mesh, parts + (None,) * max(0, ndim - len(parts))
+  return None, (None,) * ndim
+
+
+def _project_hyper_streams(
+    streams: Array,
+    weight: Array,
+    *,
+    rms_norm_eps: float,
+    matmul_precision: str,
+    mesh: Mesh,
+    shard_mode: ShardMode,
+) -> Array:
+  """Flattens `[B, S, K, D]`, RMS-normalizes, and projects by `weight`."""
+  b, s, k, d = streams.shape
+  if shard_mode == ShardMode.EXPLICIT:
+    stream_mesh, parts = _padded_partitions(streams, 4)
+    target_mesh = stream_mesh if stream_mesh is not None else mesh
+    flat_sharding = NamedSharding(target_mesh, PartitionSpec(parts[0], parts[1], parts[3]))
+    mixes_sharding = NamedSharding(target_mesh, PartitionSpec(parts[0], parts[1], None))
+    flat = jax.lax.reshape(streams, (b, s, k * d), out_sharding=flat_sharding).astype(jnp.float32)
+  else:
+    flat = jnp.reshape(streams, (b, s, k * d)).astype(jnp.float32)
+    mixes_sharding = None
+  inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(flat), axis=-1, keepdims=True) + rms_norm_eps)
+  einsum_kwargs = {"out_sharding": mixes_sharding} if mixes_sharding is not None else {}
+  return (
+      jnp.einsum(
+          "bsm,mn->bsn",
+          flat,
+          weight,
+          precision=jax.lax.Precision(matmul_precision),
+          **einsum_kwargs,
+      )
+      * inv_rms
+  )
+
+
 class Hy4HyperConnection(nnx.Module):
   """HYV4 Identity Hyper-Connection (`HYV4HyperConnection`) wrapping an attention or FFN branch."""
 
@@ -148,17 +195,20 @@ class Hy4HyperConnection(nnx.Module):
 
   def compute_pre_post(self, hidden_streams: Array) -> tuple[Array, Array]:
     """Computes `(branch_input [B, S, D], post [B, S, K])` from `hidden_streams [B, S, K, D]`."""
-    b, s, k, d = hidden_streams.shape
+    _, _, k, d = hidden_streams.shape
     assert k == self.k and d == self.emb_dim
-
-    flat = jnp.reshape(hidden_streams, (b, s, k * d)).astype(jnp.float32)
-    inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(flat), axis=-1, keepdims=True) + self.rms_norm_eps)
 
     fn = jnp.asarray(self.fn[...], jnp.float32)
     base = jnp.asarray(self.base[...], jnp.float32)
     scale = jnp.asarray(self.scale[...], jnp.float32)
-
-    mixes = jnp.einsum("bsm,mn->bsn", flat, fn, precision=jax.lax.Precision(self.config.matmul_precision)) * inv_rms
+    mixes = _project_hyper_streams(
+        hidden_streams,
+        fn,
+        rms_norm_eps=self.rms_norm_eps,
+        matmul_precision=self.config.matmul_precision,
+        mesh=self.mesh,
+        shard_mode=self.config.shard_mode,
+    )
     pre_b, post_b = jnp.split(base, 2, axis=-1)
     scale_flat = scale.reshape(2)
     pre_scale = scale_flat[0]
@@ -170,6 +220,71 @@ class Hy4HyperConnection(nnx.Module):
 
     branch_in = jnp.sum(pre[:, :, :, None] * hidden_streams.astype(jnp.float32), axis=2).astype(hidden_streams.dtype)
     return branch_in, post
+
+  def _axis_shard_prod(self, axis_spec) -> int:
+    if axis_spec is None:
+      return 1
+    if isinstance(axis_spec, str):
+      return int(self.mesh.shape.get(axis_spec, 1))
+    prod = 1
+    for a in axis_spec:
+      if a is not None:
+        prod *= int(self.mesh.shape.get(a, 1))
+    return prod
+
+  def fused_pre_post(
+      self,
+      hidden_streams: Array,
+      *,
+      model_mode: Optional[str] = None,
+      interpret: bool = False,
+  ) -> Optional[tuple[Array, Callable[[Array], Array]]]:
+    """Runs fused Pallas iHC pre/post kernels when `use_mhc_pallas_kernel=True` and eligible.
+
+    Returns `(branch_input, apply_post_fn)` or `None` when the fused kernel is
+    disabled or input shape/dtype/sharding is ineligible (falling back to the
+    pure-JAX `compute_pre_post` / `apply_residual` path).
+    """
+    if (
+        not self.config.use_mhc_pallas_kernel
+        or hidden_streams.dtype != jnp.bfloat16
+        or hidden_streams.ndim != 4
+        or self.k <= 0
+        or (2 * self.k) % 8 != 0
+        or self.emb_dim % ihc_kernels.IHC_DIM_CHUNK != 0
+        or self.mesh is None
+    ):
+      return None
+    length_name = "prefill_activation_norm_length" if model_mode == MODEL_MODE_PREFILL else "activation_norm_length"
+    full_pspec = create_sharding(
+        self.mesh,
+        ("activation_batch", length_name, "activation_embed"),
+        rules=get_logical_axis_rules(),
+    ).spec
+    if full_pspec[2] is not None:
+      return None
+    b_shards = self._axis_shard_prod(full_pspec[0])
+    s_shards = self._axis_shard_prod(full_pspec[1])
+    if hidden_streams.shape[0] % b_shards != 0 or hidden_streams.shape[1] % s_shards != 0:
+      return None
+    local_tokens = (hidden_streams.shape[0] // b_shards) * (hidden_streams.shape[1] // s_shards)
+    if local_tokens < ihc_kernels.IHC_FWD_BLOCK_TOKENS or local_tokens % ihc_kernels.IHC_FWD_BLOCK_TOKENS != 0:
+      return None
+    return ihc_kernels.ihc_pre_and_post_sharded(
+        hidden_streams,
+        self.fn[...],
+        self.scale[...],
+        self.base[...],
+        mesh=self.mesh,
+        token_pspec=full_pspec,
+        streams=self.k,
+        dim=self.emb_dim,
+        norm_eps=self.rms_norm_eps,
+        eps=self.hc_eps,
+        post_magnitude=self.hc_magnitude,
+        report_cost_estimate=False,
+        interpret=interpret,
+    )
 
   def apply_residual(self, residual: Array, branch_out: Array, post: Array) -> Array:
     """Updates `residual [B, S, K, D]` with `branch_out [B, S, D]` and `post [B, S, K]`."""
@@ -219,19 +334,20 @@ class Hy4HyperHead(nnx.Module):
     )
 
   def __call__(self, x: Array) -> Array:
-    b, s, k, d = x.shape
+    _, _, k, d = x.shape
     assert k == self.mhc_expansion_rate
     assert d == self.emb_dim
-
-    flat_f32 = jnp.reshape(x, (b, s, k * d)).astype(jnp.float32)
-    inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(flat_f32), axis=-1, keepdims=True) + self.rms_norm_eps)
 
     hc_fn = jnp.asarray(self.hc_fn[...], jnp.float32)
     hc_base = jnp.asarray(self.hc_base[...], jnp.float32)
     hc_scale = jnp.asarray(self.hc_scale[...], jnp.float32)
-
-    mixes = (
-        jnp.einsum("bsm,mk->bsk", flat_f32, hc_fn, precision=jax.lax.Precision(self.config.matmul_precision)) * inv_rms
+    mixes = _project_hyper_streams(
+        x,
+        hc_fn,
+        rms_norm_eps=self.rms_norm_eps,
+        matmul_precision=self.config.matmul_precision,
+        mesh=self.mesh,
+        shard_mode=self.config.shard_mode,
     )
     pre = jax.nn.sigmoid(mixes * hc_scale[None, None, :] + hc_base[None, None, :]) + self.hc_eps
 
@@ -305,10 +421,20 @@ class Hy4Indexer(attention_mla.Indexer):
     low_rank_q = jax.lax.stop_gradient(low_rank_q)
     inputs_kv = jax.lax.stop_gradient(inputs_kv)
 
+    q_out_sharding = None
+    kv_out_sharding = None
+    if self.config.shard_mode == ShardMode.EXPLICIT:
+      iq_mesh, iq_parts = _padded_partitions(inputs_q, 3)
+      if iq_mesh is not None:
+        q_out_sharding = NamedSharding(iq_mesh, PartitionSpec(iq_parts[0], iq_parts[1], None))
+      ikv_mesh, ikv_parts = _padded_partitions(inputs_kv, 3)
+      if ikv_mesh is not None:
+        kv_out_sharding = NamedSharding(ikv_mesh, PartitionSpec(ikv_parts[0], ikv_parts[1], None))
+
     q = self.wq_b(low_rank_q).reshape(bsz, seqlen, self.n_heads, self.head_dim)
     q = self.apply_partial_rope(q, inputs_positions=inputs_positions)
 
-    k = self.wk(inputs_kv)
+    k = self.wk(inputs_kv, out_sharding=kv_out_sharding)
     k = self.k_norm(k.astype(jnp.float32)).astype(inputs_kv.dtype)
     k = k[:, :, None, :]
     k = self.apply_partial_rope(k, inputs_positions=inputs_positions)
@@ -322,7 +448,16 @@ class Hy4Indexer(attention_mla.Indexer):
     if k.shape[1] <= self.indexer_topk:
       return None, None, None
 
-    weights = self.weights_proj(inputs_q).astype(jnp.float32) * (self.n_heads**-0.5) * self.softmax_scale
+    if self.config.shard_mode == ShardMode.EXPLICIT:
+      k_mesh, k_parts = _padded_partitions(k, 3)
+      if k_mesh is not None and k_parts[1] is not None:
+        k = jax.sharding.reshard(k, NamedSharding(k_mesh, PartitionSpec(k_parts[0], None, None)))
+
+    weights = (
+        self.weights_proj(inputs_q, out_sharding=q_out_sharding).astype(jnp.float32)
+        * (self.n_heads**-0.5)
+        * self.softmax_scale
+    )
     logits = jnp.einsum(
         "bthd,bsd->btsh",
         q.astype(jnp.float32),
@@ -330,11 +465,17 @@ class Hy4Indexer(attention_mla.Indexer):
         precision=jax.lax.Precision.HIGHEST,
     )
     logits = jax.nn.relu(logits)
+    score_einsum_kwargs = {}
+    if self.config.shard_mode == ShardMode.EXPLICIT:
+      logits_mesh, logits_parts = _padded_partitions(logits, 4)
+      if logits_mesh is not None:
+        score_einsum_kwargs["out_sharding"] = NamedSharding(logits_mesh, PartitionSpec(*logits_parts[:3]))
     indexer_score = jnp.einsum(
         "btsh,bth->bts",
         logits,
         weights,
         precision=jax.lax.Precision.HIGHEST,
+        **score_einsum_kwargs,
     )
 
     internal_padding_mask = None
@@ -343,6 +484,15 @@ class Hy4Indexer(attention_mla.Indexer):
       indexer_score = indexer_score + internal_padding_mask[:, None, :]
 
     if attention_mask is not None:
+      if self.config.shard_mode == ShardMode.EXPLICIT:
+        score_mesh, score_parts = _padded_partitions(indexer_score, 3)
+        if score_mesh is not None:
+          mask_spec = PartitionSpec(
+              score_parts[0] if attention_mask.shape[0] > 1 else None,
+              score_parts[1] if attention_mask.shape[1] > 1 else None,
+              None,
+          )
+          attention_mask = jax.sharding.reshard(attention_mask, NamedSharding(score_mesh, mask_spec))
       indexer_score = indexer_score + attention_mask
 
     topk_values, topk_indices = jax.lax.top_k(indexer_score, k=self.indexer_topk)
@@ -351,20 +501,12 @@ class Hy4Indexer(attention_mla.Indexer):
     # saves the discrete top-k selection across remat boundaries (preventing backward mask flips and
     # allowing JAX DCE to eliminate backward Indexer recomputation).
     topk_indices = checkpoint_name(topk_indices, "indexer_cutoff_threshold")
-    # Match HYV4Attention: scatter False at topk_indices (unmasked=0.0, masked=DEFAULT_MASK_VALUE)
-    selected = (
-        jnp.zeros_like(indexer_score, dtype=jnp.bool_)
-        .at[
-            jnp.arange(bsz)[:, None, None],
-            jnp.arange(seqlen)[None, :, None],
-            topk_indices,
-        ]
-        .set(True)
-    )
-    indexer_mask = jnp.where(
-        selected,
-        jnp.array(0.0, dtype=self.dtype),
-        jnp.array(DEFAULT_MASK_VALUE, dtype=self.dtype),
+    scatter_out_sharding = jax.typeof(topk_indices).sharding if self.config.shard_mode == ShardMode.EXPLICIT else None
+    indexer_mask = attention_mla.scatter_topk_mask(
+        topk_indices,
+        kv_len=indexer_score.shape[-1],
+        dtype=self.dtype,
+        out_sharding=scatter_out_sharding,
     )
 
     if attention_mask is not None:
@@ -390,6 +532,7 @@ class Hy4Attention(attention_mla.MLA):
         dtype=self.config.dtype,
         weight_dtype=self.config.weight_dtype,
         epsilon=HY4_MLA_LORA_NORM_EPS,
+        shard_mode=self.config.shard_mode,
         kernel_axes=("norm",),
         rngs=self.rngs,
     )
@@ -398,6 +541,7 @@ class Hy4Attention(attention_mla.MLA):
         dtype=self.config.dtype,
         weight_dtype=self.config.weight_dtype,
         epsilon=HY4_MLA_LORA_NORM_EPS,
+        shard_mode=self.config.shard_mode,
         kernel_axes=("norm",),
         rngs=self.rngs,
     )
@@ -414,6 +558,7 @@ class Hy4Attention(attention_mla.MLA):
         quant=self.quant,
         matmul_precision=self.config.matmul_precision,
         shard_mode=self.config.shard_mode,
+        weight_grad_in_kernel_order=self.config.dense_weight_grad_in_kernel_order,
         rngs=self.rngs,
     )
 
@@ -521,14 +666,16 @@ class Hy4Attention(attention_mla.MLA):
     if self.use_absorbed_mqa:
       out = self.absorb_output(out)
 
+    out = self._reshard_hybrid_ulysses_out(out, out_logical_name, model_mode)
+    out_sharding = create_sharding(self.mesh, out_logical_name)
     # Apply elementwise sigmoid gate (`gate_proj`) before `out_projection` (`o_proj`)
-    gate_states = self.gate_proj(inputs_q)  # [B, S, H, v_head_dim]
+    # [B, S, H, v_head_dim]
+    gate_states = self.gate_proj(inputs_q, out_sharding=out_sharding)
     out = out.astype(self.dtype) * jax.nn.sigmoid(gate_states)
 
-    out = self._maybe_shard_with_logical(out, self.out_axis_names)
+    out = self._maybe_shard_with_logical(out, out_logical_name)
     out = checkpoint_name(out, "attention_out")
 
-    out_sharding = create_sharding(self.mesh, out_logical_name)
     out = self.out_projection(out, out_sharding=out_sharding)
     out = checkpoint_name(out, "out_proj")
     return out, kv_cache, indexer_mask
@@ -570,8 +717,9 @@ class Hy4DecoderLayer(nnx.Module):
     self.activation_axis_names = ("activation_batch", length_name, "activation_embed")
     self.stream_axis_names = ("activation_batch", length_name, None, "activation_embed")
     self.out_sharding = create_sharding(mesh, self.activation_axis_names, rules=get_logical_axis_rules())
+    mlp_length_name = "prefill_activation_length" if model_mode == MODEL_MODE_PREFILL else "activation_length"
     self.mlp_intermediate_sharding = create_sharding(
-        mesh, ("activation_batch", length_name, "activation_mlp"), rules=get_logical_axis_rules()
+        mesh, ("activation_batch", mlp_length_name, "activation_mlp"), rules=get_logical_axis_rules()
     )
 
     norm = functools.partial(
@@ -580,6 +728,7 @@ class Hy4DecoderLayer(nnx.Module):
         epsilon=cfg.normalization_layer_epsilon,
         dtype=cfg.dtype,
         weight_dtype=cfg.weight_dtype,
+        shard_mode=cfg.shard_mode,
         kernel_axes=("norm",),
         rngs=rngs,
     )
@@ -684,7 +833,13 @@ class Hy4DecoderLayer(nnx.Module):
     residual = checkpoint_name(residual, "decoder_layer_input")
 
     # 1. Attention Hyper-Connection + Pre-Norm + Gated MLA
-    attn_in, attn_post = self.attn_hc.compute_pre_post(residual)
+    fused_attn_hc = self.attn_hc.fused_pre_post(residual, model_mode=model_mode)
+    if fused_attn_hc is not None:
+      attn_in, apply_attn_post = fused_attn_hc
+      attn_post = None
+    else:
+      attn_in, attn_post = self.attn_hc.compute_pre_post(residual)
+      apply_attn_post = None
     lnx = self._shard(self.pre_self_attention_layer_norm(self._shard(attn_in)))
     attn_out, _, indexer_mask = self.self_attention(
         lnx,
@@ -697,18 +852,30 @@ class Hy4DecoderLayer(nnx.Module):
         slot=slot,
         prev_indexer_mask=prev_indexer_mask,
     )
-    hidden_states = self._shard(self.attn_hc.apply_residual(residual, self._shard(attn_out), attn_post))
+    if apply_attn_post is not None:
+      hidden_states = self._shard(apply_attn_post(self._shard(attn_out)))
+    else:
+      hidden_states = self._shard(self.attn_hc.apply_residual(residual, self._shard(attn_out), attn_post))
 
     # 2. FFN Hyper-Connection + Post-Norm + Dense MLP / Sparse MoE
     residual = hidden_states
-    ffn_in, ffn_post = self.ffn_hc.compute_pre_post(residual)
+    fused_ffn_hc = self.ffn_hc.fused_pre_post(residual, model_mode=model_mode)
+    if fused_ffn_hc is not None:
+      ffn_in, apply_ffn_post = fused_ffn_hc
+      ffn_post = None
+    else:
+      ffn_in, ffn_post = self.ffn_hc.compute_pre_post(residual)
+      apply_ffn_post = None
     hx = self._shard(self.post_self_attention_layer_norm(self._shard(ffn_in)))
 
     load_balance_loss = None
     moe_bias_updates = None
     if self.is_moe:
       mlp_out, load_balance_loss, moe_bias_updates = self.moe_block(
-          hx, intermediate_sharding=self.mlp_intermediate_sharding, out_sharding=self.out_sharding
+          hx,
+          intermediate_sharding=self.mlp_intermediate_sharding,
+          out_sharding=self.out_sharding,
+          token_mask=moe.routing_token_mask(self.config, decoder_segment_ids, model_mode),
       )
     else:
       mlp_out = self.mlp(
@@ -717,7 +884,10 @@ class Hy4DecoderLayer(nnx.Module):
           intermediate_sharding=self.mlp_intermediate_sharding,
           out_sharding=self.out_sharding,
       )
-    out = self._shard(self.ffn_hc.apply_residual(residual, self._shard(mlp_out), ffn_post))
+    if apply_ffn_post is not None:
+      out = self._shard(apply_ffn_post(self._shard(mlp_out)))
+    else:
+      out = self._shard(self.ffn_hc.apply_residual(residual, self._shard(mlp_out), ffn_post))
 
     if self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None:
       self.sow(nnx.Intermediate, "moe_lb_loss", load_balance_loss)

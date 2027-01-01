@@ -185,7 +185,7 @@ def GEMMA2_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, scan_layers=False, saving_to_hf=F
         MaxText embedding weights shape = [256128, d_model]
         MaxText pads Gemma2 embedding to 256128 for better performance.
     """
-    # TODO(wenxindongwork), Perhaps, this dtype should be the activation dtype
+    # TODO: Perhaps, this dtype should be the activation dtype
     normalizer = np.dtype("float32").type(config["hidden_size"] ** 0.5)
 
     def to_hf():

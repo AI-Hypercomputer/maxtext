@@ -117,6 +117,33 @@ def apply_fragment_to_inner_state(
   return state.replace(inner_state=new_inner_state)
 
 
+def _normalize_diloco_step(
+    raw_step: Any,
+    *,
+    target_dtype: Any,
+    mesh: jax.sharding.Mesh,
+) -> Any:
+  """Returns a bare `target_dtype` step array replicated across `mesh`.
+
+  `jit_train_step` expects `DiLoCoTrainState.step` to match `inner_state.optimizer.step[0]`
+  (bare array, `uint32` under Flax NNX, replicated across `mesh`). When `raw_step` is missing,
+  wrapped in an `nnx.Variable`, carries a legacy `int32` dtype, or sits on `SingleDeviceSharding`,
+  casting and `jax.device_put` prevent a step-0 `in_shardings` mismatch or step-1 XLA recompile.
+  When `raw_step` is already a bare `jax.Array` with matching dtype and replicated sharding, this
+  returns `raw_step` unchanged as a no-op.
+  """
+  step_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+  if raw_step is None:
+    return jax.device_put(jnp.array(0, dtype=target_dtype), step_sharding)
+  step = raw_step.get_value() if isinstance(raw_step, nnx.Variable) else raw_step
+  if isinstance(step, jax.Array) and not isinstance(step, jax.core.Tracer):
+    if step.dtype != target_dtype:
+      step = step.astype(target_dtype)
+    if step.sharding != step_sharding:
+      step = jax.device_put(step, step_sharding)
+  return step
+
+
 def setup_diloco_initial_state(
     state: Any,
     config: Any,
@@ -127,7 +154,13 @@ def setup_diloco_initial_state(
   """Builds the full DiLoCoTrainState from the restored or freshly initialized single-replica state."""
   del restored  # Unused, kept for signature compatibility
   if isinstance(state, diloco.DiLoCoTrainState):
-    return state
+    inner_step = getattr(getattr(state.inner_state, "optimizer", None), "step", None)
+    inner_step_leaf = inner_step.get_value() if isinstance(inner_step, nnx.Variable) else inner_step
+    target_dtype = getattr(inner_step_leaf, "dtype", jnp.uint32)
+    normalized_step = _normalize_diloco_step(state.step, target_dtype=target_dtype, mesh=mesh)
+    if normalized_step is state.step:
+      return state
+    return state.replace(step=normalized_step)
 
   # 1. Compute per-replica shardings with 'diloco' axis prepended
   inner_state_shardings = add_diloco_to_sharding(state_mesh_shardings)
@@ -168,8 +201,12 @@ def setup_diloco_initial_state(
   )
   outer_opt_state = outer_optimizer.init(outer_params)
 
-  # 5. Extract global step
-  step = getattr(getattr(state, "optimizer", None), "step", jnp.array(0, dtype=jnp.int32))
+  # 5. Extract global step as a bare replicated array so step 0 matches the bare array returned
+  # by `diloco_train_step` (`inner_state.optimizer.step[0]`) and avoids a second XLA compile.
+  raw_step = getattr(getattr(state, "optimizer", None), "step", None)
+  step_leaf = raw_step.get_value() if isinstance(raw_step, nnx.Variable) else raw_step
+  target_dtype = getattr(step_leaf, "dtype", jnp.uint32)
+  step = _normalize_diloco_step(raw_step, target_dtype=target_dtype, mesh=mesh)
 
   return diloco.DiLoCoTrainState(
       inner_state=inner_state,

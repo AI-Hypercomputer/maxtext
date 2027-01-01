@@ -1,0 +1,115 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# This workflow tags the certified Release Candidate (RC) Docker images of a
+# published MaxText release with its PyPI version (<image>:<version>).
+# release_pipeline.yml dispatches it on main after publishing to PyPI: release
+# runs start from a maxtext-v* tag, and the buildkit runners that can write to
+# Artifact Registry only accept workflows from main. It re-derives the release
+# from the tag, requires the version to be on PyPI, and checks the RC
+# certification tags again, so a manual run can only promote the certified RC
+# images of a published release.
+
+name: Promote MaxText Release Images
+run-name: Promote release images for ${{ inputs.release_tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Published MaxText release tag to promote (e.g., maxtext-v0.2.8).'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  resolve_release:
+    name: Resolve Published Release
+    if: github.repository == 'AI-Hypercomputer/maxtext'
+    runs-on: ubuntu-latest
+    outputs:
+      rc_sha: ${{ steps.vars.outputs.rc_sha }}
+      package_version: ${{ steps.vars.outputs.package_version }}
+    steps:
+      - name: Checkout workflow scripts
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Resolve SHA and check that the release is on PyPI
+        id: vars
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          MODE: promote
+        run: bash .github/scripts/resolve_release_commit.sh
+
+  promote_docker_images:
+    name: Promote ${{ matrix.name }} Docker Image
+    needs: resolve_release
+    runs-on: linux-x86-n4-16-buildkit
+    container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
+    strategy:
+      fail-fast: false
+      # Keep in sync with tag_verification_gate in release_pipeline.yml and ALL_IMAGES in rc_release.yml.
+      matrix:
+        include:
+          - name: 'TPU Pre-Training'
+            image_name: tpu_pre_training
+            check_perf: true
+          - name: 'TPU Post-Training'
+            image_name: tpu_post_training
+            check_perf: false
+          - name: 'GPU Pre-Training'
+            image_name: gpu_pre_training
+            # The RC GPU image is amd64 only, and all of its tags carry the amd64- prefix.
+            tag_prefix: 'amd64-'
+            check_perf: false
+    steps:
+      - name: Checkout workflow scripts
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Configure Docker
+        run: gcloud auth configure-docker us-docker.pkg.dev -q
+      - name: Verify Certification Tags
+        id: verify
+        shell: bash
+        env:
+          PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+          DOCKER_IMAGE_NAME: ${{ matrix.image_name }}
+          RC_SHA: ${{ needs.resolve_release.outputs.rc_sha }}
+          TAG_PREFIX: ${{ matrix.tag_prefix || '' }}
+          CHECK_PERF: ${{ matrix.check_perf }}
+        run: bash .github/scripts/verify_rc_certification.sh
+      - name: Add version tag to Docker image
+        shell: bash
+        env:
+          PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+          IMAGE_NAME: ${{ matrix.image_name }}
+          RC_DIGEST: ${{ steps.verify.outputs.rc_digest }}
+          PYPI_VERSION: ${{ needs.resolve_release.outputs.package_version }}
+        run: |
+          set -euo pipefail
+          SOURCE_IMAGE="us-docker.pkg.dev/${PROJECT_NAME}/maxtext-images/${IMAGE_NAME}"
+          # Published version tags never move: a re-run may only re-apply a tag to the same digest.
+          EXISTING_DIGEST="$(gcloud container images describe "${SOURCE_IMAGE}:${PYPI_VERSION}" --format='value(image_summary.digest)' 2>/dev/null || true)"
+          if [[ -n "${EXISTING_DIGEST}" && "${EXISTING_DIGEST}" != "${RC_DIGEST}" ]]; then
+            echo "::error::${SOURCE_IMAGE}:${PYPI_VERSION} already points to ${EXISTING_DIGEST}, not to the verified ${RC_DIGEST}."
+            exit 1
+          fi
+          # Tag the digest that was just verified, so a concurrent re-tag of the RC tag cannot change what is promoted.
+          # Every image is promoted as <image>:<version>, also the amd64-only GPU image.
+          gcloud container images add-tag "${SOURCE_IMAGE}@${RC_DIGEST}" "${SOURCE_IMAGE}:${PYPI_VERSION}" --quiet

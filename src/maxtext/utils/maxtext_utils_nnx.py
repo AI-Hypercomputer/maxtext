@@ -22,6 +22,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from maxtext.utils import max_logging
+from maxtext.utils import sharding
 from maxtext.configs import pyconfig
 from maxtext.common.common_types import MODEL_MODE_TRAIN
 
@@ -172,7 +173,7 @@ def create_nnx_sharded_model(
   @partial(jax.jit, out_shardings=named_sharding)
   def create_sharded_state():
     model = init_fn()
-    return jax.lax.with_sharding_constraint(nnx.state(model), named_sharding)
+    return sharding.constrain_or_reshard(nnx.state(model), named_sharding, mesh=mesh)
 
   # Create the model with sharded parameters.
   with jax.set_mesh(mesh):

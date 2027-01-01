@@ -2,9 +2,7 @@
 
 # End-to-end conversion + forward-pass logit check for Gemma 4 E4B (instruction-tuned).
 #
-# Multimodal is gated off for E2B / E4B by `MaxTextConfig.validate_model_size`
-# and is not exercised here. See `tests/end_to_end/tpu/gemma4/Run_Gemma4.md`
-# for an overview.
+# Text only. See `tests/end_to_end/tpu/gemma4/Run_Gemma4.md` for an overview.
 
 set -ex
 idx=$(date +%Y-%m-%d-%H-%M)
@@ -24,7 +22,6 @@ export HF_MODEL='path/to/your/hf/gemma-4-E4B-it'
 # HF -> MaxText conversion:
 python3 -m maxtext.checkpoint_conversion.to_maxtext "${MAXTEXT_CONFIGS_DIR:-${MAXTEXT_REPO_ROOT:-$PWD}/src/maxtext/configs}"/base.yml \
     model_name=${MODEL_NAME} \
-    hf_access_token=${HF_TOKEN} \
     --hf_model_path=${HF_MODEL} \
     base_output_directory=${MODEL_BUCKET}/${MODEL_VARIATION}/converted/${idx} \
     use_multimodal=false \

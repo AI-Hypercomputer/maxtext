@@ -43,7 +43,7 @@ from maxtext.configs import pyconfig
 from maxtext.configs import types
 from maxtext.models import simple_layer
 from maxtext.trainers.pre_train import train as pre_train
-from maxtext.training_engine import abstract_engine
+from maxtext.training_engine import engine_types
 from maxtext.training_engine import maxtext_engine
 from maxtext.utils import globals as maxtext_globals
 from maxtext.utils import maxtext_utils
@@ -52,6 +52,7 @@ from maxtext.utils import sharding
 from maxtext.utils import train_utils
 import numpy as np
 import optax
+from tunix.rl.common import datatypes
 
 
 class ParityVerificationError(Exception):
@@ -122,7 +123,7 @@ class TinyDecoder(nnx.Module):
 
 
 @struct.dataclass(frozen=True, kw_only=True)
-class DummyPayload(abstract_engine.TrainerPayload):
+class DummyPayload(datatypes.TrainerPayload):
   """Dummy payload for training engine parity comparisons."""
 
   token_ids: Any = None
@@ -463,7 +464,7 @@ def assert_step_parity(
     state_baseline: Any,
     state_engine: Any,
     metrics_baseline: dict[str, Any],
-    metrics_engine_buf: abstract_engine.MetricsBuffer,
+    metrics_engine_buf: engine_types.MetricsBuffer,
     check_aux: bool = False,
 ) -> None:
   """Asserts strict numerical parity between baseline and engine model state and metrics."""

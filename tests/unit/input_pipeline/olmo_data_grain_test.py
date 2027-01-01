@@ -31,11 +31,15 @@ from __future__ import annotations
 
 import os
 import tempfile
+from types import SimpleNamespace
 import unittest
 from typing import List, Tuple
 
+import jax
+from jax.sharding import Mesh
 import numpy as np
 
+from maxtext.input_pipeline import olmo_grain_data_processing
 from maxtext.input_pipeline.olmo_data import build_index, OlmoNpyIndex
 from maxtext.input_pipeline.olmo_data_grain import (
     NgramFilterTransform,
@@ -347,6 +351,53 @@ class FactoryTest(unittest.TestCase):
           break
       self.assertEqual(len(ids), 16)
       self.assertEqual(sorted(ids), list(range(16)))
+
+  def test_olmo_grain_tunix_gradient_accumulation_and_resume(self):
+    """Tunix GA divides train batch size by GA steps, keeps eval full-size, and resumes at optimizer-step offset."""
+    num_devices = jax.device_count()
+    ga_steps = 2
+    micro_batch = num_devices
+    step_batch = micro_batch * ga_steps
+    with tempfile.TemporaryDirectory() as d:
+      idx, _ = _build_synthetic_index(d, sizes=(64, 64), sequence_length=4)
+      index_path = os.path.join(d, "index.json")
+      idx.save(index_path)
+
+      ckpt_dir = os.path.join(d, "ckpts")
+      os.makedirs(os.path.join(ckpt_dir, "3"))
+
+      cfg = SimpleNamespace(
+          olmo_index_path=index_path,
+          max_target_length=4,
+          global_batch_size_to_load=step_batch,
+          global_batch_size_to_load_eval=micro_batch,
+          use_tunix_gradient_accumulation=True,
+          gradient_accumulation_steps=ga_steps,
+          enable_checkpointing=True,
+          checkpoint_dir=ckpt_dir,
+          grain_worker_count=0,
+          grain_per_worker_buffer_size=1,
+          olmo_apply_ngram_filter=False,
+          olmo_path_remap_from="",
+          olmo_path_remap_to="",
+          data_shuffle_seed=0,
+          generate_padding_batch_train=False,
+          generate_padding_batch_eval=False,
+          expansion_factor_real_data=-1,
+      )
+      mesh = Mesh(np.array(jax.devices()), ("data",))
+      train_iter = olmo_grain_data_processing.make_olmo_grain_train_iterator(cfg, mesh, [0])
+      eval_iter = olmo_grain_data_processing.make_olmo_grain_eval_iterator(cfg, mesh, [0])
+      self.addCleanup(train_iter.close)
+      self.addCleanup(eval_iter.close)
+
+      train_batch = next(train_iter)
+      eval_batch = next(eval_iter)
+      self.assertEqual(train_batch["inputs"].shape, (micro_batch, 4))
+      self.assertEqual(eval_batch["inputs"].shape, (micro_batch, 4))
+      # Resumed at optimizer step 3: offset is 3 * global_batch_size_to_load = 3 * step_batch.
+      self.assertEqual(train_iter.dataloader._sampler._initial_step, 3 * step_batch)  # pylint: disable=protected-access
+      self.assertEqual(eval_iter.dataloader._sampler._initial_step, 0)  # pylint: disable=protected-access
 
 
 if __name__ == "__main__":

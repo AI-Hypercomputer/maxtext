@@ -19,6 +19,7 @@ Tests for verifying losses and gradients match using/without using tiling method
 """
 
 import unittest
+from absl.testing import parameterized
 import pytest
 
 from flax import nnx
@@ -32,6 +33,7 @@ from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from maxtext.utils import maxtext_utils_nnx
 from maxtext.utils import model_creation_utils
+from maxtext.utils.sharding import create_sharding
 from maxtext.utils.vocabulary_tiling import vocab_tiling_nnx_loss
 
 from tests.utils.test_helpers import get_test_config_path
@@ -104,7 +106,7 @@ class LossAndGradientCorrectnessTest(unittest.TestCase):
     ), f"NNX vocab tiling loss {xent_sum_tiled} does not match non-tiled reference {xent_sum_ref}."
 
 
-class VocabTilingNNXTest(unittest.TestCase):
+class VocabTilingNNXTest(parameterized.TestCase):
   """Loss + gradient parity for the NNX vocab-tiling `custom_vjp` path.
 
   Compares two computations against the same NNX model:
@@ -117,6 +119,7 @@ class VocabTilingNNXTest(unittest.TestCase):
   """
 
   def setUp(self):
+    """Initialize shared test fixtures."""
     self.base_config = [
         None,
         get_test_config_path(),
@@ -467,3 +470,259 @@ class VocabTilingNNXTest(unittest.TestCase):
           loss, base_loss, rtol=self.rtol, atol=self.atol
       ), f"num_vocab_tiling={n}: loss diverges from n=2 baseline ({loss} vs {base_loss})"
       self._assert_pytrees_close(base_grads, grads, f"num_vocab_tiling={n}: grads diverge from n=2 baseline.")
+
+  def test_nnx_vocab_tiling_single_scan_in_hlo(self):
+    """Verify forward + backward of vocab_tiling_nnx_loss compiles to a SINGLE while loop (scan)."""
+    cfg, model = self._build_cfg_and_model(num_vocab_tiling=4)
+    hidden_states, labels, segmentation = self._make_inputs(cfg)
+    graphdef, params, rest = self._split_and_axes(cfg, model)
+    tile_loss_fn = self._tiled_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      vg_fn = self._vg(tile_loss_fn)
+      compiled = vg_fn.lower(params, hidden_states).compile()
+      hlo_text = compiled.as_text()
+
+    while_count = hlo_text.count(" while(")
+    self.assertEqual(
+        while_count,
+        1,
+        f"Expected exactly 1 while loop (merged fwd+bwd scan) in compiled HLO, found {while_count}.",
+    )
+
+  def test_nnx_vocab_tiling_bf16_weights_and_mixed_precision(self):
+    """Verify loss + grad parity when weight_dtype=bfloat16 and mixed precision."""
+    num_tokens = float(self.batch_size * self.seq_len)
+    for weight_dtype in ("bfloat16", "float32"):
+      cfg = pyconfig.initialize(
+          self.base_config,
+          run_name=f"vt_nnx_bf16_w_{weight_dtype}",
+          enable_checkpointing=False,
+          enable_dropout=False,
+          max_target_length=self.seq_len,
+          per_device_batch_size=1,
+          logits_via_embedding=False,
+          base_num_decoder_layers=0,
+          dtype="bfloat16",
+          weight_dtype=weight_dtype,
+          matmul_precision="high",
+          num_vocab_tiling=4,
+          z_loss_multiplier=1e-4,
+      )
+      mesh = maxtext_utils.get_mesh_from_config(cfg)
+      rngs = maxtext_utils_nnx.create_nnx_rngs(cfg)
+      with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
+      hidden_states, labels, segmentation = self._make_inputs(cfg, dtype=jnp.bfloat16)
+      graphdef, params, rest = self._split_and_axes(cfg, model)
+
+      raw_ref_fn = self._reference_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+      raw_tile_fn = self._tiled_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+
+      def ref_loss_fn(p, h, fn=raw_ref_fn):
+        return fn(p, h) / num_tokens
+
+      def tile_loss_fn(p, h, fn=raw_tile_fn):
+        return fn(p, h) / num_tokens
+
+      with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        ref_loss, ref_grads = self._vg(ref_loss_fn)(params, hidden_states)
+        tile_loss, tile_grads = self._vg(tile_loss_fn)(params, hidden_states)
+      assert jnp.allclose(ref_loss, tile_loss, rtol=5e-2, atol=5e-2)
+      self._assert_pytrees_close(
+          ref_grads,
+          tile_grads,
+          f"bf16 weight_dtype={weight_dtype} gradients differ.",
+          rtol=5e-2,
+          atol=5e-2,
+      )
+
+  @pytest.mark.cpu_only
+  def test_nnx_vocab_tiling_fallback_when_seq_not_divisible(self):
+    """Fallback reshape path when (B * S) % T == 0 but S % T != 0 preserves loss/grad parity."""
+    seq_len = 10
+    per_device_bs = 4
+    cfg = pyconfig.initialize(
+        self.base_config,
+        run_name="vt_nnx_seq_fallback",
+        enable_checkpointing=False,
+        enable_dropout=False,
+        max_target_length=seq_len,
+        per_device_batch_size=per_device_bs,
+        logits_via_embedding=False,
+        base_num_decoder_layers=0,
+        dtype="float32",
+        matmul_precision="high",
+        num_vocab_tiling=4,
+        z_loss_multiplier=1e-4,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    rngs = maxtext_utils_nnx.create_nnx_rngs(cfg)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
+    global_bs = per_device_bs * jax.device_count()
+    rng_h, rng_t = jax.random.split(self.rng)
+    hidden_states = jax.random.normal(rng_h, (global_bs, seq_len, cfg.emb_dim), dtype=jnp.float32)
+    labels = jax.random.randint(rng_t, (global_bs, seq_len), 0, cfg.vocab_size)
+    segmentation = jnp.ones((global_bs, seq_len), dtype=jnp.int32)
+    graphdef, params, rest = self._split_and_axes(cfg, model)
+
+    ref_loss_fn = self._reference_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+    tile_loss_fn = self._tiled_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      ref_loss, (ref_p_grad, ref_h_grad) = self._vg(ref_loss_fn, argnums=(0, 1))(params, hidden_states)
+      tile_loss, (tile_p_grad, tile_h_grad) = self._vg(tile_loss_fn, argnums=(0, 1))(params, hidden_states)
+
+    assert jnp.allclose(ref_loss, tile_loss, rtol=self.rtol, atol=self.atol)
+    assert jnp.allclose(ref_h_grad, tile_h_grad, rtol=self.rtol, atol=self.atol)
+    self._assert_pytrees_close(ref_p_grad, tile_p_grad, "Fallback-path param gradients differ.")
+
+  @pytest.mark.cpu_only
+  def test_nnx_vocab_tiling_no_hidden_all_gather_under_2d_data_fsdp(self):
+    """Under 2D (data, fsdp) sharding, sequence-axis tiling must avoid full-batch hidden_states collectives."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 devices for 2D (data=2, fsdp=2) mesh.")
+    cfg = pyconfig.initialize(
+        self.base_config,
+        run_name="vt_nnx_2d_data_fsdp",
+        enable_checkpointing=False,
+        enable_dropout=False,
+        max_target_length=self.seq_len,
+        per_device_batch_size=2,
+        logits_via_embedding=False,
+        base_num_decoder_layers=0,
+        dtype="float32",
+        matmul_precision="high",
+        num_vocab_tiling=4,
+        z_loss_multiplier=1e-4,
+        ici_data_parallelism=2,
+        ici_fsdp_parallelism=jax.device_count() // 2,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    rngs = maxtext_utils_nnx.create_nnx_rngs(cfg)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
+    global_bs = 2 * jax.device_count()
+    rng_h, rng_t = jax.random.split(self.rng)
+    hidden_states = jax.random.normal(rng_h, (global_bs, self.seq_len, cfg.emb_dim), dtype=jnp.float32)
+    labels = jax.random.randint(rng_t, (global_bs, self.seq_len), 0, cfg.vocab_size)
+    segmentation = jnp.ones((global_bs, self.seq_len), dtype=jnp.int32)
+    graphdef, params, rest = self._split_and_axes(cfg, model)
+
+    ref_loss_fn = self._reference_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+    tile_loss_fn = self._tiled_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      vg_tile = self._vg(tile_loss_fn, argnums=(0, 1))
+      hlo_text = vg_tile.lower(params, hidden_states).compile().as_text()
+      ref_loss, (ref_p_grad, ref_h_grad) = self._vg(ref_loss_fn, argnums=(0, 1))(params, hidden_states)
+      tile_loss, (tile_p_grad, tile_h_grad) = vg_tile(params, hidden_states)
+
+    assert jnp.allclose(ref_loss, tile_loss, rtol=self.rtol, atol=self.atol)
+    assert jnp.allclose(ref_h_grad, tile_h_grad, rtol=self.rtol, atol=self.atol)
+    self._assert_pytrees_close(ref_p_grad, tile_p_grad, "2D (data, fsdp) param gradients differ.")
+    # Verify zero hidden/label/segmentation collectives across the compiled HLO
+    # (the unfixed reshape path emits 4 cross-shard all-to-all ops here).
+    coll_ops = ("all-gather(", "all-gather-start(", "all-to-all(", "all-to-all-start(", "collective-permute")
+    unexpected = [line.strip() for line in hlo_text.splitlines() if any(op in line for op in coll_ops)]
+    assert not unexpected, "Unexpected collectives under 2D (data, fsdp) vocab tiling:\n" + "\n".join(unexpected)
+
+  @parameterized.named_parameters(
+      ("cp4_auto", "auto", 4, 1),
+      ("cp4_explicit", "explicit", 4, 1),
+      ("ep2_cp2_auto", "auto", 2, 2),
+      ("ep2_cp2_explicit", "explicit", 2, 2),
+  )
+  @pytest.mark.cpu_only
+  def test_nnx_vocab_tiling_context_parallelism_and_explicit_sharding(self, shard_mode, cp, ep):
+    """Sequence-axis tiling preserves loss/grad parity under CP=4 and EP=2+CP=2 in auto & explicit modes."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 devices for CP/EP sharding tests.")
+    cfg = pyconfig.initialize(
+        self.base_config,
+        run_name=f"vt_nnx_cp{cp}_ep{ep}_{shard_mode}",
+        enable_checkpointing=False,
+        enable_dropout=False,
+        max_target_length=self.seq_len,
+        per_device_batch_size=1,
+        logits_via_embedding=False,
+        base_num_decoder_layers=0,
+        dtype="float32",
+        matmul_precision="high",
+        num_vocab_tiling=4,
+        z_loss_multiplier=1e-4,
+        ici_context_parallelism=cp,
+        ici_expert_parallelism=ep,
+        ici_fsdp_parallelism=jax.device_count() // 4,
+        shard_mode=shard_mode,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    rngs = maxtext_utils_nnx.create_nnx_rngs(cfg)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
+      hidden_states, labels, segmentation = self._make_inputs(cfg)
+      if shard_mode == "explicit":
+        h_sharding = create_sharding(mesh, ("activation_embed_and_logits_batch", "activation_length", "activation_embed"))
+        d_sharding = create_sharding(mesh, ("activation_embed_and_logits_batch", "activation_length"))
+        hidden_states = jax.device_put(hidden_states, h_sharding)
+        labels = jax.device_put(labels, d_sharding)
+        segmentation = jax.device_put(segmentation, d_sharding)
+      graphdef, params, rest = self._split_and_axes(cfg, model)
+      ref_loss_fn = self._reference_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+      tile_loss_fn = self._tiled_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+      ref_loss, (ref_p_grad, ref_h_grad) = self._vg(ref_loss_fn, argnums=(0, 1))(params, hidden_states)
+      tile_loss, (tile_p_grad, tile_h_grad) = self._vg(tile_loss_fn, argnums=(0, 1))(params, hidden_states)
+    assert jnp.allclose(ref_loss, tile_loss, rtol=self.rtol, atol=self.atol)
+    assert jnp.allclose(ref_h_grad, tile_h_grad, rtol=self.rtol, atol=self.atol)
+    self._assert_pytrees_close(ref_p_grad, tile_p_grad, "CP/EP param gradients differ.")
+
+  @parameterized.named_parameters(
+      ("cp4_bs4", 1, 4, 1.0),
+      ("cp4_bs2", 1, 4, 0.5),
+      ("fsdp2_cp2_bs4", 2, 2, 1.0),
+  )
+  @pytest.mark.cpu_only
+  def test_nnx_vocab_tiling_no_collectives_under_cp_multi_local_batch(self, fsdp, cp, per_device_bs):
+    """Grouping (batch_shards, seq_shards) outermost keeps CP > 1 with B_local > 1 at zero collectives."""
+    if jax.device_count() != 4:
+      self.skipTest("Requires 4 devices for CP multi-batch collective tests.")
+    cfg = pyconfig.initialize(
+        self.base_config,
+        run_name=f"vt_nnx_fsdp{fsdp}_cp{cp}_bs{per_device_bs}",
+        enable_checkpointing=False,
+        enable_dropout=False,
+        max_target_length=self.seq_len,
+        per_device_batch_size=per_device_bs,
+        logits_via_embedding=False,
+        base_num_decoder_layers=0,
+        dtype="float32",
+        matmul_precision="high",
+        num_vocab_tiling=4,
+        z_loss_multiplier=1e-4,
+        ici_fsdp_parallelism=fsdp,
+        ici_context_parallelism=cp,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    rngs = maxtext_utils_nnx.create_nnx_rngs(cfg)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      model = model_creation_utils.from_config(cfg, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
+      global_bs = int(round(per_device_bs * jax.device_count()))
+      rng_h, rng_t = jax.random.split(self.rng)
+      hidden_states = jax.random.normal(rng_h, (global_bs, self.seq_len, cfg.emb_dim), dtype=jnp.float32)
+      labels = jax.random.randint(rng_t, (global_bs, self.seq_len), 0, cfg.vocab_size)
+      segmentation = jnp.ones((global_bs, self.seq_len), dtype=jnp.int32)
+      graphdef, params, rest = self._split_and_axes(cfg, model)
+      ref_loss_fn = self._reference_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+      tile_loss_fn = self._tiled_loss_fn(cfg, graphdef, rest, hidden_states, labels, segmentation)
+      vg_tile = self._vg(tile_loss_fn, argnums=(0, 1))
+      hlo_text = vg_tile.lower(params, hidden_states).compile().as_text()
+      ref_loss, (ref_p_grad, ref_h_grad) = self._vg(ref_loss_fn, argnums=(0, 1))(params, hidden_states)
+      tile_loss, (tile_p_grad, tile_h_grad) = vg_tile(params, hidden_states)
+
+    assert jnp.allclose(ref_loss, tile_loss, rtol=self.rtol, atol=self.atol)
+    assert jnp.allclose(ref_h_grad, tile_h_grad, rtol=self.rtol, atol=self.atol)
+    self._assert_pytrees_close(ref_p_grad, tile_p_grad, "CP multi-batch param gradients differ.")
+    coll_ops = ("all-gather(", "all-gather-start(", "all-to-all(", "all-to-all-start(", "collective-permute")
+    unexpected = [line.strip() for line in hlo_text.splitlines() if any(op in line for op in coll_ops)]
+    assert not unexpected, f"Unexpected collectives under fsdp={fsdp}, cp={cp}, pbs={per_device_bs}:\n" + "\n".join(
+        unexpected
+    )

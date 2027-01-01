@@ -15,12 +15,15 @@
 """Model-agnostic diffusion pipeline utilities and base classes."""
 
 from abc import abstractmethod
+import dataclasses
+import enum
 import os
-from typing import List, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
-from diffusers.utils import BaseOutput
+from diffusers.utils import BaseOutput, load_image
 import flax
 import jax
+import jax.numpy as jnp
 import numpy as np
 from PIL import Image
 from tqdm.auto import tqdm
@@ -31,9 +34,59 @@ from maxtext.utils import max_logging
 INDEX_FILE = "diffusion_flax_model.bin"
 
 
+def load_conditioning_image(config) -> Image.Image | None:
+  """The I2V conditioning image from `config.image_path` (local path or URL), or None when it is empty."""
+  return load_image(config.image_path) if config.image_path else None
+
+
+def _read_wav_scipy(source) -> Tuple[np.ndarray, int]:
+  """Reads a `.wav` file or bytes buffer via `scipy.io.wavfile` (8/16/24/32-bit PCM and 32/64-bit float)."""
+  from scipy.io import wavfile  # pylint: disable=import-outside-toplevel
+
+  sr, data = wavfile.read(source)
+  if data.dtype == np.uint8:
+    data = (data.astype(np.float32) - 128.0) / 128.0
+  elif np.issubdtype(data.dtype, np.integer):
+    data = data.astype(np.float32) / float(-np.iinfo(data.dtype).min)
+  else:
+    data = data.astype(np.float32)
+  return data, sr
+
+
+_MAX_AUDIO_DOWNLOAD_BYTES = 256 * 1024 * 1024
+
+
+def load_conditioning_audio(config, sampling_rate: int = 16000) -> np.ndarray | None:
+  """Loads mono float32 WAV audio at `sampling_rate` Hz from `config.audio_path` (local path or URL), or None if empty."""
+  audio_path = config.audio_path
+  if not audio_path:
+    return None
+  import io  # pylint: disable=import-outside-toplevel
+  import math  # pylint: disable=import-outside-toplevel
+  import urllib.request  # pylint: disable=import-outside-toplevel
+  from scipy import signal  # pylint: disable=import-outside-toplevel
+
+  if audio_path.startswith(("http://", "https://")):
+    with urllib.request.urlopen(audio_path, timeout=60) as resp:
+      raw = resp.read(_MAX_AUDIO_DOWNLOAD_BYTES + 1)
+    if len(raw) > _MAX_AUDIO_DOWNLOAD_BYTES:
+      raise ValueError(f"Audio URL {audio_path!r} exceeds {_MAX_AUDIO_DOWNLOAD_BYTES} bytes.")
+    source = io.BytesIO(raw)
+  else:
+    source = audio_path
+  data, sr = _read_wav_scipy(source)
+
+  if data.ndim > 1:
+    data = np.mean(data, axis=-1)
+  if sr != sampling_rate:
+    gcd = math.gcd(int(sr), int(sampling_rate))
+    data = signal.resample_poly(data, int(sampling_rate) // gcd, int(sr) // gcd).astype(np.float32)
+  return np.asarray(data, dtype=np.float32)
+
+
 # --- Profiler ---
 def profiler_enabled(config):
-  return bool(getattr(config, "enable_profiler", False)) and jax.process_index() == 0
+  return bool(config.enable_profiler) and jax.process_index() == 0
 
 
 class Profiler:
@@ -46,11 +99,11 @@ class Profiler:
 
   def start(self):
     """Start a JAX trace if profiling is enabled on this process."""
-    if not profiler_enabled(self.config):
+    if not profiler_enabled(self.config.trainer):
       return
-    log_dir = getattr(self.config, "tensorboard_dir", "")
+    log_dir = self.config.checkpoint.tensorboard_dir
     if not log_dir or log_dir.startswith("gs://"):
-      run_name = getattr(self.config, "run_name", "run")
+      run_name = self.config.run_name or "run"
       log_dir = os.path.join("/tmp/profiler_traces", run_name)
     if self.session_name:
       log_dir = os.path.join(log_dir, self.session_name)
@@ -63,9 +116,9 @@ class Profiler:
     """Stop the active trace and upload it to GCS if tensorboard_dir is a gs:// path."""
     if self._active == "jax":  # pylint: disable=too-many-nested-blocks
       jax.profiler.stop_trace()
-      trace_dir = getattr(self.config, "tensorboard_dir", "")
+      trace_dir = self.config.checkpoint.tensorboard_dir
       if trace_dir.startswith("gs://"):
-        run_name = getattr(self.config, "run_name", "run")
+        run_name = self.config.run_name or "run"
         local_dir = os.path.join("/tmp/profiler_traces", run_name)
         if os.path.exists(local_dir):
           try:
@@ -142,6 +195,194 @@ def _restored_component(restored_checkpoint, component: str, model_cls):
 def _to_int_path(path: tuple) -> tuple:
   """Restored checkpoints key NNX list indices as strings ("0"); NNX state uses ints."""
   return tuple(int(p) if isinstance(p, str) and p.isdigit() else p for p in path)
+
+
+def resolve_flash_block_sizes(config: dict):
+  """Returns Tokamax `BlockSizes` when `attention == 'flash'` and `flash_block_sizes` is set, else None."""
+  fbs = config.get("flash_block_sizes")
+  if config.get("attention") != "flash" or not fbs:
+    return None
+  if isinstance(fbs, dict):
+    # Lazy import: tokamax is an optional TPU-only dependency.
+    from maxtext.m3.models.wan.utils_wan import BlockSizes  # pylint: disable=import-outside-toplevel
+
+    return BlockSizes(
+        block_q=fbs["block_q"],
+        block_kv_compute=fbs["block_kv_compute"],
+        block_kv=fbs["block_kv"],
+        block_q_dkv=fbs["block_q_dkv"],
+        block_kv_dkv=fbs["block_kv_dkv"],
+        block_kv_dkv_compute=fbs["block_kv_dkv_compute"],
+        use_fused_bwd_kernel=True,
+    )
+  return fbs
+
+
+def merge_component_config(model_cls, yml_config: dict, checkpoint_config: dict) -> dict:
+  """Merges YAML and checkpoint configs for `model_cls`, with checkpoint values taking precedence.
+
+  Logs a warning if any shared `model_cls.__init__` argument differs between YAML and checkpoint, and
+  converts `flash_block_sizes` to `BlockSizes` when `attention == 'flash'`.
+  """
+  from maxtext.checkpoint_conversion.to_maxtext_diffusers import model_init_config  # pylint: disable=import-outside-toplevel
+
+  yml_init = model_init_config(model_cls, yml_config)
+  ckpt_init = model_init_config(model_cls, checkpoint_config)
+
+  def _norm(v):
+    return tuple(v) if isinstance(v, list) else v
+
+  diffs = {
+      k: (yml_init[k], ckpt_init[k])
+      for k in sorted(yml_init.keys() & ckpt_init.keys())
+      if _norm(yml_init[k]) != _norm(ckpt_init[k])
+  }
+  if diffs:
+    details = ", ".join(f"{k}: yml={yml_v!r} vs checkpoint={ckpt_v!r}" for k, (yml_v, ckpt_v) in diffs.items())
+    max_logging.log(f"WARNING: Checkpoint config overrides YAML config for {model_cls.__name__}: {details}")
+  merged = {**yml_init, **ckpt_init}
+  if "flash_block_sizes" in merged:
+    merged["flash_block_sizes"] = resolve_flash_block_sizes(merged)
+  return merged
+
+
+class KVCacheUpdateMode(enum.IntEnum):
+  """Cache write policy for one chunk-autoregressive diffusion forward step."""
+
+  READ_ONLY = 0  # Intermediate denoising step: attend to cache without modifying it.
+  COMMIT_PRED = 1  # Final step of a predicted chunk: commit and mark slots as predicted.
+  COMMIT_OBS = 2  # Observed ground-truth chunk: commit and mark slots as non-predicted.
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass
+class RollingKVCache:
+  """Functional per-layer rolling KV cache pool for autoregressive chunked diffusion rollouts.
+
+  Shapes:
+    k, v: `(num_layers, B, total_tokens, num_heads, head_dim)`
+    mask: `(total_tokens,)` bool (True where slot holds a valid cached KV)
+    slot_id: `(total_tokens,)` int32 (monotonic write ID, -1 when free)
+    is_pred: `(total_tokens,)` bool (True for predicted-chunk entries)
+  """
+
+  k: jax.Array
+  v: jax.Array
+  mask: jax.Array
+  slot_id: jax.Array
+  is_pred: jax.Array
+
+  def allocate_slots(self, key_size: int) -> jax.Array:
+    """Selects `key_size` free slots first (in index order), then evicts oldest used slots by `slot_id`."""
+    total = self.mask.shape[0]
+    idx = jnp.arange(total, dtype=jnp.int32)
+    # Free slots get negative keys `idx - total` (preserving ascending index order);
+    # used slots get non-negative keys `slot_id` (evicting oldest first).
+    sort_key = jnp.where(self.mask, self.slot_id.astype(jnp.int32), (idx - total).astype(jnp.int32))
+    return jnp.argsort(sort_key, stable=True)[:key_size]
+
+  def commit(
+      self,
+      new_k_layers: Sequence[jax.Array],
+      new_v_layers: Sequence[jax.Array],
+      cache_slots: jax.Array,
+      *,
+      is_pred: bool,
+  ) -> "RollingKVCache":
+    """Returns a new cache with `new_k_layers`/`new_v_layers` committed into `cache_slots`."""
+    next_id = jnp.where(jnp.any(self.mask), jnp.max(jnp.where(self.mask, self.slot_id, -1)) + 1, 0)
+    return RollingKVCache(
+        k=jnp.stack(new_k_layers, axis=0),
+        v=jnp.stack(new_v_layers, axis=0),
+        mask=self.mask.at[cache_slots].set(True),
+        slot_id=self.slot_id.at[cache_slots].set(next_id.astype(jnp.int32)),
+        is_pred=self.is_pred.at[cache_slots].set(is_pred),
+    )
+
+  def clear_pred(self) -> "RollingKVCache":
+    """Returns a new cache with predicted-chunk slots marked free."""
+    return dataclasses.replace(self, mask=jnp.where(self.is_pred, False, self.mask))
+
+
+def create_empty_kv_cache(
+    num_layers: int,
+    batch_size: int,
+    attn_window: int,
+    latent_token_per_chunk: int,
+    action_token_per_chunk: int,
+    num_heads: int,
+    head_dim: int,
+    dtype: jnp.dtype = jnp.bfloat16,
+) -> RollingKVCache:
+  """Allocates an empty functional rolling KV cache for chunk-autoregressive diffusion."""
+  total_tokens = (attn_window // 2) * latent_token_per_chunk + (attn_window // 2) * action_token_per_chunk
+  return RollingKVCache(
+      k=jnp.zeros((num_layers, batch_size, total_tokens, num_heads, head_dim), dtype=dtype),
+      v=jnp.zeros((num_layers, batch_size, total_tokens, num_heads, head_dim), dtype=dtype),
+      mask=jnp.zeros((total_tokens,), dtype=jnp.bool_),
+      slot_id=jnp.full((total_tokens,), -1, dtype=jnp.int32),
+      is_pred=jnp.zeros((total_tokens,), dtype=jnp.bool_),
+  )
+
+
+def clear_pred_kv_cache(cache: RollingKVCache) -> RollingKVCache:
+  """Marks predicted-chunk slots as free (delegates to `cache.clear_pred()`)."""
+  return cache.clear_pred()
+
+
+def denoise_flow_chunk(
+    latents: jax.Array,
+    timesteps: np.ndarray,
+    step_fn: Callable[[jax.Array, jax.Array, object, bool], Tuple[jax.Array, object]],
+    scheduler,
+    scheduler_state,
+    kv_cache,
+    *,
+    guidance_scale: float,
+    use_cfg: bool,
+    pred_to_latent_fn: Callable[[jax.Array], jax.Array],
+    cond_frame: Optional[jax.Array] = None,
+    input_mask: Optional[jax.Array] = None,
+) -> Tuple[jax.Array, object]:
+  """Runs one chunk-wise autoregressive flow-matching denoising loop with optional CFG and KV-cache commit.
+
+  On every intermediate step (`step_idx < len(timesteps) - 1`), calls `step_fn(lat_cfg, t_cfg, kv_cache, False)`
+  in read-only cache mode, applies CFG, and advances `latents` via `scheduler.step`. On the final clean step
+  (`t = 0`), calls `step_fn(..., True)` to commit the clean chunk into `kv_cache`.
+  """
+  bsz = latents.shape[0]
+  num_frames = latents.shape[2]
+  for step_idx, t_val in enumerate(timesteps):
+    last_step = step_idx == len(timesteps) - 1
+    t_arr = jnp.full((bsz, num_frames), float(t_val), dtype=jnp.float32)
+    lat_in = latents
+    if cond_frame is not None:
+      lat_in = lat_in.at[:, :, 0:1].set(cond_frame)
+      t_arr = t_arr.at[:, 0:1].set(0.0)
+    if input_mask is not None:
+      lat_in = jnp.where(input_mask, lat_in, jnp.zeros_like(lat_in))
+    lat_cfg = jnp.concatenate([lat_in, lat_in], axis=0) if use_cfg else lat_in
+    t_cfg = jnp.concatenate([t_arr, t_arr], axis=0) if use_cfg else t_arr
+
+    pred, kv_cache = step_fn(lat_cfg, t_cfg, kv_cache, last_step)
+    if not last_step:
+      pred = pred_to_latent_fn(pred)
+      if guidance_scale > 1.0:
+        pred = pred[bsz:] + guidance_scale * (pred[:bsz] - pred[bsz:])
+      else:
+        pred = pred[:bsz]
+      latents = scheduler.step(
+          scheduler_state,
+          pred.astype(jnp.float32),
+          jnp.asarray(t_val, dtype=jnp.float32),
+          latents.astype(jnp.float32),
+          return_dict=False,
+      )[0].astype(latents.dtype)
+    if cond_frame is not None:
+      latents = latents.at[:, :, 0:1].set(cond_frame)
+  if input_mask is not None:
+    latents = jnp.where(input_mask, latents, jnp.zeros_like(latents))
+  return latents, kv_cache
 
 
 class DiffusionPipeline:
@@ -230,7 +471,7 @@ class DiffusionPipeline:
     """
     if restored_checkpoint is None:
       if checkpoint_dir is None:
-        checkpoint_dir = getattr(config, "checkpoint_directory", None) or getattr(config, "checkpoint_dir", None)
+        checkpoint_dir = config.checkpoint.checkpoint_directory
       if not checkpoint_dir:
         raise ValueError(
             "checkpoint_directory is required: convert the model first with"

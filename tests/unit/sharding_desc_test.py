@@ -25,7 +25,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from maxtext.common.common_types import ShardMode
-from maxtext.utils.sharding import _get_sharding_desc, maybe_shard_with_name
+from maxtext.utils.sharding import _get_sharding_desc, clear_input_shardings_dump, maybe_shard_with_name
 
 
 def _make_single_device_mesh():
@@ -243,12 +243,9 @@ class TestMaybeShardWithNameDebugSharding(unittest.TestCase):
     self.mesh = _make_single_device_mesh()
     self.named_sharding = NamedSharding(self.mesh, P())
     self.inputs = jnp.ones((4, 4))
-    # Reset the module-level log-deduplication cache before each test.
-    # sharding_module._LOGGED_ACTIVATION_SHARDINGS.clear()
-
-  def tearDown(self):
-    # sharding_module._LOGGED_ACTIVATION_SHARDINGS.clear()
-    pass
+    # The log-dedup cache is module-global, so an earlier test in the same process would swallow this test's logs.
+    clear_input_shardings_dump()
+    self.addCleanup(clear_input_shardings_dump)
 
   @mock.patch("jax.lax.with_sharding_constraint")
   def test_no_log_when_debug_sharding_false(self, mock_wsc):

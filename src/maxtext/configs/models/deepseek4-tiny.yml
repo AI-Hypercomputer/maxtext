@@ -31,6 +31,9 @@ normalization_layer_epsilon: 1.0e-6
 
 # --- V4 Specific Architectural Keys ---
 decoder_block: "deepseek4"
+# Packed sequences are not supported yet (unaligned document offsets shift
+# compression blocks and RoPE positions).
+packing: false
 mhc_expansion_rate: 4
 first_num_hash_layers: 3
 indexer_head_dim: 32

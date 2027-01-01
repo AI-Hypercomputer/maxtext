@@ -17,7 +17,57 @@
 
 import math
 
-from maxtext.common import checkpointing
+
+def _steps_for_stage(samples_per_increment: float, global_batch_size: int) -> int:
+  """Exact number of `RampupBatchManager.update()` calls at `global_batch_size` to reach `samples_per_increment`."""
+  steps = max(1, math.ceil(samples_per_increment / global_batch_size))
+  while steps > 1 and (steps - 1) * global_batch_size >= samples_per_increment:
+    steps -= 1
+  while steps * global_batch_size < samples_per_increment:
+    steps += 1
+  return steps
+
+
+def get_rampup_stage_schedule(config) -> tuple[tuple[int, int], ...]:
+  """Computes `(stage_end_step, stage_global_batch_size)` for each active rampup stage.
+
+  Each entry covers 0-indexed training steps in `[prev_stage_end_step, stage_end_step)`
+  with the global batch size sliced by `RampUpDataLoader.load_next_batch` before
+  `RampupBatchManager.update()` advances state for the following step.
+
+  Args:
+    config: MaxText configuration containing batch-size rampup parameters.
+
+  Returns:
+    Tuple of `(stage_end_step, stage_global_batch_size)` pairs, or `()` if inactive.
+  """
+  if not config.enable_rampup_batch_size:
+    return ()
+  num_devices = int(config.num_target_devices)
+  if num_devices <= 0:
+    return ()
+  diff_batch_size = config.per_device_batch_size - config.per_device_batch_size_start
+  num_increments = diff_batch_size // config.per_device_batch_size_increment
+  global_batch_size_start = int(round(num_devices * config.per_device_batch_size_start))
+  global_batch_size_end = int(round(num_devices * config.per_device_batch_size))
+  increment = int(round(num_devices * config.per_device_batch_size_increment))
+  if (
+      num_increments <= 0
+      or global_batch_size_start <= 0
+      or increment <= 0
+      or global_batch_size_start >= global_batch_size_end
+  ):
+    return ()
+
+  samples_per_increment = config.global_rampup_samples / num_increments
+  stages: list[tuple[int, int]] = []
+  cumulative_steps = 0
+  current_global_batch_size = global_batch_size_start
+  while current_global_batch_size < global_batch_size_end:
+    cumulative_steps += _steps_for_stage(samples_per_increment, current_global_batch_size)
+    stages.append((cumulative_steps, current_global_batch_size))
+    current_global_batch_size = min(current_global_batch_size + increment, global_batch_size_end)
+  return tuple(stages)
 
 
 class RampupBatchManager:
@@ -55,31 +105,18 @@ class RampupBatchManager:
     num_increments = diff_batch_size // config.per_device_batch_size_increment
     self.samples_per_increment = config.global_rampup_samples / num_increments
     num_devices = int(config.num_target_devices)
-    self.global_batch_size_end = int(num_devices * config.per_device_batch_size)
-    self.global_batch_size_start = int(num_devices * config.per_device_batch_size_start)
-    self.increment = int(num_devices * config.per_device_batch_size_increment)
+    self.global_batch_size_end = int(round(num_devices * config.per_device_batch_size))
+    self.global_batch_size_start = int(round(num_devices * config.per_device_batch_size_start))
+    self.increment = int(round(num_devices * config.per_device_batch_size_increment))
     self.global_rampup_samples = config.global_rampup_samples
     self.global_batch_size_current = self.global_batch_size_start
     self.total_rampup_steps = self._compute_total_rampup_steps(config)
     self.total_used_samples = 0
 
   def _compute_total_rampup_steps(self, config):
-    """Compute total number of rampup steps"""
-    batch_size_start = config.per_device_batch_size_start
-    batch_size_end = config.per_device_batch_size
-    batch_size_increment = config.per_device_batch_size_increment
-    diff_batch_size = batch_size_end - batch_size_start
-    num_increments = diff_batch_size // batch_size_increment
-    rampup_samples = config.global_rampup_samples / config.num_target_devices
-    rampup_samples_per_increment = rampup_samples / num_increments
-    total_rampup_steps = 0
-    current_batch_size = batch_size_start
-
-    while current_batch_size < batch_size_end:
-      steps_for_this_stage = math.ceil(rampup_samples_per_increment / current_batch_size)
-      total_rampup_steps += steps_for_this_stage
-      current_batch_size += batch_size_increment
-    return total_rampup_steps
+    """Compute total number of rampup steps."""
+    stages = get_rampup_stage_schedule(config)
+    return stages[-1][0] if stages else 0
 
   def _recover_states(self, step_num):
     """Recover the number of samples already used"""
@@ -102,13 +139,9 @@ class RampupBatchManager:
     return self.global_batch_size_current < self.global_batch_size_end
 
 
-def create_rampup_manager(config, checkpoint_manager):
+def create_rampup_manager(config, completed_steps: int):
+  """Creates a RampupBatchManager recovered to `completed_steps`."""
   if not config.enable_rampup_batch_size:
     return None
 
-  # Current step default as -1 if no checkpoint exists
-  current_step = -1
-  if checkpoint_manager and checkpointing.latest_step(checkpoint_manager):
-    current_step = checkpointing.latest_step(checkpoint_manager)
-
-  return RampupBatchManager(config, current_step)
+  return RampupBatchManager(config, int(completed_steps))

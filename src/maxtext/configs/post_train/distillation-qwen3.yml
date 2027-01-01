@@ -53,6 +53,7 @@ save_checkpoint_on_completion: True
 # Global Batch Size = per_device_batch_size * num_devices * gradient_accumulation_steps
 per_device_batch_size: 1
 gradient_accumulation_steps: 1
+use_tunix_gradient_accumulation: true
 
 
 # --- Learning Rate Schedule ---

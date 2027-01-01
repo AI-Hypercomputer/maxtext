@@ -806,7 +806,7 @@ def preprocess_mm_data_qwen3_omni(config):
     processor_outputs.num_videos = 1  # Only one video for now.
 
   if config.video_path and config.use_audio_in_video:
-    # TODO(hengtaoguo): add support for separate audio files. Now only extract audio from video files.
+    # TODO: add support for separate audio files. Now only extract audio from video files.
     mt_audio = mm_utils.load_audio(config.video_path, sample_rate=SAMPLE_RATE)
     mt_audio, mt_audio_mask = pre_process_audio_qwen3_omni(mt_audio)
     processor_outputs.audio_values = mt_audio
@@ -968,13 +968,14 @@ def get_dummy_image_shape_for_init_qwen3_omni(batch_size):
   return image_shape
 
 
-def get_dummy_audio_shape_for_init_qwen3_omni(config):
+def get_dummy_audio_shape_for_init_qwen3_omni(config, batch_size: int | None = None):
   """Return the shape of the dummy audio for Qwen3-Omni model's initialization."""
   # Audio shape: (batch, num_mel_bins, audio_length)
   # audio_length must be divisible by n_window * 2
   chunk_size = config.n_window_for_audio * 2
   audio_length = chunk_size * 4  # 4 chunks
-  audio_shape = (config.micro_batch_size_to_train_on, config.num_mel_bins_for_audio, audio_length)
+  bsz = config.micro_batch_size_to_train_on if batch_size is None else batch_size
+  audio_shape = (bsz, config.num_mel_bins_for_audio, audio_length)
   return audio_shape
 
 

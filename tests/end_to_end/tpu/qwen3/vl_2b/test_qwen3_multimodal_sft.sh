@@ -10,7 +10,7 @@
 # Usage:
 # export HF_TOKEN=<your Hugging Face access token>
 # export RUN_ID=$(date +%Y-%m-%d-%H-%M-%S)
-# bash test_qwen3_to_mt.sh $RUN_ID true
+# bash tests/end_to_end/cpu/qwen3/vl_2b/test_qwen3_to_mt.sh $RUN_ID true
 # bash test_qwen3_multimodal_sft.sh $RUN_ID
 
 # Note: You can stop at any step if you just want to run part of the flow.
@@ -28,33 +28,26 @@ MULTIMODAL_UNSCANNED_CKPT_PATH=${BASE_OUTPUT_DIRECTORY}/to_maxtext/unscanned_mul
 # Non-Googlers please remember to point `DATASET_PATH` to the GCS bucket where you have your training data
 export DATASET_PATH=gs://maxtext-dataset
 
-# Ensure JetStream and dependencies are installed for inference.decode
-if ! python3 -c "import jetstream" &>/dev/null; then
-    python3 -m src.dependencies.scripts.install_pre_train_extra_deps --with-tf
-fi
-
-# Step 2: Run inference on the original checkpoint converted from Hugging Face
-python3 -m maxtext.inference.decode \
+# Step 1: Run inference on the original checkpoint converted from Hugging Face
+# use_chat_template inserts the <|image_pad|> placeholder for the image.
+# max_num_batched_tokens keeps the image prompt in one prefill step; TPU does not support splitting it.
+# decode_sampling_temperature=0.0 (greedy decoding) keeps the output reproducible.
+python3 -m maxtext.inference.vllm_decode \
     model_name=${MODEL_NAME} \
     load_parameters_path=${MULTIMODAL_UNSCANNED_CKPT_PATH} \
-    per_device_batch_size=1 \
-    run_name=${run_id} \
-    max_prefill_predict_length=4096 \
-    max_target_length=4200 \
-    steps=1 \
-    async_checkpointing=false \
-    scan_layers=false \
+    vllm_hf_overrides='{architectures: ["MaxTextForCausalLM"]}' \
     use_multimodal=true \
-    tokenizer_type=huggingface \
-    prompt=\'Describe\ image\ \<start_of_image\>\' \
-    image_path=\'tests/assets/test_image.jpg\' \
-    attention=\'dot_product\' \
-    checkpoint_storage_use_zarr3=False \
-    checkpoint_storage_use_ocdbt=False \
-    enable_single_controller=${use_pathways} \
-    skip_jax_distributed_system=True
+    use_chat_template=True \
+    prompt="Describe this image." \
+    image_path=tests/assets/test_image.jpg \
+    max_target_length=2048 \
+    max_num_batched_tokens=16384 \
+    decode_sampling_temperature=0.0 \
+    weight_dtype=bfloat16 \
+    scan_layers=false \
+    enable_single_controller=${use_pathways}
 
-# Step 3: Run SFT on the MaxText checkpoint on ChartQA dataset
+# Step 2: Run SFT on the MaxText checkpoint on ChartQA dataset
 python -m maxtext.trainers.post_train.sft.train_sft_native "${MAXTEXT_CONFIGS_DIR:-${MAXTEXT_REPO_ROOT:-$PWD}/src/maxtext/configs}"/post_train/sft-vision-chartqa.yml \
     run_name=${run_id} \
     model_name=${MODEL_NAME} \
@@ -77,23 +70,19 @@ python -m maxtext.trainers.post_train.sft.train_sft_native "${MAXTEXT_CONFIGS_DI
     enable_single_controller=${use_pathways} \
     grain_worker_count=0
 
-# Step 4: Run inference on the checkpoint generated from the previous run
-python3 -m maxtext.inference.decode \
+# Step 3: Run inference on the checkpoint generated from the previous run
+# Same arguments as Step 1, except load_parameters_path.
+python3 -m maxtext.inference.vllm_decode \
     model_name=${MODEL_NAME} \
     load_parameters_path=${BASE_OUTPUT_DIRECTORY}/multimodal/sft/${run_id}/checkpoints/1/items \
-    per_device_batch_size=1 \
-    run_name=${run_id} \
-    max_prefill_predict_length=4096 \
-    max_target_length=4200 \
-    steps=1 \
-    async_checkpointing=false \
-    scan_layers=false \
+    vllm_hf_overrides='{architectures: ["MaxTextForCausalLM"]}' \
     use_multimodal=true \
-    tokenizer_type=huggingface \
-    prompt=\'Describe\ image\ \<start_of_image\>\' \
-    image_path=\'tests/assets/test_image.jpg\' \
-    attention=\'dot_product\' \
-    checkpoint_storage_use_zarr3=False \
-    checkpoint_storage_use_ocdbt=False \
-    enable_single_controller=${use_pathways} \
-    skip_jax_distributed_system=True
+    use_chat_template=True \
+    prompt="Describe this image." \
+    image_path=tests/assets/test_image.jpg \
+    max_target_length=2048 \
+    max_num_batched_tokens=16384 \
+    decode_sampling_temperature=0.0 \
+    weight_dtype=bfloat16 \
+    scan_layers=false \
+    enable_single_controller=${use_pathways}

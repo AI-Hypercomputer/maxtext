@@ -187,9 +187,26 @@ def convert_model(input_path: str, output_path: str, cache_file_num: int = 2):
         else:
           print(f"\nWarning: scale missing for {name}. Keeping original tensor.")
           new_state_dict[name] = tensor
-      elif name.endswith(("e_score_correction_bias", "gate.bias", "tid2eid")):
-        # Keep router bias and integer tid2eid ids in their source dtype: bf16
-        # rounds the fp32 router bias and integer ids above 256.
+      elif name.endswith(
+          (
+              "e_score_correction_bias",
+              "gate.bias",
+              "tid2eid",
+              ".hc_attn_fn",
+              ".hc_attn_base",
+              ".hc_attn_scale",
+              ".hc_ffn_fn",
+              ".hc_ffn_base",
+              ".hc_ffn_scale",
+              "hc_head_fn",
+              "hc_head_base",
+              "hc_head_scale",
+              ".attn_sink",
+              ".compressor.ape",
+          )
+      ):
+        # Keep router bias, integer tid2eid ids, and DeepSeek-V4 mHC, attn_sink, and compressor ape
+        # tensors in their source dtype: bf16 rounds fp32 precision and integer ids above 256.
         new_state_dict[name] = tensor
       else:
         # Keep other non-quantized tensors (like embeds, layer norms) intact in BF16

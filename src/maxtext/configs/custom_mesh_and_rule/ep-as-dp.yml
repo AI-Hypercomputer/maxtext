@@ -71,13 +71,18 @@ logical_axis_rules: [
                       ['activation_batch', ['data', 'fsdp', 'fsdp_transpose', 'expert']],
                       ['activation_length', []],
                       ['activation_norm_length', []],
+                      ['activation_norm_length_routed', []],
                       ['activation_embed', []],
+                      ['activation_embed_routed', []],
                       ['activation_stage', []],
                       # General Weights
                       ['mlp', ['fsdp_transpose']],
                       ['embed', ['fsdp', 'fsdp_transpose']],
                       ['embed', ['fsdp']],
                       ['embed_attn', ['fsdp', 'fsdp_transpose']],
+                      # Placed after embed_attn so o_b_proj ('o_lora_up_proj', 'embed_attn') keeps fsdp_transpose.
+                      ['o_lora_up_proj', ['fsdp']],
+                      ['engram_vocab', ['fsdp', 'fsdp_transpose', 'expert']],
                       # ==========================================
                       # Deprecated / Scheduled for Removal
                       # ==========================================

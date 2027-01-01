@@ -1,0 +1,98 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# LingBot-VA base (robbyant/lingbot-va-base), image-to-video-and-action (I2VA) configuration
+# (nested schema matching `DiffusionConfig`, inheriting shared Wan defaults).
+
+defaults:
+  - ../../wan/configs/wan
+  - _self_
+
+pipeline:
+  pretrained_model_name_or_path: "robbyant/lingbot-va-base"
+  model_name: lingbot-va
+  model_type: "I2VA"
+  supported_types: ["I2VA"]
+  pipeline_class: maxtext.m3.diffuser_pipelines.lingbot_va_pipeline.LingBotVAPipeline
+  prompt: "Pick the green cube and place it inside the blue box"
+  prompt_2: ""
+  negative_prompt: ""
+  height: 256
+  width: 256
+  num_frames: 40
+  fps: 10
+  # LingBot-VA I2VA rollout parameters
+  frame_chunk_size: 4
+  num_chunks_to_infer: 10
+  attn_window: 30
+  action_per_frame: 8
+  obs_cam_keys: ["observation.images.top", "observation.images.wrist"]
+  used_action_channel_ids: [0, 1, 2, 3, 4, 28]
+  norm_stat: null
+  input_img_path: ""
+  save_actions_path: ""
+
+transformer:
+  transformer_class: maxtext.m3.models.lingbot_va.transformer_lingbot_va.LingBotVATransformer
+  num_attention_heads: 24
+  in_channels: 48
+  out_channels: 48
+  action_dim: 30
+  ffn_dim: 14336
+  num_layers: 30
+  pos_embed_seq_len: null
+  scan_layers: False
+  attention: "dot_product"
+
+autoencoder:
+  base_dim: 160
+  decoder_base_dim: 256
+  z_dim: 48
+  is_residual: True
+  in_channels: 12
+  out_channels: 12
+  patch_size: 2
+  scale_factor_temporal: 4
+  scale_factor_spatial: 16
+  # Per-channel latent statistics (z_dim=48) from robbyant/lingbot-va-base vae/config.json.
+  latents_mean: [
+    -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557, -0.1382, 0.0542, 0.2813, 0.0891,
+    0.157, -0.0098, 0.0375, -0.1825, -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108, -0.2158, 0.2502,
+    -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.123, -0.0313, -0.1649, 0.0117, 0.0723,
+    -0.2839, -0.2083, -0.052, 0.3748, 0.0152, 0.1957, 0.1433, -0.2944, 0.3573, -0.0548, -0.1681, -0.0667,
+  ]
+  latents_std: [
+    0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.499, 0.4818, 0.5013, 0.8158, 1.0344, 0.5894, 1.0901,
+    0.6885, 0.6165, 0.8454, 0.4978, 0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
+    0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093, 0.5709, 0.6065, 0.6415, 0.4944,
+    0.5726, 1.2042, 0.5458, 1.6887, 0.3971, 1.06, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
+  ]
+
+scheduler:
+  scheduler_type: "flow_match"
+  flow_shift: 5.0
+  action_flow_shift: 1.0
+  guidance_scale: 5.0
+  action_guidance_scale: 1.0
+  num_inference_steps: 20
+  action_num_inference_steps: 10
+
+device:
+  dcn_context_parallelism: 1
+  ici_data_parallelism: 1
+  ici_context_parallelism: 1
+  ici_tensor_parallelism: -1
+
+trainer:
+  seed: 0

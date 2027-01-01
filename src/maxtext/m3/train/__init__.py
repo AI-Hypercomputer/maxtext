@@ -18,7 +18,10 @@ Planned modules:
   * `state.py` — optimizer construction.
   * `loss.py` — cross entropy plus auxiliary losses.
   * `step.py` — train/eval step functions.
+  * `setup.py` — shared model/optimizer setup, `batch_spec`, `loss_fn`, and `train_step`.
+  * `aot_estimator.py` — abstract sharding verifier and `AbstractMesh` AOT setup utilities.
   * `loop.py` — training loop and infrastructure composition site.
+  * `loop_diffusers.py` — the diffusion (flow-matching) training loop (Wan 2.x).
 
 m3 models are drivable by two things: this loop, and the existing
 `maxtext.training_engine.maxtext_engine` (which the RL stack targets). Anything

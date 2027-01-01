@@ -15,7 +15,7 @@
 """FLOPs calculation per device for GLM-5.3-Flash training."""
 
 from typing import Any
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.models.glm5_3_flash import glm5_config
 
 
 def calculate_glm5_3_flash_tflops_per_device(
@@ -48,7 +48,7 @@ def calculate_glm5_3_flash_tflops_per_device(
   Returns:
     (total_tflops, learnable_weight_tflops, attention_tflops)
   """
-  glm_cfg = glm5_config.Glm5Config.from_maxtext_config(config)
+  glm_cfg = glm5_config.Glm5ModelConfig.from_config(config)
 
   b_dim = config.per_device_batch_size
   s_dim = config.max_target_length
@@ -57,9 +57,7 @@ def calculate_glm5_3_flash_tflops_per_device(
   vocab_size = glm_cfg.vocab_size
 
   num_layers = glm_cfg.num_hidden_layers
-  if glm_cfg.layer_types is None:
-    raise ValueError("layer_types must not be None on Glm5Config.")
-  layer_types = glm_cfg.layer_types
+  layer_types = glm_cfg.resolved_layer_types
   num_kda_layers = sum(1 for lt in layer_types if lt == "linear_attention")
   num_mla_layers = sum(1 for lt in layer_types if lt == "full_attention")
 
@@ -71,7 +69,7 @@ def calculate_glm5_3_flash_tflops_per_device(
   embedding_flops = 2 * batch_len * emb_dim * vocab_size
 
   # 2. 4-stream mHC (2 mHC blocks per layer: attn_hc and ffn_hc)
-  hc_mult = glm_cfg.mhc_expansion_rate
+  hc_mult = glm_cfg.hc_mult
   mix = (2 + hc_mult) * hc_mult
   mhc_block_flops = 2 * batch_len * emb_dim * (hc_mult * mix + hc_mult * hc_mult)
   total_mhc_flops = 2 * mhc_block_flops * num_layers

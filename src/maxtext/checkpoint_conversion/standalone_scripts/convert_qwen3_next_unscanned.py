@@ -159,7 +159,7 @@ def convert_hf_to_maxtext(base_model_path: str, model_size: str, model_params: d
     max_logging.log(f"Loading checkpoint {i+1} of {len(ckpt_paths)} ...")
     with safe_open(ckpt_path, framework="pt", device="cpu") as f:
       for key in f.keys():
-        # Follow up for @rbierneni: Skipping mtp weights until verified
+        # Follow up: Skipping mtp weights until verified
         if key.startswith("model.") or key.startswith("lm_head."):
           chkpt_vars[key] = f.get_tensor(key)
 

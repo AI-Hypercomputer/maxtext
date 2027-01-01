@@ -37,6 +37,7 @@ import jax  # pylint: disable=wrong-import-position
 import jax.numpy as jnp  # pylint: disable=wrong-import-position
 import numpy as np  # pylint: disable=wrong-import-position
 import pytest  # pylint: disable=wrong-import-position
+from flax import nnx  # pylint: disable=wrong-import-position
 from flax import traverse_util  # pylint: disable=wrong-import-position
 
 from maxtext.common.common_types import get_weight_dtype
@@ -48,7 +49,11 @@ from maxtext.integration.vllm.weight_converter import (
     Rule,
     WeightConverter,
     MODEL_TO_CONVERSION_RULES,
+    _compute_aligned_pspec,
     _group_plan,
+    _pspec_mesh_shape,
+    _to_pure_dict,
+    _triggers_tpu_compact_tile_bitcast_bug,
 )
 
 pytestmark = pytest.mark.post_training
@@ -322,6 +327,125 @@ class MoEFusionTest(unittest.TestCase):
     self.assertIn("wi_0", moe)
     self.assertIn("wi_1", moe)
     self.assertNotIn("wi", moe)
+
+  def test_shared_expert_mlp_fusion_in_target_and_target_free_modes(self):
+    """Tests fusing MlpBlock (`shared_expert`) `wi_0`/`wi_1` into 3D `wi` (`(emb, 2, mlp)`)."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    for slot in range(CYCLE):
+      base = (slot + 1) * 2000
+      source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]["shared_expert"] = {
+          "wi_0": {
+              "kernel": _scanned(EMB, MOE_DIM, offset=base),
+              "kernel_scale": _scanned(1, MOE_DIM, offset=base + 10),
+          },
+          "wi_1": {
+              "kernel": _scanned(EMB, MOE_DIM, offset=base + 20),
+              "kernel_scale": _scanned(1, MOE_DIM, offset=base + 30),
+          },
+          "wo": {
+              "kernel": _scanned(MOE_DIM, EMB, offset=base + 40),
+              "kernel_scale": _scanned(1, EMB, offset=base + 50),
+          },
+      }
+    for layer in range(NUM_LAYERS):
+      target["decoder"][f"layers_{layer}"]["moe_block"]["shared_expert"] = {
+          "wi": {
+              "kernel": _arr(EMB, 2, MOE_DIM),
+              "kernel_scale": _arr(1, 2, MOE_DIM),
+          },
+          "wo": {
+              "kernel": _arr(MOE_DIM, EMB),
+              "kernel_scale": _arr(1, EMB),
+          },
+      }
+
+    out = MaxTextToMaxTextConverter(_config()).convert(source, target)
+    se0 = out["decoder"]["layers_0"]["moe_block"]["shared_expert"]
+    self.assertEqual(se0["wi"]["kernel"].shape, (EMB, 2, MOE_DIM))
+    self.assertEqual(se0["wi"]["kernel_scale"].shape, (1, 2, MOE_DIM))
+    src_se0 = source["base"]["decoder"]["layers"]["layer_0"]["moe_block"]["shared_expert"]
+    w0_expected = np.asarray(jnp.take(src_se0["wi_0"]["kernel"], 0, axis=SCAN_AXIS))
+    w1_expected = np.asarray(jnp.take(src_se0["wi_1"]["kernel"], 0, axis=SCAN_AXIS))
+    np.testing.assert_array_equal(np.asarray(se0["wi"]["kernel"])[:, 0, :], w0_expected)
+    np.testing.assert_array_equal(np.asarray(se0["wi"]["kernel"])[:, 1, :], w1_expected)
+
+    # Target-free mode fuses only when the rollout opts in with rollout_fused_mlp (prefuse_moe_weights alone does not).
+    cfg_tf = _config(rollout_fused_mlp=True, prefuse_moe_weights=True)
+    out_tf = MaxTextToMaxTextConverter(cfg_tf, prefuse_moe_weights=True).convert(source, target_state=None)
+    out_tf_root = out_tf["base"] if "base" in out_tf else out_tf
+    se0_tf = out_tf_root["decoder"]["layers_0"]["moe_block"]["shared_expert"]
+    self.assertEqual(se0_tf["wi"]["kernel"].shape, (EMB, 2, MOE_DIM))
+    self.assertEqual(se0_tf["wi"]["kernel_scale"].shape, (1, 2, MOE_DIM))
+    out_prefuse = MaxTextToMaxTextConverter(_config(prefuse_moe_weights=True), prefuse_moe_weights=True).convert(
+        source, target_state=None
+    )
+    se0_prefuse = (out_prefuse["base"] if "base" in out_prefuse else out_prefuse)["decoder"]["layers_0"]["moe_block"]
+    self.assertEqual(set(se0_prefuse["shared_expert"]), {"wi_0", "wi_1", "wo"})
+
+  def _shared_expert_per_tensor_trees(self, target_wi_scale_shape):
+    """Source / target trees whose shared_expert wi_0 and wi_1 have distinct per-tensor scales (0.1 and 5.0)."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    for slot in range(CYCLE):
+      base = (slot + 1) * 2000
+      source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]["shared_expert"] = {
+          "wi_0": {"kernel": _scanned(EMB, MOE_DIM, offset=base), "kernel_scale": jnp.full((NUM_BLOCKS,), 0.1)},
+          "wi_1": {"kernel": _scanned(EMB, MOE_DIM, offset=base + 20), "kernel_scale": jnp.full((NUM_BLOCKS,), 5.0)},
+          "wo": {"kernel": _scanned(MOE_DIM, EMB, offset=base + 40), "kernel_scale": _scanned(1, EMB, offset=base + 50)},
+      }
+    for layer in range(NUM_LAYERS):
+      target["decoder"][f"layers_{layer}"]["moe_block"]["shared_expert"] = {
+          "wi": {"kernel": _arr(EMB, 2, MOE_DIM), "kernel_scale": jnp.zeros(target_wi_scale_shape)},
+          "wo": {"kernel": _arr(MOE_DIM, EMB), "kernel_scale": _arr(1, EMB)},
+      }
+    return source, target
+
+  def test_mlp_fusion_keeps_per_branch_per_tensor_scales(self):
+    """Per-tensor wi_0 / wi_1 scales fuse to (1, 2, 1), like `fuse_wi_weights`; one shared () scale is rejected."""
+    want = np.array([[[0.1], [5.0]]], np.float32)
+    source, target = self._shared_expert_per_tensor_trees((1, 2, 1))
+    out = MaxTextToMaxTextConverter(_config()).convert(source, target)
+    wi = out["decoder"]["layers_5"]["moe_block"]["shared_expert"]["wi"]
+    np.testing.assert_allclose(np.asarray(wi["kernel_scale"]), want)
+
+    out_tf = MaxTextToMaxTextConverter(_config(rollout_fused_mlp=True)).convert(source, target_state=None)
+    out_tf = out_tf["base"] if "base" in out_tf else out_tf
+    wi_tf = out_tf["decoder"]["layers_5"]["moe_block"]["shared_expert"]["wi"]
+    np.testing.assert_allclose(np.asarray(wi_tf["kernel_scale"]), want)
+
+    source, target = self._shared_expert_per_tensor_trees(())
+    with self.assertRaisesRegex(ConversionPlanError, "needs one scale per branch"):
+      MaxTextToMaxTextConverter(_config()).convert(source, target)
+
+  def test_unscanned_mlp_fusion(self):
+    """An unscanned MlpBlock (e.g. `mtp_block`) fuses in place; a 1D scale becomes (1, 2, N), a bias (2, N)."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    source["base"]["mtp_block"] = {
+        "mlp": {
+            "wi_0": {"kernel": _arr(EMB, MOE_DIM), "kernel_scale": _arr(MOE_DIM), "bias": _arr(MOE_DIM)},
+            "wi_1": {
+                "kernel": _arr(EMB, MOE_DIM, offset=100),
+                "kernel_scale": _arr(MOE_DIM, offset=100),
+                "bias": _arr(MOE_DIM, offset=100),
+            },
+        }
+    }
+    target["mtp_block"] = {
+        "mlp": {"wi": {"kernel": _arr(EMB, 2, MOE_DIM), "kernel_scale": _arr(1, 2, MOE_DIM), "bias": _arr(2, MOE_DIM)}}
+    }
+    wi = MaxTextToMaxTextConverter(_config()).convert(source, target)["mtp_block"]["mlp"]["wi"]
+    np.testing.assert_array_equal(np.asarray(wi["kernel"])[:, 1, :], np.asarray(_arr(EMB, MOE_DIM, offset=100)))
+    np.testing.assert_array_equal(np.asarray(wi["kernel_scale"])[0, 1], np.asarray(_arr(MOE_DIM, offset=100)))
+    np.testing.assert_array_equal(np.asarray(wi["bias"])[1], np.asarray(_arr(MOE_DIM, offset=100)))
+
+    # Target-free (keys without a scanned `layers` token): same fused layout when the rollout opts in.
+    out_tf = MaxTextToMaxTextConverter(_config(rollout_fused_mlp=True)).convert(source, target_state=None)
+    mlp_tf = (out_tf["base"] if "base" in out_tf else out_tf)["mtp_block"]["mlp"]
+    self.assertEqual(set(mlp_tf), {"wi"})
+    for name in ("kernel", "kernel_scale", "bias"):
+      np.testing.assert_array_equal(np.asarray(mlp_tf["wi"][name], np.float32), np.asarray(wi[name], np.float32))
 
 
 class CoverageValidationTest(unittest.TestCase):
@@ -1516,6 +1640,535 @@ class TargetFreeConversionTest(unittest.TestCase):
     converter = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext", fp8_moe=True)
     with self.assertRaisesRegex(weight_converter.ConversionPlanError, "not an FP8-quantized MoE expert weight"):
       converter.convert(_source_tree(True), target_state=target)
+
+  def test_case_25_target_free_reuses_compiled_groups_and_nested_sharding(self):
+    """Target-free conversion caches per-group JITs and keeps 5D sharding."""
+    cfg = _config(
+        inhomogeneous_layer_cycle_interval=CYCLE,
+        num_decoder_layers=NUM_LAYERS,
+        prefuse_moe_weights=True,
+        kv_tp_size=1,
+        moe_mlp_tp_size=1,
+    )
+    source_1 = _nested_source_tree(True)
+    source_2 = jax.tree.map(lambda x: x * 2.0, source_1)
+
+    converter = weight_converter.WeightConverter(config=cfg, tp=1, rollout_backend="maxtext", fp8_moe=True)
+    with mock.patch.object(
+        weight_converter,
+        "quantize_weight_per_channel",
+        wraps=weight_converter.quantize_weight_per_channel,
+    ) as spy_quant:
+      out_1 = converter.convert(source_1, target_state=None)
+      first_trace_calls = spy_quant.call_count
+      self.assertGreater(first_trace_calls, 0)
+      out_2 = converter.convert(source_2, target_state=None)
+      self.assertEqual(spy_quant.call_count, first_trace_calls)
+
+    direct = converter._direct  # pylint: disable=protected-access
+    compiled_indices = {idx for idx, _, _ in direct._compiled_target_free_groups}  # pylint: disable=protected-access
+    identity_indices = {
+        idx for idx, grp in enumerate(direct._groups) if grp.op == "identity"  # pylint: disable=protected-access
+    }
+    self.assertGreater(len(identity_indices), 0)
+    self.assertTrue(compiled_indices.isdisjoint(identity_indices))
+
+    root_1 = out_1["base"] if "base" in out_1 else out_1
+    root_2 = out_2["base"] if "base" in out_2 else out_2
+    raw_s1 = root_1["decoder"]["layers_0"]["moe_block"]["wi_scale"]
+    raw_s2 = root_2["decoder"]["layers_0"]["moe_block"]["wi_scale"]
+    scale_1 = raw_s1.get_value() if isinstance(raw_s1, nnx.Variable) else raw_s1
+    scale_2 = raw_s2.get_value() if isinstance(raw_s2, nnx.Variable) else raw_s2
+    np.testing.assert_allclose(np.asarray(scale_2), np.asarray(scale_1) * 2.0, rtol=1e-5)
+
+    # Verify rank-5 nested-scan local_layers sharded on moe_dim (axis 4)
+    # resolves n_shards=2 before entering jax.jit when tp=1.
+    devs = jax.devices()
+    if len(devs) >= 2:
+      mesh = jax.sharding.Mesh(np.asarray(devs[:2]), ("tp",))
+      sharded_src = _nested_source_tree(True)
+      local_layers = sharded_src["base"]["decoder"]["layers"]["local_layers"]
+      local_moe = local_layers["moe_block"]
+      spec_5d = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None, None, None, "tp"))
+      local_moe["wi_0"] = jax.device_put(local_moe["wi_0"], spec_5d)
+      local_moe["wi_1"] = jax.device_put(local_moe["wi_1"], spec_5d)
+
+      conv_sharded = weight_converter.WeightConverter(config=cfg, tp=1, rollout_backend="maxtext", fp8_moe=False)
+      out_sharded = conv_sharded.convert(sharded_src, target_state=None)
+      root_sharded = out_sharded["base"] if "base" in out_sharded else out_sharded
+      raw_wi = root_sharded["decoder"]["layers_0"]["moe_block"]["wi"]
+      wi_sharded = raw_wi.get_value() if isinstance(raw_wi, nnx.Variable) else raw_wi
+      wi_0_l0 = np.asarray(local_moe["wi_0"])[:, 0, 0]
+      wi_1_l0 = np.asarray(local_moe["wi_1"])[:, 0, 0]
+      plain_concat = np.concatenate([wi_0_l0, wi_1_l0], axis=-1)
+      self.assertFalse(np.allclose(np.asarray(wi_sharded, dtype=np.float32), plain_concat))
+
+  def test_case_26_rollout_mesh_alignment_default_off_cached_and_multidevice(self):
+    """Default-off is a no-op; enabled aligns identity, scanned, nested, and FP8 scales on 4 devices."""
+    if jax.device_count() < 4:
+      self.skipTest("needs 4 devices; set XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    devices = np.array(jax.devices()[:4]).reshape(2, 2)
+    mesh = jax.sharding.Mesh(devices, ("fsdp", "expert"))
+    pspec = jax.sharding.PartitionSpec
+
+    def _put(arr, spec):
+      return jax.device_put(arr, jax.sharding.NamedSharding(mesh, spec))
+
+    cfg = _config(
+        num_decoder_layers=2,
+        inhomogeneous_layer_cycle_interval=1,
+        param_scan_axis=1,
+        prefuse_moe_weights=False,
+        fp8_moe=True,
+        rollout_weight_dtype="bfloat16",
+    )
+    src_tree = {
+        "base": {
+            # Large identity 2D: (64, 32) bf16 = 4096 B >= 2048 B. (1, 4) -> rollout (2, 1) => (4, 1).
+            "token_embedder": {
+                "embedding": _put(
+                    jnp.arange(64 * 32, dtype=jnp.float32).reshape(64, 32),
+                    pspec(None, ("fsdp", "expert")),
+                ),
+            },
+            "decoder": {
+                "layers": {
+                    # Large scanned 2D: (64, 2, 32) -> (64, 32) bf16 = 4096 B. (4, 1) -> rollout (1, 2) => (2, 2).
+                    "gdn": {
+                        "in_proj_qkvz": {
+                            "kernel": _put(
+                                jnp.arange(64 * 2 * 32, dtype=jnp.float32).reshape(64, 2, 32),
+                                pspec(("fsdp", "expert"), None, None),
+                            ),
+                        },
+                    },
+                    # Small scanned 2D: (16, 2, 8) -> (16, 8) bf16 = 256 B. (4, 1) -> rollout (1, 1) => (1, 1).
+                    "gate": {
+                        "kernel": _put(
+                            jnp.arange(16 * 2 * 8, dtype=jnp.float32).reshape(16, 2, 8),
+                            pspec(("fsdp", "expert"), None, None),
+                        ),
+                    },
+                    # Large scanned 3D: (16, 2, 8, 16) -> (16, 8, 16) bf16 = 4096 B. (4, 1, 1) -> (1, 2, 1) => (2, 2, 1).
+                    "full_attn": {
+                        "query": {
+                            "kernel": _put(
+                                jnp.arange(16 * 2 * 8 * 16, dtype=jnp.float32).reshape(16, 2, 8, 16),
+                                pspec(("fsdp", "expert"), None, None, None),
+                            ),
+                        },
+                    },
+                    # FP8 MoE wo stays (2, 1, 2); wo_scale aligns from (2, 1, 2) -> (2, 1, 1).
+                    "moe": {
+                        "routed_experts": {
+                            "wo": _put(
+                                jnp.arange(8 * 2 * 8 * 16, dtype=jnp.float32).reshape(8, 2, 8, 16),
+                                pspec("expert", None, None, "fsdp"),
+                            ),
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+    def _mesh_shape(leaf):
+      arr = getattr(leaf, "value", leaf)
+      local = arr.sharding.shard_shape(arr.shape)
+      return tuple(int(g // s) for g, s in zip(arr.shape, local))
+
+    # 1. Default-off converter preserves original trainer shardings and 3-tuple cache keys.
+    conv_off = WeightConverter(config=cfg, rollout_backend="maxtext", fp8_moe=True)
+    out_off = conv_off.convert(src_tree, target_state=None)
+    off_base = out_off["base"]
+    self.assertEqual(_mesh_shape(off_base["token_embedder"]["embedding"]), (1, 4))
+    self.assertEqual(_mesh_shape(off_base["decoder"]["layers_0"]["gdn"]["in_proj_qkvz"]["kernel"]), (4, 1))
+    self.assertEqual(_mesh_shape(off_base["decoder"]["layers_0"]["gate"]["kernel"]), (4, 1))
+    self.assertEqual(_mesh_shape(off_base["decoder"]["layers_0"]["full_attn"]["query"]["kernel"]), (4, 1, 1))
+    self.assertEqual(_mesh_shape(off_base["decoder"]["layers_0"]["moe"]["routed_experts"]["wo"]), (2, 1, 2))
+    self.assertEqual(_mesh_shape(off_base["decoder"]["layers_0"]["moe"]["routed_experts"]["wo_scale"]), (2, 1, 2))
+    self.assertEqual(conv_off._direct._compiled_aligned_target_free_groups, {})  # pylint: disable=protected-access
+
+    # 2. Enabled alignment reshards bit-identically inside cached per-group JITs.
+    rollout_mesh_shapes = {"model.token_embedder.embedding": [2, 1]}
+    for layer_idx in range(2):
+      rollout_mesh_shapes.update(
+          {
+              f"decoder.layers.{layer_idx}.gdn.in_proj_qkvz.kernel": [1, 2],
+              f"decoder.layers.{layer_idx}.gate.kernel": [1, 1],
+              f"decoder.layers.{layer_idx}.full_attn.query.kernel": [1, 2, 1],
+              f"decoder.layers.{layer_idx}.moe.routed_experts.wo": [2, 1, 1],
+              f"decoder.layers.{layer_idx}.moe.routed_experts.wo_scale": [2, 1, 1],
+          }
+      )
+
+    for debug in (False, True):
+      with self.subTest(debug=debug):
+        conv_on = WeightConverter(config=cfg, rollout_backend="maxtext", fp8_moe=True, debug=debug)
+        conv_on.set_rollout_mesh_shapes(rollout_mesh_shapes, replicate_max_bytes=2048)
+        out_on = conv_on.convert(src_tree, target_state=None)
+        on_base = out_on["base"]
+        self.assertEqual(_mesh_shape(on_base["token_embedder"]["embedding"]), (4, 1))
+        for layer_idx in range(2):
+          layer = on_base["decoder"][f"layers_{layer_idx}"]
+          self.assertEqual(_mesh_shape(layer["gdn"]["in_proj_qkvz"]["kernel"]), (2, 2))
+          self.assertEqual(_mesh_shape(layer["gate"]["kernel"]), (1, 1))
+          self.assertEqual(_mesh_shape(layer["full_attn"]["query"]["kernel"]), (2, 2, 1))
+          self.assertEqual(_mesh_shape(layer["moe"]["routed_experts"]["wo"]), (2, 1, 2))
+          self.assertEqual(_mesh_shape(layer["moe"]["routed_experts"]["wo_scale"]), (2, 1, 1))
+
+        flat_off = traverse_util.flatten_dict(_to_pure_dict(out_off))
+        flat_on = traverse_util.flatten_dict(_to_pure_dict(out_on))
+        self.assertEqual(set(flat_off.keys()), set(flat_on.keys()))
+        for k in flat_off:
+          np.testing.assert_array_equal(np.asarray(flat_off[k]), np.asarray(flat_on[k]))
+
+        if not debug:
+          direct = conv_on._direct  # pylint: disable=protected-access
+          cached_count = len(direct._compiled_aligned_target_free_groups)  # pylint: disable=protected-access
+          self.assertEqual(cached_count, 3)  # gdn, gate, full_attn fused in cached aligned JITs
+          # Repeated identical set_rollout_mesh_shapes preserves caches; second convert reuses them.
+          conv_on.set_rollout_mesh_shapes(rollout_mesh_shapes, replicate_max_bytes=2048)
+          self.assertEqual(
+              len(direct._compiled_aligned_target_free_groups), cached_count  # pylint: disable=protected-access
+          )
+          conv_on.convert(src_tree, target_state=None)
+          self.assertEqual(
+              len(direct._compiled_aligned_target_free_groups), cached_count  # pylint: disable=protected-access
+          )
+          # Disabling clears caches and restores original trainer shardings.
+          conv_on.set_rollout_mesh_shapes(None)
+          self.assertEqual(direct._compiled_aligned_target_free_groups, {})  # pylint: disable=protected-access
+          out_reset = conv_on.convert(src_tree, target_state=None)
+          self.assertEqual(_mesh_shape(out_reset["base"]["decoder"]["layers_0"]["gdn"]["in_proj_qkvz"]["kernel"]), (4, 1))
+
+    # 3. ShapeDtypeStruct preserves aligned sharding even across fp32 -> bf16 cast.
+    abstract_src = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), src_tree)
+    conv_abs = WeightConverter(config=cfg, rollout_backend="maxtext", fp8_moe=False)
+    conv_abs.set_rollout_mesh_shapes(rollout_mesh_shapes, replicate_max_bytes=2048)
+    out_abs = conv_abs.convert(abstract_src, target_state=None)
+    self.assertEqual(_mesh_shape(out_abs["base"]["token_embedder"]["embedding"]), (4, 1))
+    self.assertEqual(_mesh_shape(out_abs["base"]["decoder"]["layers_0"]["gdn"]["in_proj_qkvz"]["kernel"]), (2, 2))
+
+    # 4. Mixed per-target rollout mesh shapes in one scanned group use per-target fallback.
+    mixed_shapes = {"decoder.layers.0.gdn.in_proj_qkvz.kernel": [1, 2]}
+    conv_mixed = WeightConverter(config=cfg, rollout_backend="maxtext", fp8_moe=False)
+    conv_mixed.set_rollout_mesh_shapes(mixed_shapes, replicate_max_bytes=2048)
+    out_mixed = conv_mixed.convert(src_tree, target_state=None)
+    self.assertEqual(_mesh_shape(out_mixed["base"]["decoder"]["layers_0"]["gdn"]["in_proj_qkvz"]["kernel"]), (2, 2))
+    self.assertEqual(_mesh_shape(out_mixed["base"]["decoder"]["layers_1"]["gdn"]["in_proj_qkvz"]["kernel"]), (4, 1))
+
+    # 5. Nested-scan local_layers (cycle=2) and non-FP8 fuse_moe align cleanly.
+    nested_cfg = _config(
+        num_decoder_layers=4,
+        inhomogeneous_layer_cycle_interval=2,
+        param_scan_axis=1,
+        prefuse_moe_weights=True,
+        fp8_moe=False,
+        rollout_weight_dtype="bfloat16",
+    )
+    nested_src = {
+        "base": {
+            "decoder": {
+                "layers": {
+                    "local_layers": {
+                        "gdn": {
+                            "kernel": _put(
+                                jnp.arange(64 * 2 * 1 * 32, dtype=jnp.float32).reshape(64, 2, 1, 32),
+                                pspec(("fsdp", "expert"), None, None, None),
+                            ),
+                        },
+                    },
+                    "global_layer": {
+                        "moe": {
+                            "wi_0": _put(
+                                jnp.arange(8 * 2 * 8 * 8, dtype=jnp.float32).reshape(8, 2, 8, 8),
+                                pspec("expert", None, None, "fsdp"),
+                            ),
+                            "wi_1": _put(
+                                jnp.arange(8 * 2 * 8 * 8, dtype=jnp.float32).reshape(8, 2, 8, 8),
+                                pspec("expert", None, None, "fsdp"),
+                            ),
+                        },
+                    },
+                },
+            },
+        },
+    }
+    nested_shapes = {
+        "decoder.layers.0.gdn.kernel": [1, 2],
+        "decoder.layers.2.gdn.kernel": [1, 2],
+        "decoder.layers.1.moe.wi": [2, 1, 1],
+        "decoder.layers.3.moe.wi": [2, 1, 1],
+    }
+    conv_nested = WeightConverter(config=nested_cfg, tp=1, rollout_backend="maxtext", fp8_moe=False)
+    conv_nested.set_rollout_mesh_shapes(nested_shapes, replicate_max_bytes=2048)
+    out_nested = conv_nested.convert(nested_src, target_state=None)
+    self.assertEqual(_mesh_shape(out_nested["base"]["decoder"]["layers_0"]["gdn"]["kernel"]), (2, 2))
+    self.assertEqual(_mesh_shape(out_nested["base"]["decoder"]["layers_2"]["gdn"]["kernel"]), (2, 2))
+    self.assertEqual(_mesh_shape(out_nested["base"]["decoder"]["layers_1"]["moe"]["wi"]), (4, 1, 1))
+    self.assertEqual(_mesh_shape(out_nested["base"]["decoder"]["layers_3"]["moe"]["wi"]), (4, 1, 1))
+
+    # 6. Single-device mesh returns None when dst requires sharding > 1.
+    single_mesh = pytypes.SimpleNamespace(axis_names=("data",), shape={"data": 1})
+    self.assertIsNone(_compute_aligned_pspec((16, 16), 2, (1, 4), single_mesh))
+    self.assertEqual(
+        _compute_aligned_pspec((16, 16), 2, (1, 1), single_mesh),
+        jax.sharding.PartitionSpec(None, None),
+    )
+
+    # 7. Validation errors on WeightConverter (including torchax rule mode).
+    rule_conv = WeightConverter(rules=[Rule(["a"], "b")], tp=1)
+    rule_conv.set_rollout_mesh_shapes({"a": [1, 2]})
+    with self.assertRaisesRegex(ValueError, "replicate_max_bytes"):
+      rule_conv.set_rollout_mesh_shapes({"a": [1, 2]}, replicate_max_bytes=-1)
+    with self.assertRaisesRegex(ValueError, "Rollout mesh shape dim"):
+      rule_conv.set_rollout_mesh_shapes({"a": [0, 2]})
+
+  def test_case_27_qwen35_397b_rollout_mesh_alignment_table(self):
+    """Checks aligned trainer shard grids and TPU7x compact-tile relaxation across 397B weight shapes."""
+    trainer_mesh = pytypes.SimpleNamespace(
+        axis_names=("data", "stage", "fsdp", "context", "expert"),
+        shape={"data": 1, "stage": 1, "fsdp": 32, "context": 4, "expert": 2},
+    )
+    groups = [
+        ("wo_scale", (512, 1, 4096), 4, (8, 1, 1), (8, 1, 1)),
+        ("gate.kernel", (4096, 512), 2, (1, 1), (1, 1)),
+        ("shared_expert_gate.kernel", (4096, 1), 2, (1, 1), (1, 1)),
+        ("shared_expert.wi_0_1", (4096, 1024), 2, (1, 8), (1, 8)),
+        ("shared_expert.wo.kernel", (1024, 4096), 2, (8, 1), (8, 1)),
+        ("gdn.in_proj_qkvz.kernel", (4096, 20480), 2, (1, 8), (32, 8)),
+        ("gdn.in_proj_ba.kernel", (4096, 128), 2, (1, 8), (1, 8)),
+        ("gdn.out_proj.kernel", (8192, 4096), 2, (8, 1), (256, 1)),
+        ("full_attn.query.kernel", (4096, 32, 512), 2, (1, 8, 1), (32, 8, 1)),
+        # Guarded against XLA TPU7x compact-tile bitcast bug on bf16[*,1,256]: relaxes axis -2 from 8 -> 4.
+        ("full_attn.key_value.kernel", (4096, 8, 256), 2, (1, 8, 1), (64, 4, 1)),
+        ("full_attn.out.kernel", (8192, 4096), 2, (8, 1), (256, 1)),
+        ("token_embedder.embedding", (248320, 4096), 2, (8, 1), (256, 1)),
+        ("decoder.logits_dense.kernel", (4096, 248320), 2, (1, 8), (32, 8)),
+        ("wi_scale", (512, 1, 2048), 4, (8, 1, 1), (8, 1, 1)),
+        ("replicated_1d_conv", (4096,), 2, (1,), (1,)),
+    ]
+
+    for name, shape, itemsize, dst, expected_aligned in groups:
+      with self.subTest(group=name):
+        pspec = _compute_aligned_pspec(shape, itemsize, dst, trainer_mesh, replicate_max_bytes=16 * 1024 * 1024)
+        self.assertIsNotNone(pspec)
+        got_mesh = _pspec_mesh_shape(pspec, trainer_mesh, len(shape))
+        self.assertEqual(got_mesh, expected_aligned)
+        self.assertFalse(_triggers_tpu_compact_tile_bitcast_bug(shape, itemsize, got_mesh))
+
+    # Small-tensor relaxation keeps shard[-2] >= 2; shape[-2] == 1 returns None.
+    kv_small = _compute_aligned_pspec((4096, 8, 256), 2, (1, 8, 1), trainer_mesh, replicate_max_bytes=32 * 1024 * 1024)
+    self.assertEqual(_pspec_mesh_shape(kv_small, trainer_mesh, 3), (1, 4, 1))
+    self.assertIsNone(
+        _compute_aligned_pspec((4096, 1, 256), 2, (1, 1, 1), trainer_mesh, replicate_max_bytes=16 * 1024 * 1024)
+    )
+
+  def test_case_28_rollout_mesh_alignment_explicit_mesh(self):
+    """Explicit-sharded meshes reshard via jax.sharding.reshard without assertion failures."""
+    if jax.device_count() < 4:
+      self.skipTest("needs 4 devices; set XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    devices = np.array(jax.devices()[:4]).reshape(2, 2)
+    explicit_mesh = jax.sharding.Mesh(
+        devices,
+        ("fsdp", "expert"),
+        axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit),
+    )
+    pspec = jax.sharding.PartitionSpec
+
+    def _put(arr, spec):
+      return jax.device_put(arr, jax.sharding.NamedSharding(explicit_mesh, spec))
+
+    def _mesh_shape(leaf):
+      arr = getattr(leaf, "value", leaf)
+      local = arr.sharding.shard_shape(arr.shape)
+      return tuple(int(g // s) for g, s in zip(arr.shape, local))
+
+    cfg = _config(
+        num_decoder_layers=2,
+        inhomogeneous_layer_cycle_interval=1,
+        param_scan_axis=1,
+        prefuse_moe_weights=False,
+        fp8_moe=False,
+        rollout_weight_dtype="bfloat16",
+    )
+    src_tree = {
+        "base": {
+            "token_embedder": {
+                "embedding": _put(
+                    jnp.arange(64 * 32, dtype=jnp.float32).reshape(64, 32),
+                    pspec(None, ("fsdp", "expert")),
+                ),
+            },
+            "decoder": {
+                "layers": {
+                    "gdn": {
+                        "in_proj_qkvz": {
+                            "kernel": _put(
+                                jnp.arange(64 * 2 * 32, dtype=jnp.float32).reshape(64, 2, 32),
+                                pspec(("fsdp", "expert"), None, None),
+                            ),
+                        },
+                    },
+                    "gate": {
+                        "kernel": _put(
+                            jnp.arange(16 * 2 * 8, dtype=jnp.float32).reshape(16, 2, 8),
+                            pspec(("fsdp", "expert"), None, None),
+                        ),
+                    },
+                },
+            },
+        },
+    }
+    rollout_mesh_shapes = {
+        "model.token_embedder.embedding": [2, 1],
+        "decoder.layers.0.gdn.in_proj_qkvz.kernel": [1, 2],
+        "decoder.layers.1.gdn.in_proj_qkvz.kernel": [1, 2],
+        "decoder.layers.0.gate.kernel": [1, 1],
+        "decoder.layers.1.gate.kernel": [1, 1],
+    }
+
+    with jax.set_mesh(explicit_mesh):
+      conv_off = WeightConverter(config=cfg, rollout_backend="maxtext", fp8_moe=False)
+      out_off = conv_off.convert(src_tree, target_state=None)
+      flat_off = traverse_util.flatten_dict(_to_pure_dict(out_off))
+
+      for debug in (False, True):
+        with self.subTest(debug=debug):
+          conv_on = WeightConverter(config=cfg, rollout_backend="maxtext", fp8_moe=False, debug=debug)
+          conv_on.set_rollout_mesh_shapes(rollout_mesh_shapes, replicate_max_bytes=2048)
+          out_on = conv_on.convert(src_tree, target_state=None)
+          on_base = out_on["base"]
+          self.assertEqual(_mesh_shape(on_base["token_embedder"]["embedding"]), (4, 1))
+          for layer_idx in range(2):
+            layer = on_base["decoder"][f"layers_{layer_idx}"]
+            self.assertEqual(_mesh_shape(layer["gdn"]["in_proj_qkvz"]["kernel"]), (2, 2))
+            self.assertEqual(_mesh_shape(layer["gate"]["kernel"]), (1, 1))
+          flat_on = traverse_util.flatten_dict(_to_pure_dict(out_on))
+          self.assertEqual(set(flat_off.keys()), set(flat_on.keys()))
+          for k in flat_off:
+            np.testing.assert_array_equal(np.asarray(flat_off[k]), np.asarray(flat_on[k]))
+
+      # Mixed per-target fallback also uses _jit_reshard on explicit meshes.
+      conv_mixed = WeightConverter(config=cfg, rollout_backend="maxtext", fp8_moe=False)
+      conv_mixed.set_rollout_mesh_shapes({"decoder.layers.0.gdn.in_proj_qkvz.kernel": [1, 2]}, replicate_max_bytes=2048)
+      out_mixed = conv_mixed.convert(src_tree, target_state=None)
+      self.assertEqual(_mesh_shape(out_mixed["base"]["decoder"]["layers_0"]["gdn"]["in_proj_qkvz"]["kernel"]), (2, 2))
+      self.assertEqual(_mesh_shape(out_mixed["base"]["decoder"]["layers_1"]["gdn"]["in_proj_qkvz"]["kernel"]), (4, 1))
+
+    # Outside `set_mesh`, explicit-mesh arrays still reshard cleanly via NamedSharding's concrete mesh.
+    conv_no_ctx = WeightConverter(config=cfg, rollout_backend="maxtext", fp8_moe=False)
+    conv_no_ctx.set_rollout_mesh_shapes(rollout_mesh_shapes, replicate_max_bytes=2048)
+    out_no_ctx = conv_no_ctx.convert(src_tree, target_state=None)
+    self.assertEqual(_mesh_shape(out_no_ctx["base"]["token_embedder"]["embedding"]), (4, 1))
+    self.assertEqual(_mesh_shape(out_no_ctx["base"]["decoder"]["layers_0"]["gdn"]["in_proj_qkvz"]["kernel"]), (2, 2))
+    self.assertEqual(_mesh_shape(out_no_ctx["base"]["decoder"]["layers_0"]["gate"]["kernel"]), (1, 1))
+
+  def test_case_29_bf16_trainer_to_fp4_moe_rollout(self):
+    """Tests BF16 trainer to FP4 MoE rollout (per-channel and K-block) and parity with FP4 fake quantization."""
+    from maxtext.layers import quantizations  # pylint: disable=import-outside-toplevel
+
+    for k_blocks in (1, 2):
+      with self.subTest(k_blocks=k_blocks):
+        source = _source_tree(True)
+        target = _target_tree(fused=True)
+        for layer in range(NUM_LAYERS):
+          moe = target["decoder"][f"layers_{layer}"]["moe_block"]
+          moe["wi"] = jnp.zeros((EXPERTS, EMB, MOE_DIM * 2), dtype=jnp.float4_e2m1fn)
+          moe["wi_scale"] = jnp.ones((EXPERTS, k_blocks, MOE_DIM * 2), dtype=jnp.float32)
+          moe["wo"] = jnp.zeros((EXPERTS, MOE_DIM, EMB), dtype=jnp.float4_e2m1fn)
+          moe["wo_scale"] = jnp.ones((EXPERTS, k_blocks, EMB), dtype=jnp.float32)
+
+        converter = MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT, fp4_moe=True)
+        out = converter.convert(source, target)
+
+        wi_q = out["decoder"]["layers_0"]["moe_block"]["wi"].value
+        wi_s = out["decoder"]["layers_0"]["moe_block"]["wi_scale"].value
+        wo_q = out["decoder"]["layers_0"]["moe_block"]["wo"].value
+        wo_s = out["decoder"]["layers_0"]["moe_block"]["wo_scale"].value
+        self.assertEqual(wi_q.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(wo_q.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(wi_s.shape, (EXPERTS, k_blocks, MOE_DIM * 2))
+        self.assertEqual(wo_s.shape, (EXPERTS, k_blocks, EMB))
+
+        # Exact parity between the trainer FP4 fake-quantized weight and the rollout dequantized weight
+        src_wo = jnp.take(source["base"]["decoder"]["layers"]["layer_0"]["moe_block"]["wo"], 0, axis=SCAN_AXIS).astype(
+            jnp.bfloat16
+        )
+        block_size = None if k_blocks == 1 else (MOE_DIM // k_blocks)
+        fake_q_wo = quantizations.fake_quantize_weight_per_channel(
+            src_wo, weight_dtype=jnp.float4_e2m1fn, block_size=block_size
+        )
+        rollout_deq_wo = quantizations.dequantize_weight(wo_q, wo_s, compute_dtype=jnp.bfloat16)
+        np.testing.assert_array_equal(np.asarray(rollout_deq_wo), np.asarray(fake_q_wo))
+
+  def test_case_30_rejects_fp8_and_fp4_moe_together(self):
+    """FP8 and FP4 MoE quantization cannot both be on: each expert group holds one format."""
+    with self.assertRaisesRegex(ValueError, "Cannot enable both fp8_moe and fp4_moe"):
+      MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT, fp8_moe=True, fp4_moe=True)
+    # From the config: trainer FP8 (fp8_moe) with an FP4 rollout.
+    with self.assertRaisesRegex(ValueError, "Cannot enable both fp8_moe and fp4_moe"):
+      MaxTextToMaxTextConverter(_config(fp8_moe=True, rollout_moe_dtype="fp4"), moe_fused_layout=MoEFusedLayout.CONCAT)
+    # An explicit fp8_moe=True override against an FP4 rollout config, on the WeightConverter facade.
+    with self.assertRaisesRegex(ValueError, "Cannot enable both fp8_moe and fp4_moe"):
+      weight_converter.WeightConverter(config=_config(rollout_moe_dtype="fp4"), rollout_backend="maxtext", fp8_moe=True)
+    with self.assertRaisesRegex(ValueError, "Cannot enable both fp8_moe and fp4_moe"):
+      _group_plan([], fp8_moe=True, fp4_moe=True)
+
+  def test_case_31_rejects_dtype_mismatch_with_target(self):
+    """An FP4 converter against an FP8 rollout target fails loudly instead of writing float4 weights."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    for layer in range(NUM_LAYERS):
+      moe = target["decoder"][f"layers_{layer}"]["moe_block"]
+      moe["wi"] = jnp.zeros((EXPERTS, EMB, MOE_DIM * 2), dtype=jnp.float8_e4m3fn)
+      moe["wi_scale"] = jnp.ones((EXPERTS, 1, MOE_DIM * 2), dtype=jnp.float32)
+      moe["wo"] = jnp.zeros((EXPERTS, MOE_DIM, EMB), dtype=jnp.float8_e4m3fn)
+      moe["wo_scale"] = jnp.ones((EXPERTS, 1, EMB), dtype=jnp.float32)
+    converter = MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT, fp4_moe=True)
+    with self.assertRaisesRegex(weight_converter.ConversionPlanError, "Dtype mismatch after conversion"):
+      converter.convert(source, target)
+
+  def test_case_32_rejects_scale_blocks_not_dividing_k(self):
+    """A rollout FP4 scale whose K-block count does not divide K is rejected rather than truncated."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    for layer in range(NUM_LAYERS):
+      moe = target["decoder"][f"layers_{layer}"]["moe_block"]
+      moe["wi"] = jnp.zeros((EXPERTS, EMB, MOE_DIM * 2), dtype=jnp.float4_e2m1fn)
+      moe["wi_scale"] = jnp.ones((EXPERTS, EMB - 1, MOE_DIM * 2), dtype=jnp.float32)
+      moe["wo"] = jnp.zeros((EXPERTS, MOE_DIM, EMB), dtype=jnp.float4_e2m1fn)
+      moe["wo_scale"] = jnp.ones((EXPERTS, MOE_DIM - 1, EMB), dtype=jnp.float32)
+    converter = MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT, fp4_moe=True)
+    with self.assertRaisesRegex(weight_converter.ConversionPlanError, "do not evenly divide"):
+      converter.convert(source, target)
+
+  def test_case_33_target_free_fp4_moe_conversion(self):
+    """Tests target-free WeightConverter with rollout_moe_dtype='fp4' (per-channel and K-block)."""
+    for moe_block_size, expected_wi_k, expected_wo_k in ((None, 1, 1), (2, EMB // 2, MOE_DIM // 2)):
+      with self.subTest(moe_block_size=moe_block_size):
+        cfg = _config(
+            inhomogeneous_layer_cycle_interval=CYCLE,
+            num_decoder_layers=NUM_LAYERS,
+            prefuse_moe_weights=True,
+            rollout_moe_dtype="fp4",
+            moe_weight_block_size=moe_block_size,
+        )
+        source = _source_tree(True)
+        converter = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext")
+        self.assertTrue(converter.fp4_moe)
+        out = converter.convert(source, target_state=None)
+        out_root = out["base"] if "base" in out else out
+        moe_0 = out_root["decoder"]["layers_0"]["moe_block"]
+        wi = getattr(moe_0["wi"], "value", moe_0["wi"])
+        wi_scale = getattr(moe_0["wi_scale"], "value", moe_0["wi_scale"])
+        wo = getattr(moe_0["wo"], "value", moe_0["wo"])
+        wo_scale = getattr(moe_0["wo_scale"], "value", moe_0["wo_scale"])
+        self.assertEqual(wi.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(wo.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(wi_scale.shape, (EXPERTS, expected_wi_k, MOE_DIM * 2))
+        self.assertEqual(wo_scale.shape, (EXPERTS, expected_wo_k, EMB))
 
 
 if __name__ == "__main__":

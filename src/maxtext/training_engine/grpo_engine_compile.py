@@ -14,13 +14,21 @@
 
 """Tunix GRPO engine and synthetic micro-batch builders for `maxtext_engine_compile`."""
 
+from __future__ import annotations
+
+import dataclasses
 import math
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import jax
 from maxtext.configs import pyconfig
-from maxtext.training_engine import abstract_engine
+from maxtext.integration.tunix import tunix_adapter
+from maxtext.training_engine import maxtext_engine_compile
+from maxtext.training_engine import rl_engine
 import numpy as np
+
+if TYPE_CHECKING:
+  from tunix.rl.common import datatypes  # pylint: disable=g-import-not-at-top
 
 # Default pad and EOS token IDs used for AOT compilation so no tokenizer is loaded.
 GRPO_PAD_ID = 0
@@ -28,18 +36,18 @@ GRPO_EOS_ID = GRPO_PAD_ID
 
 
 def get_rl_micro_batch(
-    config: pyconfig.HyperParameters, algo: Any, mesh: jax.sharding.Mesh
-) -> abstract_engine.RLTrainerPayload:
+    config: pyconfig.HyperParameters, algo_cfg: Any, mesh: jax.sharding.Mesh
+) -> datatypes.RLTrainerPayload:
   """Builds a synthetic `RLTrainerPayload` micro-batch matching Tunix's orchestrator layout.
 
   Constructs synthetic rollouts with `max_prefill_predict_length` prompt tokens
   and
   `max_target_length - max_prefill_predict_length` completion tokens, converts
   them
-  into payloads via `algo.create_trainer_payloads`, and assembles one
+  into payloads via `payload_builder.create_trainer_payloads`, and assembles one
   micro-batch
   using Tunix's `create_batch_assembler`:
-  - When `config.max_seq_token_per_tpu > 0`, uses `SequencePackedBatchAssembler`
+  - When `config.max_seq_tokens_per_device > 0`, uses `SequencePackedBatchAssembler`
     with one packed row per data-parallel shard (`fsdp * data * fsdp_transpose *
     expert`)
     and at most `config.max_segments_per_packed_row` sequences per row.
@@ -47,11 +55,12 @@ def get_rl_micro_batch(
     padded sequences.
 
   Populates `routed_experts` when `config.router_replay=True` and reference
-  log-probabilities when `algo.requires_reference_kl=True`.
+  log-probabilities when `algo_cfg.requires_reference_kl=True`.
   """
-  from tunix.dist_rl.common import datatypes  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.dist_rl.orchestrator import batch_assembly  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import packing  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.common import datatypes  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.common import packing  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.infra.orchestrator import batch_assembly  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.infra.orchestrator import payload_builder  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
   prompt_length = config.max_prefill_predict_length
   completion_length = config.max_target_length - prompt_length
@@ -70,14 +79,14 @@ def get_rl_micro_batch(
     )
   num_data_shards = math.prod(mesh.shape.get(axis, 1) for axis in ("fsdp", "data", "fsdp_transpose", "expert"))
   assembler = batch_assembly.create_batch_assembler(
-      num_generations=algo.num_generations,
-      mini_batch_size=1,
-      train_micro_batch_size=int(config.micro_batch_size_to_train_on),
+      num_generations=algo_cfg.num_generations,
       batch_config=batch_assembly.BatchConfig(
           pad_id=GRPO_PAD_ID,
+          mini_batch_size=1,
+          train_micro_batch_size=int(config.micro_batch_size_to_train_on),
           max_prompt_length=prompt_length,
           max_response_length=completion_length,
-          max_seq_token_per_tpu=config.max_seq_token_per_tpu or None,
+          max_seq_tokens_per_device=config.max_seq_tokens_per_device or None,
           max_segments_per_packed_row=config.max_segments_per_packed_row or None,
           num_data_shards=num_data_shards,
       ),
@@ -102,7 +111,7 @@ def get_rl_micro_batch(
     experts = np.arange(top_k, dtype=np.int16)
     experts[-1] = config.num_experts - 1
     rollout["routed_experts"] = np.broadcast_to(experts, (rollout_length, config.num_decoder_layers, top_k))
-  group_size = algo.num_generations
+  group_size = algo_cfg.num_generations
   payloads = []
   for prompt_index in range(-(-num_rollouts // group_size)):
     group = [
@@ -113,7 +122,13 @@ def get_rl_micro_batch(
         )
         for index in range(group_size)
     ]
-    payloads.extend(algo.create_trainer_payloads(group, rewards=[float(index % 2) for index in range(group_size)]))
+    payloads.extend(
+        payload_builder.create_trainer_payloads(
+            group,
+            rewards=[float(index % 2) for index in range(group_size)],
+            algo_config=algo_cfg,
+        )
+    )
   batches = [*assembler.feed(payloads[:num_rollouts]), *assembler.flush()]
   if len(batches) != 1:
     raise RuntimeError(
@@ -121,7 +136,7 @@ def get_rl_micro_batch(
         f" into {len(batches)} micro-batches, not one."
     )
   micro_batch = batches[0].payload
-  if algo.requires_reference_kl:
+  if algo_cfg.requires_reference_kl:
     micro_batch = batch_assembly.with_ref_per_token_logps(
         micro_batch, np.zeros(np.shape(micro_batch.completion_ids), np.float32)
     )
@@ -129,19 +144,19 @@ def get_rl_micro_batch(
 
 
 def get_shaped_rl_micro_batch(
-    config: pyconfig.HyperParameters, algo: Any, mesh: jax.sharding.Mesh
-) -> abstract_engine.RLTrainerPayload:
+    config: pyconfig.HyperParameters, algo_cfg: Any, mesh: jax.sharding.Mesh
+) -> datatypes.RLTrainerPayload:
   """Returns `get_rl_micro_batch` converted to `jax.ShapeDtypeStruct` leaves with empty metadata."""
-  micro_batch = get_rl_micro_batch(config, algo, mesh)
+  micro_batch = get_rl_micro_batch(config, algo_cfg, mesh)
   return jax.tree.map(
       lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
-      micro_batch.replace(metadata={}),
+      dataclasses.replace(micro_batch, metadata={}),
   )
 
 
 def describe_rl_micro_batch(
     config: pyconfig.HyperParameters,
-    micro_batch: abstract_engine.RLTrainerPayload,
+    micro_batch: datatypes.RLTrainerPayload,
 ) -> str:
   """Formats a human-readable summary of the RL micro-batch being compiled."""
   prompt_length = config.max_prefill_predict_length
@@ -178,36 +193,75 @@ def describe_rl_micro_batch(
   return "\n".join(lines)
 
 
+class AbstractRLTrainingEngine(
+    maxtext_engine_compile.AbstractMaxTextEngine,
+    rl_engine.RLTrainingEngine,
+):
+  """An `RLTrainingEngine` whose weights and moments are shapes rather than arrays."""
+
+  def __init__(  # pylint: disable=super-init-not-called
+      self,
+      training_config: pyconfig.HyperParameters,
+      mesh: jax.sharding.Mesh,
+      wrap_with_tunix_adapter: bool = False,
+      tokenizer_pad_id: int | None = None,
+  ) -> None:
+    if mesh is None:
+      raise ValueError(
+          "AbstractRLTrainingEngine requires a mesh: with no weights there is nothing to read a device set "
+          "off, and the point of the abstract path is to compile against a mesh this host does not own -- "
+          "build one with `trainers.pre_train.train_compile.get_topology_mesh`."
+      )
+    rl_engine.RLTrainingEngine.__init__(  # pylint: disable=non-parent-init-called
+        self,
+        training_config,
+        mesh=mesh,
+        wrap_with_tunix_adapter=wrap_with_tunix_adapter,
+        tokenizer_pad_id=tokenizer_pad_id,
+    )
+    self._kernels_compiled = False
+
+  def _build_model(self) -> Any:
+    abstract_model = maxtext_engine_compile.AbstractMaxTextEngine._build_model(self)  # pylint: disable=protected-access
+    if self._wrap_with_tunix_adapter:
+      return tunix_adapter.TunixMaxTextAdapter.from_config(abstract_model, self._config, self._tokenizer_pad_id)
+    return abstract_model
+
+
 def build_grpo_engine(
     config: pyconfig.HyperParameters,
     topology_mesh: jax.sharding.Mesh,
-    engine_cls: Any,
-) -> tuple[Any, abstract_engine.RLTrainerPayload]:
+    engine_cls: Any = None,
+) -> tuple[Any, datatypes.RLTrainerPayload]:
   """Builds an abstract engine configured for Tunix's GRPO loss and its shaped micro-batch.
 
   Constructs `GRPOConfig` from `config.grpo_config` (defaulting `temperature` to
   `config.decode_sampling_temperature`), wraps the abstract model with
-  `TunixMaxTextAdapter`, and attaches `GRPOAdapter`'s loss and model input
-  mapping (including `compute_logps_chunk_size` when `config.logps_chunk_size >
-  0`).
+  `TunixMaxTextAdapter`, and attaches the policy loss and model input mapping
+  (including `compute_logps_chunk_size` when `config.logps_chunk_size > 0`).
   """
-  from tunix.dist_rl.orchestrator import algorithm_adapter  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import algorithm_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import algo_core  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import algorithm_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import function_registry  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+
+  if engine_cls is None:
+    engine_cls = AbstractRLTrainingEngine
 
   grpo_kwargs = dict(config.grpo_config)
   temperature = grpo_kwargs.pop("temperature", config.decode_sampling_temperature)
   algo_cfg = algorithm_config.GRPOConfig(**grpo_kwargs)
   algo_cfg.temperature = temperature
-  algo = algorithm_adapter.GRPOAdapter(algo_cfg)
-  micro_batch = get_shaped_rl_micro_batch(config, algo, topology_mesh)
+  micro_batch = get_shaped_rl_micro_batch(config, algo_cfg, topology_mesh)
   engine = engine_cls(
       config,
       topology_mesh,
       wrap_with_tunix_adapter=True,
       tokenizer_pad_id=GRPO_PAD_ID,
   )
-  engine.with_loss_fn(algo.loss_fn(), has_aux=True)
-  gen_model_input_fn = algo.build_gen_model_input_fn(pad_id=GRPO_PAD_ID, eos_id=GRPO_EOS_ID)
+  loss_fn = function_registry.get_policy_loss_fn(algo_cfg.policy_loss_fn)
+  gen_model_input_fn = algo_core.build_gen_model_input_fn(algo_cfg, pad_id=GRPO_PAD_ID, eos_id=GRPO_EOS_ID)
+
+  engine.with_loss_fn(loss_fn, has_aux=True)
   chunk_size = config.logps_chunk_size
   if chunk_size > 0:
     base_fn = gen_model_input_fn

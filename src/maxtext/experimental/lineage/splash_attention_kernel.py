@@ -58,7 +58,7 @@ def _is_fp8(x) -> bool:
 
 
 def _unquantized_dtype(x):
-  """bf16 for fp8 inputs; otherwise the input dtype (pre-cl/978108475 behavior)."""
+  """bf16 for fp8 inputs; otherwise the input dtype (pre-openxla/tokamax#1564 behavior)."""
   return jnp.bfloat16 if _is_fp8(x) else x.dtype
 
 

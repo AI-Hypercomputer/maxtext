@@ -38,6 +38,7 @@ from flax import nnx
 from grain import experimental as grain_experimental
 import jax
 from maxtext.common import checkpointing
+from maxtext.common import grain_utility
 from maxtext.common import train_state_nnx
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline import synthetic_data_processing
@@ -90,7 +91,7 @@ def reset_snapshotter(snapshotter: Snapshotter) -> Snapshotter:
     The snapshotter for the next attempt.
   """
   new_snapshotter = Snapshotter(replica_axis_index=snapshotter.replica_axis_index)
-  # TODO(abhinavsing): Ask Orbax for a public API to reset and reuse a `Snapshotter` in place (e.g.
+  # TODO: Ask Orbax for a public API to reset and reuse a `Snapshotter` in place (e.g.
   # `Snapshotter.reset()`), and use it here. `Snapshotter.latest` only exposes the step, not the pinned arrays, and
   # `load()` consumes them onto devices, so the only way today to hand the last completed snapshot to a fresh worker
   # is to copy its private `_latest_snapshot` under its `_lock`. Both are private fields of an experimental module:
@@ -119,7 +120,7 @@ def wait_for_snapshot(snapshotter: Snapshotter, step: int) -> bool:
 
   A save that failed or was skipped still drains the queue, so this returns promptly with False in those cases.
 
-  TODO(abhinavsing): `Snapshotter.join` has no timeout. A worker blocked in `block_until_ready` on buffers of a
+  TODO: `Snapshotter.join` has no timeout. A worker blocked in `block_until_ready` on buffers of a
   slice that went away would hold this for ever if that call hangs rather than raises; ask Orbax for
   `join(timeout=...)`, and for the worker to survive exceptions other than `JaxRuntimeError`/`RuntimeError`.
 
@@ -140,18 +141,27 @@ def _elastic_iterator(
   """Returns the `ElasticIterator` or elastic `RemoteIteratorWrapper` inside `data_iterator`, or None for synthetic data.
 
   Raises:
-    ValueError: If `data_iterator` is a non-synthetic iterator that does not wrap `grain.experimental.ElasticIterator`.
+    ValueError: If `data_iterator` is a non-synthetic iterator that does not wrap `grain.experimental.ElasticIterator`,
+      or wraps one over an IterDataset (packing, mixtures), which has no global position to snapshot.
   """
   if data_iterator is None or isinstance(
       data_iterator,
       (synthetic_data_processing.SyntheticDataIterator, synthetic_data_processing.PlaceHolderDataIterator),
   ):
     return None
+  no_global_position = (
+      "Snapshot mode needs one global data position, which grain's ElasticIterator over an IterDataset (packing or a"
+      " dataset mixture) does not have: it is checkpointed per data shard. Set elastic_backup_kind='checkpoint'."
+  )
   if isinstance(data_iterator, multihost_dataloading.RemoteIteratorWrapper) and data_iterator.elastic:
+    if data_iterator.per_shard_state:
+      raise ValueError(no_global_position)
     return data_iterator
   if isinstance(data_iterator, multihost_dataloading.MultiHostDataLoadIterator):
     for candidate in (data_iterator.local_iterator, getattr(data_iterator, "dataloader", None)):
       if isinstance(candidate, grain_experimental.ElasticIterator):
+        if grain_utility.has_per_shard_state(candidate):
+          raise ValueError(no_global_position)
         return candidate
   raise ValueError(
       "Snapshot mode requires a MultiHostDataLoadIterator or RemoteIteratorWrapper wrapping grain's ElasticIterator"
@@ -263,7 +273,7 @@ def should_save_snapshot(config, step: int, checkpoint_manager) -> bool:
   """
   if step % config.elastic_snapshot_interval != 0:
     return False
-  # TODO(abhinavsing): Support snapshotting and checkpointing concurrently so that background checkpoint saves do not
+  # TODO: Support snapshotting and checkpointing concurrently so that background checkpoint saves do not
   # block periodic snapshots.
   if checkpoint_manager is not None and checkpointing.is_saving_in_progress(checkpoint_manager):
     max_logging.log(f"Skipping the in-memory snapshot at step {step} because a checkpoint save is in progress.")
@@ -355,7 +365,7 @@ def should_restore_snapshot(snapshotter: Snapshotter | None, checkpoint_manager)
   if checkpoint_manager is None:
     return True
   checkpoint_step = checkpointing.latest_step(checkpoint_manager)
-  # TODO(abhinavsing): Revisit whether a slightly older snapshot (e.g. a few steps behind the latest checkpoint) is
+  # TODO: Revisit whether a slightly older snapshot (e.g. a few steps behind the latest checkpoint) is
   # still faster to restore and replay than loading the checkpoint from storage.
   if checkpoint_step is not None and checkpoint_step > snapshot_step:
     max_logging.log(

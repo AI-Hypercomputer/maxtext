@@ -14,15 +14,16 @@
 
 """Input pipeline using Grain."""
 
-import math
+from concurrent import futures
+import functools
 import glob
+import importlib
+import math
+from pathlib import Path
 import re
 import sys
-from pathlib import Path
-import functools
+
 import ml_collections
-from concurrent import futures
-import json
 
 import jax
 import numpy as np
@@ -30,12 +31,17 @@ import numpy as np
 import grain.python as grain
 from grain.experimental import ElasticIterator
 
+from maxtext.configs import types
+from maxtext.input_pipeline import arrayrecord_utils
 from maxtext.input_pipeline import data_processing_utils
 from maxtext.input_pipeline import input_pipeline_utils
 from maxtext.input_pipeline import grain_tokenizer
 from maxtext.input_pipeline import dpo_utils
+from maxtext.input_pipeline import instruction_data_processing
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline._mmap_datasource import MMapDatasetConfig, get_mmap_dataset, get_mmap_npy_dataset
+from maxtext.multimodal import processor as mm_processor
+from maxtext.utils import elastic_utils
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
 
@@ -89,7 +95,7 @@ def find_data_files(data_file_pattern, hf_access_token=None):
     data_files = [f"hf://{f}" for f in fs.glob(stripped_pattern)]
   else:
     # Local files
-    data_files = glob.glob(str(Path(data_file_pattern).expanduser().resolve()))
+    data_files = sorted(glob.glob(str(Path(data_file_pattern).expanduser().resolve())))
   if not data_files:
     if data_file_pattern.startswith("hf://") and "/**/*.parquet" in data_file_pattern:
       raise FileNotFoundError(
@@ -131,6 +137,134 @@ def _apply_mapdataset_transforms(
       )
   )
   return dataset
+
+
+# Soft warning on concurrent `InterleaveIterDataset` (`ThreadPrefetchIterDataset`) reader threads per host process
+# (`num_components * ceil(num_shards / dataloading_host_count)`): guards thread, GIL, and reader overhead.
+_ELASTIC_INTERLEAVE_THREAD_WARNING = 256
+
+
+def _make_elastic_virtual_shards(
+    dataset,
+    num_shards,
+    dataloading_host_count,
+    grain_num_threads,
+    grain_prefetch_buffer_size,
+):
+  """Splits `dataset` into `num_shards` virtual shards `[k::num_shards]` inside an `InterleaveIterDataset`.
+
+  `ElasticIterator` checkpoints each virtual shard independently so runs can resize up to `num_shards` hosts.
+  Setting `cycle_length` to cover all of a host's shards advances them round-robin so finite shards exhaust
+  together (otherwise Grain 0.2.19 restores finished shards incorrectly on resize). `shard_buffer >= 1` avoids
+  Grain's unbounded-queue default of 0.
+  """
+  if num_shards < dataloading_host_count:
+    raise ValueError(
+        f"grain_elastic_num_shards ({num_shards}) must be at least the number of data-loading shards"
+        f" ({dataloading_host_count}); every data-loading shard needs at least one virtual shard."
+    )
+  cycle_length = math.ceil(num_shards / dataloading_host_count)
+  # The interleave's queue for each shard; Grain treats a queue size of 0 as unbounded, so keep at least 1.
+  shard_buffer = max(1, math.ceil(grain_prefetch_buffer_size / cycle_length))
+  # Reader threads beyond the interleave's own thread per shard, each with a buffer beside the interleave's queue.
+  pool_buffer = shard_buffer - 1
+  pool_threads = min(grain_num_threads // cycle_length - 1, pool_buffer)
+  if pool_threads > 0:
+    read_options = grain.ReadOptions(num_threads=pool_threads, prefetch_buffer_size=pool_buffer)
+    iter_buffer_size = 1
+  else:
+    read_options = grain.ReadOptions(num_threads=0, prefetch_buffer_size=0)
+    iter_buffer_size = shard_buffer
+  shards = [dataset[k::num_shards].to_iter_dataset(read_options=read_options) for k in range(num_shards)]
+  return grain.experimental.InterleaveIterDataset(
+      shards,
+      cycle_length=cycle_length,
+      num_make_iter_threads=0,
+      make_iter_buffer_size=0,
+      iter_buffer_size=iter_buffer_size,
+  )
+
+
+def _warn_if_many_interleave_threads(num_components, num_shards, dataloading_host_count):
+  """Warns when the virtual-shard interleaves of `get_datasets` start many threads on each data-loading shard."""
+  threads = num_components * math.ceil(num_shards / dataloading_host_count)
+  if threads > _ELASTIC_INTERLEAVE_THREAD_WARNING:
+    max_logging.warning(
+        f"grain_elastic_num_shards={num_shards} over {dataloading_host_count} data-loading shards gives each"
+        f" data-loading shard {threads} interleave threads ({num_components} dataset(s) x"
+        f" {math.ceil(num_shards / dataloading_host_count)} virtual shards each), above"
+        f" {_ELASTIC_INTERLEAVE_THREAD_WARNING}. Set grain_elastic_num_shards close to the largest number of"
+        " data-loading shards the run uses."
+    )
+
+
+def _mix_iter_datasets(
+    dataset_list,
+    weights,
+    names,
+    shuffle,
+    shuffle_seed,
+    num_epoch,
+    dataloading_host_index,
+    dataloading_host_count,
+    grain_num_threads,
+    grain_prefetch_buffer_size,
+    elastic_num_shards=0,
+):
+  """Transforms and mixes component MapDatasets with ``IterDataset.mix`` using budgeted ReadOptions.
+
+  ``grain_num_threads`` and ``grain_prefetch_buffer_size`` are partitioned across mixture components by normalized
+  weight (using ``math.ceil`` so positive budgets allocate at least one reader thread and prefetch slot per component,
+  capping ``num_threads`` at ``prefetch_buffer_size``, and preserving ``0`` when prefetching is disabled).
+
+  With ``elastic_num_shards > 0`` (grain's ``ElasticIterator`` over an IterDataset), each component is left unsharded
+  and split into that many virtual shards instead (see ``_make_elastic_virtual_shards``), so that every component has
+  the same number of shards and the iterator shards them itself (interleave starts virtual-shard threads even when
+  ``grain_num_threads == 0``).
+  """
+  total_weight = sum(weights)
+  normalized_weights = [weight / total_weight for weight in weights]
+
+  transformed = []
+  for ds, w in zip(dataset_list, normalized_weights):
+    comp_buffer = math.ceil(round(grain_prefetch_buffer_size * w, 9))
+    comp_threads = min(math.ceil(round(grain_num_threads * w, 9)), comp_buffer)
+    if elastic_num_shards:
+      ds = _apply_mapdataset_transforms(
+          ds,
+          shuffle,
+          shuffle_seed,
+          num_epoch,
+          dataloading_host_index,
+          dataloading_host_count,
+          comp_threads,
+          comp_buffer,
+          elastic=True,
+      )
+      transformed.append(
+          _make_elastic_virtual_shards(ds, elastic_num_shards, dataloading_host_count, comp_threads, comp_buffer)
+      )
+      continue
+    transformed.append(
+        _apply_mapdataset_transforms(
+            ds,
+            shuffle,
+            shuffle_seed,
+            num_epoch,
+            dataloading_host_index,
+            dataloading_host_count,
+            comp_threads,
+            comp_buffer,
+        )
+    )
+
+  # Use IterDataset.mix instead of MapDataset.mix in order to have per-mixture component checkpoints
+  # for supporting changing the mixture after checkpointing.
+  if names is not None:
+    datasets_dict = dict(zip(names, transformed))
+    weights_dict = dict(zip(names, normalized_weights))
+    return grain.IterDataset.mix(datasets_dict, weights_dict)
+  return grain.IterDataset.mix(transformed, normalized_weights)
 
 
 def _build_dataset_config(config, num_samples=None, seed=1234, split_ratio=None, split_index=0, batch_size=None):
@@ -184,81 +318,88 @@ def get_datasets(
     dataset_config=None,
     split="train",
     grain_index_storage_option=None,
+    file_instructions=None,
+    elastic_num_shards=0,
+    elastic_auto_slice_counts=None,
+    hf_dataset_kwargs=None,
 ):
-  """Load a Grain dataset for the selected ``grain_file_type``."""
+  """Load a Grain dataset for the selected ``grain_file_type``.
+
+  With ``elastic=True`` the dataset is left unsharded for grain's ``ElasticIterator``: a single ArrayRecord source is
+  returned as a MapDataset (one global index), unless ``elastic_num_shards > 0``, which splits it into that many
+  virtual shards inside an ``InterleaveIterDataset`` (needed when an IterDataset transformation such as packing
+  follows). ArrayRecord mixtures under ``elastic=True`` require ``elastic_num_shards > 0``.
+
+  ``elastic_auto_slice_counts=(live_slices, total_slices)`` instead sizes the virtual shards from this host's view, for
+  colocated Python hosts: ``total_slices`` times the data-loading hosts per live slice.
+  """
+  if elastic and not elastic_num_shards and elastic_auto_slice_counts is not None:
+    live_slices, total_slices = elastic_auto_slice_counts
+    elastic_num_shards = total_slices * math.ceil(dataloading_host_count / live_slices)
+    if dataloading_host_index == 0:
+      max_logging.log(f"Auto-computed grain_elastic_num_shards={elastic_num_shards}.")
+  if data_file_type == "hf":
+    # Streams anything `datasets.load_dataset(..., streaming=True)` can read (Hub repos, json/jsonl,
+    # csv, text, parquet, arrow; local, gs:// or hf:// files), same as `dataset_type=hf`.
+    dataset = input_pipeline_utils.make_hf_streaming_iter_dataset(
+        **(hf_dataset_kwargs or {}),
+        hf_access_token=hf_access_token,
+        dataloading_host_index=dataloading_host_index,
+        dataloading_host_count=dataloading_host_count,
+        grain_worker_count=grain_worker_count,
+        num_epoch=num_epoch,
+        shuffle=shuffle,
+        shuffle_seed=shuffle_seed,
+    )
+    if shuffle:
+      dataset = grain.experimental.WindowShuffleIterDataset(dataset, window_size=shuffle_buffer_size, seed=shuffle_seed)
+    return dataset
   if data_file_type == "arrayrecord":
     # Helper function to find files, create data source, and wrap in MapDataset
     def create_dataset_from_pattern(pattern):
-      files = find_data_files(pattern, hf_access_token=hf_access_token)
+      if file_instructions is not None:
+        files = file_instructions[pattern]
+      elif arrayrecord_utils.parse_arrayrecord_slice(pattern) is not None:
+        files = [pattern]  # `ArrayRecordDataSource` reads `filename[start:end]` without opening the file.
+      else:
+        files = find_data_files(pattern, hf_access_token=hf_access_token)
       reader_options = (
           {"index_storage_option": grain_index_storage_option} if grain_index_storage_option is not None else None
       )
       source = grain.ArrayRecordDataSource(files, reader_options=reader_options)
       return grain.MapDataset.source(source)
 
-    # Handle mixture config with named datasets, allows flexibility in recovering checkpoints
-    if mixture_config_path:
-      with open(mixture_config_path, "r", encoding="utf-8") as f:
-        mixture_config = json.load(f)
+    names, patterns, weights = arrayrecord_utils.parse_arrayrecord_patterns(data_file_pattern, mixture_config_path)
+    # Handle weighted mixtures (named via mixture_config_path or unnamed ';'-separated patterns)
+    if weights is not None:
+      if elastic:
+        if not elastic_num_shards:
+          raise ValueError(
+              "grain_use_elastic_iterator=True with a dataset mixture requires grain_elastic_num_shards > 0, so that"
+              " every mixture component is split into the same number of virtual shards."
+          )
+        _warn_if_many_interleave_threads(len(patterns), elastic_num_shards, dataloading_host_count)
+      # Parallelize file finding (globbing), data source creation, and dataset wrapping.
+      # File finding and source creation are I/O-bound operations that release the GIL.
+      with futures.ThreadPoolExecutor(max_workers=grain_data_source_max_workers) as executor:
+        dataset_list = list(executor.map(create_dataset_from_pattern, patterns))
 
-      paths = [config["path"] for config in mixture_config.values()]
-      weights = [float(config["weight"]) for config in mixture_config.values()]
-
-      executor = futures.ThreadPoolExecutor(max_workers=grain_data_source_max_workers)
-      dataset_list = list(executor.map(create_dataset_from_pattern, paths))
-      executor.shutdown(wait=True)
-
-      datasets_dict = dict(zip(mixture_config.keys(), dataset_list))
-
-      for name, ds in datasets_dict.items():
-        datasets_dict[name] = _apply_mapdataset_transforms(
-            ds,
-            shuffle,
-            shuffle_seed,
-            num_epoch,
-            dataloading_host_index,
-            dataloading_host_count,
-            grain_num_threads,
-            grain_prefetch_buffer_size,
-        )
-
-      # Normalize weights
-      total_weight = sum(weights)
-      weights_dict = {name: weight / total_weight for name, weight in zip(mixture_config.keys(), weights)}
-
-      dataset = grain.IterDataset.mix(datasets_dict, weights_dict)
-      return dataset
-    elif ";" in data_file_pattern:
-      data_file_patterns, weights = zip(*[pattern.split(",") for pattern in data_file_pattern.split(";")])
-      assert len(data_file_patterns) == len(weights), "Number of data file patterns and weights must match"
-      weights = [float(weight) for weight in weights]
-      weights = [round(weight / sum(weights), 4) for weight in weights]
-
-      # Parallelize file finding (globbing), data source creation, and dataset wrapping
-      # File finding and source creation are I/O-bound operations that release the GIL
-      executor = futures.ThreadPoolExecutor(max_workers=grain_data_source_max_workers)
-      dataset_list = list(executor.map(create_dataset_from_pattern, data_file_patterns))
-      executor.shutdown(wait=True)
-
-      # Apply shuffle, repeat, sharding, and conversion to IterDataset to each dataset before mixing
-      for d, _ in enumerate(dataset_list):
-        dataset_list[d] = _apply_mapdataset_transforms(
-            dataset_list[d],
-            shuffle,
-            shuffle_seed,
-            num_epoch,
-            dataloading_host_index,
-            dataloading_host_count,
-            grain_num_threads,
-            grain_prefetch_buffer_size,
-        )
-      # Use IterDataset.mix instead of MapDataset.mix in order to have per-mixture component checkpoints
-      # for supporting changing the mixture after checkpointing
-      dataset = grain.IterDataset.mix(dataset_list, weights)
-      return dataset
+      return _mix_iter_datasets(
+          dataset_list,
+          weights,
+          names,
+          shuffle,
+          shuffle_seed,
+          num_epoch,
+          dataloading_host_index,
+          dataloading_host_count,
+          grain_num_threads,
+          grain_prefetch_buffer_size,
+          elastic_num_shards=elastic_num_shards if elastic else 0,
+      )
     else:
       # Single pattern case - no need for parallelization
-      dataset = create_dataset_from_pattern(data_file_pattern)
+      dataset = create_dataset_from_pattern(patterns[0] if patterns else data_file_pattern)
       dataset = _apply_mapdataset_transforms(
           dataset,
           shuffle,
@@ -270,6 +411,11 @@ def get_datasets(
           grain_prefetch_buffer_size,
           elastic=elastic,
       )
+      if elastic and elastic_num_shards:
+        _warn_if_many_interleave_threads(1, elastic_num_shards, dataloading_host_count)
+        dataset = _make_elastic_virtual_shards(
+            dataset, elastic_num_shards, dataloading_host_count, grain_num_threads, grain_prefetch_buffer_size
+        )
       return dataset
   elif data_file_type in ("tfrecord", "parquet"):
     data_files = find_data_files(data_file_pattern, hf_access_token=hf_access_token)
@@ -351,7 +497,7 @@ def get_datasets(
     )
   else:
     raise ValueError(
-        f"grain pipeline supports (arrayrecord, tfrecord, parquet, mmap, mmap_npy) as grain_file_type, "
+        f"grain pipeline supports (arrayrecord, tfrecord, parquet, hf, mmap, mmap_npy) as grain_file_type, "
         f"but got {data_file_type}"
     )
 
@@ -362,6 +508,7 @@ def _mmap_pretrain_pipeline(
     text_column,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    is_eval: bool = False,
 ):
   """Pretrain pipeline for Megatron-compatible mmap / mmap_npy pre-tokenized formats."""
   # Match Megatron's EOD, position, and loss semantics.
@@ -395,7 +542,7 @@ def _mmap_pretrain_pipeline(
         )
     )
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
+  batch_size = data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
 
   mp_options = _make_mmap_multiprocessing_options(dataset, config, grain_worker_count, grain_per_worker_buffer_size)
 
@@ -432,14 +579,24 @@ def pretrain_preprocessing_pipeline(
     tokenize,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    elastic: bool = False,
+    is_eval: bool = False,
+    local_batch_size: int | None = None,
 ):
-  """Use grain pipeline to pre-process the dataset and return iterators for pretrain"""
+  """Use grain pipeline to pre-process the dataset and return iterators for pretrain
+
+  When `elastic` is True, leaves the output unbatched and without multiprocessing for grain's `ElasticIterator`.
+  `local_batch_size` overrides the per-host batch size; `_make_elastic_iterator` passes the most real rows each host
+  reads per step from `ElasticIterator`, which sets the number of packing bins.
+  """
   if config.grain_file_type in ("mmap", "mmap_npy"):
     assert len(data_columns) == 1, (
         f"grain_file_type={config.grain_file_type!r} requires exactly one pre-tokenized "
         f"text column, got {data_columns}"
     )
-    return _mmap_pretrain_pipeline(dataset, config, data_columns[0], grain_worker_count, grain_per_worker_buffer_size)
+    return _mmap_pretrain_pipeline(
+        dataset, config, data_columns[0], grain_worker_count, grain_per_worker_buffer_size, is_eval=is_eval
+    )
 
   is_offline = getattr(config, "is_offline_distillation", False)
 
@@ -468,13 +625,24 @@ def pretrain_preprocessing_pipeline(
   if is_offline:
     pipeline_columns.extend(["top_k_logits", "top_k_indices"])
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
+  batch_size = (
+      local_batch_size
+      if local_batch_size is not None
+      else data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
+  )
   dataset = data_processing_utils.format_and_batch(
-      dataset, config, batch_size, pad_id, tuple(pipeline_columns), tokenizer_model
+      dataset,
+      config,
+      batch_size,
+      pad_id,
+      tuple(pipeline_columns),
+      tokenizer_model,
+      elastic=elastic,
+      target_transform=data_processing_utils.get_block_diffusion_transform(config, use_sft=False, pad_id=pad_id),
   )
 
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
 
@@ -486,6 +654,8 @@ def dpo_preprocessing_pipeline(
     tokenize,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    elastic: bool = False,
+    is_eval: bool = False,
 ):
   """Use grain to pre-process the dataset and return iterators for dpo fine-tuning"""
   dataset = data_processing_utils.parse_and_keep_features(dataset, config, data_columns, tokenize)
@@ -504,8 +674,8 @@ def dpo_preprocessing_pipeline(
       )
   )
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
-  if config.grain_use_elastic_iterator:
+  batch_size = data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
+  if elastic:
     # ElasticIterator batches internally, so return the pre-batch dataset.
     pass
   else:
@@ -513,12 +683,12 @@ def dpo_preprocessing_pipeline(
     dataset = dataset.batch(batch_size, batch_fn=batch_fn)
 
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
 
 
-def _format_chat_template_grain(element, data_columns, tokenizer_model, model_name=None):
+def _format_chat_template_grain(element, data_columns, tokenizer_model, model_name=None, label_mode="generation_blocks"):
   """Grain-compatible mapping function to format raw columns into conversational messages."""
   # Convert raw columns to conversational messages
   if "messages" in data_columns:
@@ -548,15 +718,42 @@ def _format_chat_template_grain(element, data_columns, tokenizer_model, model_na
   element[data_columns[0]] = messages
 
   return input_pipeline_utils.apply_chat_template(
-      element, tokenizer_model=tokenizer_model, data_column_name=data_columns[0], model_name=model_name
+      element,
+      tokenizer_model=tokenizer_model,
+      data_column_name=data_columns[0],
+      model_name=model_name,
+      label_mode=label_mode,
   )
 
 
 def _tokenize_sft_chunks(element, text_column_name, tokenizer_model):
-  """Tokenize each chunk individually without truncating."""
-  text_chunks = element[text_column_name]
-  element[text_column_name] = [tokenizer_model.encode(chunk) for chunk in text_chunks]
+  """Tokenize each chunk individually without truncating; use pre-tokenized SFT IDs when available."""
+  if input_pipeline_utils.SFT_TOKEN_IDS_COLUMN in element:
+    element[text_column_name] = [list(ids) for ids in element.pop(input_pipeline_utils.SFT_TOKEN_IDS_COLUMN)]
+    return element
+  chunks = element[text_column_name]
+  element[text_column_name] = [
+      tokenizer_model.encode(chunk) if isinstance(chunk, str) else list(chunk) for chunk in chunks
+  ]
   return element
+
+
+def _apply_formatting_func(element, formatting_func, formatting_func_kwargs):
+  """Applies an SFT formatting function to a single element and keeps only its `messages` column."""
+  return {"messages": formatting_func(element, **formatting_func_kwargs)["messages"]}
+
+
+def _get_sft_formatting_func(config):
+  """Loads `formatting_func_path` (and its template) the same way as `dataset_type=hf`, or returns None."""
+  formatting_func_path = getattr(config, "formatting_func_path", "")
+  if not formatting_func_path:
+    return None, {}
+  kwargs = dict(getattr(config, "formatting_func_kwargs", None) or {})
+  template_path = kwargs.pop("template_path", None)
+  if template_path:
+    kwargs["template_config"] = instruction_data_processing.load_data_template_from_file(template_path)
+  module_path, method_name = formatting_func_path.rsplit(".", 1)
+  return getattr(importlib.import_module(module_path), method_name), kwargs
 
 
 def sft_preprocessing_pipeline(
@@ -566,6 +763,9 @@ def sft_preprocessing_pipeline(
     tokenize,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    elastic: bool = False,
+    is_eval: bool = False,
+    local_batch_size: int | None = None,
 ):
   """Use grain pipeline to pre-process the dataset and return iterators for sft fine-tuning"""
   dataset = data_processing_utils.parse_and_keep_features(dataset, config, data_columns, tokenize)
@@ -580,10 +780,29 @@ def sft_preprocessing_pipeline(
     pad_id = tokenizer_model.pad_token_id
     if hasattr(base_tokenizer_model, "pad_id"):
       base_tokenizer_model.pad_id = pad_id
+  eos_id = getattr(tokenizer_model, "eos_token_id", None)
+  if pad_id is not None and pad_id == eos_id:
+    max_logging.warning(
+        f"SFT pad_id ({pad_id}) equals eos_token_id; prompt masking and ShiftData will drop completion EOS "
+        "targets from loss (for example GPT-2 style tokenizers without a distinct pad token). "
+        "Configure a distinct pad_token if available."
+    )
 
-  data_processing_utils.validate_and_configure_sft_columns(
-      data_columns, tokenizer_model, getattr(config, "chat_template", None)
+  chat_template = getattr(config, "chat_template", None) or instruction_data_processing.load_chat_template_from_file(
+      getattr(config, "chat_template_path", None)
   )
+  data_processing_utils.validate_and_configure_sft_columns(data_columns, tokenizer_model, chat_template)
+
+  formatting_func, formatting_func_kwargs = _get_sft_formatting_func(config)
+  if formatting_func is not None:
+    dataset = dataset.map(
+        functools.partial(
+            _apply_formatting_func,
+            formatting_func=formatting_func,
+            formatting_func_kwargs=formatting_func_kwargs,
+        )
+    )
+    data_columns = ["messages"]
 
   dataset = dataset.map(
       functools.partial(
@@ -591,6 +810,7 @@ def sft_preprocessing_pipeline(
           data_columns=data_columns,
           tokenizer_model=tokenizer_model,
           model_name=getattr(config, "model_name", None),
+          label_mode=getattr(config, "sft_label_mode", "generation_blocks"),
       )
   )
 
@@ -609,18 +829,38 @@ def sft_preprocessing_pipeline(
           completion_only=config.sft_train_on_completion_only,
           max_target_length=config.max_target_length,
           unk_id=pad_id,
+          training_objective=getattr(config, "training_objective", "causal_lm"),
       )
   )
   data_columns = ("inputs", "targets")
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
+  batch_size = (
+      local_batch_size
+      if local_batch_size is not None
+      else data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
+  )
   dataset = data_processing_utils.format_and_batch(
-      dataset, config, batch_size, pad_id, data_columns, base_tokenizer_model
+      dataset,
+      config,
+      batch_size,
+      pad_id,
+      data_columns,
+      base_tokenizer_model,
+      elastic=elastic,
+      target_transform=data_processing_utils.get_block_diffusion_transform(config, use_sft=True, pad_id=pad_id),
   )
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
+
+
+def _sft_media_columns(config, image_column, audio_column):
+  """Resolves `(image_column, audio_column)` for multimodal SFT based on the model's towers."""
+  has_vision = mm_processor._get_vision_block(config) is not None  # pylint: disable=protected-access
+  resolved_image = image_column if has_vision else None
+  resolved_audio = audio_column if config.use_audio and not has_vision else None
+  return resolved_image, resolved_audio
 
 
 def vision_sft_preprocessing_pipeline(
@@ -628,12 +868,15 @@ def vision_sft_preprocessing_pipeline(
     config,
     data_columns,
     image_column=None,
+    audio_column=None,
     tokenize: bool = True,
     grain_worker_count: int = 0,
     grain_per_worker_buffer_size: int = 1,
+    elastic: bool = False,
+    is_eval: bool = False,
 ):
   """Use grain pipeline to pre-process dataset and return iterators for multimodal SFT fine-tuning."""
-  if config.grain_use_elastic_iterator:
+  if elastic:
     raise ValueError(
         "ElasticIterator is not supported yet for multimodal SFT because post-batch "
         "transformations (like folding images) cannot be easily applied to the iterator."
@@ -641,28 +884,47 @@ def vision_sft_preprocessing_pipeline(
   assert len(data_columns) == 2, f"Need two data_columns for query and response, received {data_columns=}"
   text_columns = list(data_columns)
 
-  if image_column is None:
+  if image_column is None and audio_column is None:
     image_column = getattr(config, "train_image_column", "image")
 
-  if isinstance(image_column, (list, tuple)):
-    columns_to_parse = text_columns + list(image_column)
-  else:
-    columns_to_parse = text_columns + [image_column]
+  if config.grain_file_type not in ("arrayrecord", "tfrecord"):
+    # ArrayRecord and TFRecord elements are still serialized tf.train.Example protos prior to
+    # `parse_and_keep_features`, so dict-level ShareGPT conversion and default-prompt injection
+    # only apply to decoded dict formats (e.g. parquet, hf). Supporting proto formats requires
+    # `ParseFeatures` default-prompt handling and a proto schema for ShareGPT/messages.
+    if image_column == "video":
+      dataset = dataset.map(functools.partial(input_pipeline_utils.maybe_format_sharegpt, text_columns=text_columns))
+    if config.default_prompt:
+      dataset = dataset.map(
+          input_pipeline_utils.AddDefaultPromptIfMissing(
+              prompt_column=text_columns[0],
+              default_prompt=config.default_prompt,
+          )
+      )
+
+  columns_to_parse = list(text_columns)
+  if image_column:
+    columns_to_parse += list(image_column) if isinstance(image_column, (list, tuple)) else [image_column]
+  if audio_column:
+    columns_to_parse.append(audio_column)
 
   dataset = data_processing_utils.parse_and_keep_features(dataset, config, columns_to_parse, tokenize=tokenize)
 
   # If multiple image columns are provided, merge them into a single 'images' column.
-  if isinstance(image_column, (list, tuple)):
-    dataset = dataset.map(
-        functools.partial(
-            input_pipeline_utils.merge_image_columns,
-            image_columns=list(image_column),
-            max_num_images_per_example=config.max_num_images_per_example,
-        )
-    )
-    image_column = "images"
-  elif image_column != "images":
-    dataset = dataset.map(input_pipeline_utils.Rekey({"images": image_column}))
+  if image_column:
+    if isinstance(image_column, (list, tuple)):
+      dataset = dataset.map(
+          functools.partial(
+              input_pipeline_utils.merge_image_columns,
+              image_columns=list(image_column),
+              max_num_images_per_example=config.max_num_images_per_example,
+          )
+      )
+      image_column = "images"
+    elif image_column != "images":
+      dataset = dataset.map(input_pipeline_utils.Rekey({"images": image_column}))
+  if audio_column and audio_column != "audios":
+    dataset = dataset.map(input_pipeline_utils.Rekey({"audios": audio_column}))
 
   dataset = dataset.map(
       functools.partial(
@@ -670,6 +932,7 @@ def vision_sft_preprocessing_pipeline(
           column=text_columns[0],
           image_placeholder=config.image_placeholder,
           model_name=config.model_name,
+          audio_placeholder=config.audio_placeholder,
       )
   )
   dataset = dataset.map(
@@ -680,13 +943,21 @@ def vision_sft_preprocessing_pipeline(
       )
   )
 
-  dataset = dataset.map(
-      functools.partial(
-          input_pipeline_utils.pre_process_image_sft,
-          image_column="images",
-          config=config,
-      )
-  )
+  if image_column:
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.pre_process_image_sft,
+            image_column="images",
+            config=config,
+        )
+    )
+  if audio_column:
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.pre_process_audio_sft,
+            config=config,
+        )
+    )
 
   # In multimodal SFT, prompt and response reformatting steps already handle special tokens (BOS/EOS).
   # Therefore, we explicitly disable add_bos and add_eos in the tokenizer to avoid duplicate tokens.
@@ -695,13 +966,26 @@ def vision_sft_preprocessing_pipeline(
   if tokenize:
     dataset = dataset.map(grain_tokenizer.TokenizeAndTrim(text_columns, config.max_target_length, tokenizer_model))
 
-  dataset = dataset.map(
-      functools.partial(
-          input_pipeline_utils.prepare_text_for_image_fusion,
-          column_name=text_columns[0],
-          config=config,
-      )
-  )
+  # Formats that leave BOS to the token ids (Gemma 3) need it added back to the prompt.
+  if mm_processor.reformatted_prompt_needs_bos(config.model_name):
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.prepend_bos,
+            column_name=text_columns[0],
+            bos_id=tokenizer_model.bos_id,
+        )
+    )
+
+  media_columns = tuple(col for col, enabled in (("images", image_column), ("audios", audio_column)) if enabled)
+  for media_column in media_columns:
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.prepare_text_for_image_fusion,
+            column_name=text_columns[0],
+            config=config,
+            media_column=media_column,
+        )
+    )
 
   dataset = dataset.map(
       input_pipeline_utils.SFTPromptMaskingVision(
@@ -709,6 +993,7 @@ def vision_sft_preprocessing_pipeline(
           response_column=text_columns[1],
           max_target_length=config.max_target_length,
           pad_id=pad_id,
+          media_columns=media_columns,
       )
   )
 
@@ -721,14 +1006,16 @@ def vision_sft_preprocessing_pipeline(
       )
   )
 
-  dataset = dataset.map(input_pipeline_utils.ExtractImagesAndMasks())
+  if image_column:
+    dataset = dataset.map(input_pipeline_utils.ExtractImagesAndMasks())
+  if audio_column:
+    dataset = dataset.map(input_pipeline_utils.ExtractAudios())
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
-  if config.use_tunix_gradient_accumulation:
-    batch_size = batch_size // config.gradient_accumulation_steps
+  batch_size = data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
 
   dataset = dataset.batch(batch_size, drop_remainder=True)
-  dataset = dataset.map(input_pipeline_utils.FoldImagesIntoBatch(model_name=config.model_name))
+  if image_column:
+    dataset = dataset.map(input_pipeline_utils.FoldImagesIntoBatch(model_name=config.model_name, config=config))
   if config.use_mrope:
     dataset = dataset.map(
         input_pipeline_utils.ComputeQwen3OmniPositions(
@@ -746,9 +1033,28 @@ def vision_sft_preprocessing_pipeline(
 
   dataset = dataset.map(input_pipeline_utils.ShiftData(ignored_ids=[pad_id], axis=1))
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
+
+
+def _get_hf_dataset_kwargs(config, split):
+  """`datasets.load_dataset` arguments for ``grain_file_type=hf``, mirroring ``dataset_type=hf``."""
+  if config.grain_file_type != "hf":
+    return None
+  if split == "train":
+    data_files, hf_split = config.hf_train_files, config.train_split
+  else:
+    # Like dataset_type=hf, explicit eval files are loaded as the "train" split of those files.
+    data_files = config.hf_eval_files
+    hf_split = "train" if data_files else config.hf_eval_split
+  return {
+      "path": config.hf_path,
+      "name": config.hf_name,
+      "data_dir": config.hf_data_dir,
+      "data_files": data_files,
+      "split": hf_split,
+  }
 
 
 def _get_pipeline_fn(config):
@@ -815,28 +1121,177 @@ class _PaddedElasticIterator(ElasticIterator):
     super().set_state({"global_next_index": steps * self._global_batch_size})
 
 
+# TODO: Remove _IterDatasetElasticIterator once Grain fixes ElasticIterator.close().
+class _IterDatasetElasticIterator(ElasticIterator):
+  """`ElasticIterator` over an IterDataset whose `close` closes the base iterator."""
+
+  def close(self) -> None:
+    # Grain's `ElasticIterator.close` looks for the wrong attribute name and leaves the base iterator open.
+    if (it := self.__dict__.pop("base_iterator", None)) is not None:
+      it.close()
+
+
+# TODO: Remove _DropRemainderElasticIterator once Grain supports drop_remainder=True on
+# ElasticIterDatasetIterator.
+class _DropRemainderElasticIterator(_IterDatasetElasticIterator):
+  """`ElasticIterator` over an IterDataset that ends at a partial batch, as the MapDataset form does.
+
+  Over an IterDataset, Grain batches with `drop_remainder=False`, so the last batch of a finite run can be short and
+  could not be split across the host's devices. This iterator stops there instead.
+  """
+
+  def __init__(self, ds: grain.IterDataset, *, global_batch_size: int, shard_options: grain.ShardOptions, **kwargs):
+    self._host_batch_size = global_batch_size // shard_options.shard_count
+    super().__init__(ds, global_batch_size=global_batch_size, shard_options=shard_options, **kwargs)
+
+  def __next__(self):
+    batch = super().__next__()
+    leaves = jax.tree.leaves(batch)
+    if leaves and np.shape(leaves[0])[0] < self._host_batch_size:
+      raise StopIteration
+    return batch
+
+
+class _PaddedIterDatasetElasticIterator(_IterDatasetElasticIterator):
+  """`ElasticIterator` over an IterDataset that pads `logical_batch_size` steps up to `physical_batch_size`.
+
+  Grain batches nothing (`global_batch_size=0`) and keeps its per-virtual-shard state. Row `n` of the logical row stream
+  goes to host `n % shard_count`, so at step `t` host `h` reads `len(range((h - t * L) % S, L, S))` real rows: `L` in
+  total per step, and the same number per host over any `S` steps. Its batch is those rows followed by zero rows (zero
+  segmentation, so they carry no loss) up to `physical_batch_size // S`. All hosts restart the rotation at step 0 when
+  their shard states are restored.
+  """
+
+  def __init__(
+      self,
+      ds: grain.IterDataset,
+      *,
+      logical_batch_size: int,
+      physical_batch_size: int,
+      shard_options: grain.ShardOptions,
+      **kwargs,
+  ):
+    shard_count = shard_options.shard_count
+    if physical_batch_size % shard_count or not shard_count <= logical_batch_size <= physical_batch_size:
+      raise ValueError(
+          f"The physical global batch ({physical_batch_size}) must be divisible by the number of data-loading shards"
+          f" ({shard_count}), and the logical global batch ({logical_batch_size}) between the two: every shard needs"
+          " a real row in each step to shape its padding."
+      )
+    self._logical_batch_size = logical_batch_size
+    self._host_batch_size = physical_batch_size // shard_count
+    self._step = 0
+    # Grain skips batching in ElasticIterDatasetIterator when global_batch_size <= 0; unit tests guard this.
+    super().__init__(ds, global_batch_size=0, shard_options=shard_options, **kwargs)
+
+  def __next__(self):
+    shard_index, shard_count = self.shard_options.shard_index, self.shard_options.shard_count
+    first = (shard_index - self._step * self._logical_batch_size) % shard_count
+    read = super().__next__
+    # A finite epoch that ends within the step raises StopIteration here and drops the partial step.
+    rows = [read() for _ in range(first, self._logical_batch_size, shard_count)]
+    rows += [jax.tree.map(np.zeros_like, rows[0])] * (self._host_batch_size - len(rows))
+    self._step += 1
+    return jax.tree.map(lambda *xs: np.stack(xs), *rows)
+
+  def set_shard_states(self, shard_states) -> None:
+    super().set_shard_states(shard_states)
+    self._step = 0
+
+
+def _elastic_multiprocessing_options(config):
+  """Returns the `ElasticIterator` multiprocessing options for `grain_worker_count`, or None for no workers."""
+  if config.grain_worker_count <= 0:
+    return None
+  return grain.MultiprocessingOptions(
+      num_workers=config.grain_worker_count,
+      per_worker_buffer_size=config.grain_per_worker_buffer_size,
+  )
+
+
+def uses_elastic_iter_dataset(config) -> bool:
+  """Whether the training `ElasticIterator` wraps an IterDataset (per-shard state) rather than a MapDataset.
+
+  Packing and dataset mixtures produce an IterDataset, which is split into virtual shards (sized by
+  `grain_elastic_num_shards`, or auto-computed when 0) and checkpointed per shard. Otherwise the elastic iterator wraps
+  a MapDataset with one global index.
+  """
+  if not config.grain_use_elastic_iterator:
+    return False
+  return config.packing or types.is_grain_train_mixture(config)
+
+
+def _resolve_elastic_num_shards(config, global_mesh, process_indices) -> tuple[int, tuple[int, int] | None]:
+  """Resolves `grain_elastic_num_shards` (`0` = auto) for an IterDataset `ElasticIterator`.
+
+  Returns `(num_shards, auto_slice_counts)`. With colocated Python data input, a Pathways controller sees every device
+  as process 0 and cannot count the data-loading hosts, so an auto `num_shards` stays 0 and each colocated host computes
+  it in `get_datasets` from its host count and `auto_slice_counts = (live_slices, total_slices)`. Under elastic training
+  `total_slices` is every slice of the job, so the shards cover all of them even on a degraded boot; otherwise `(1, 1)`.
+  """
+  if config.grain_elastic_num_shards > 0:
+    return config.grain_elastic_num_shards, None
+  if config.colocated_python_data_input:
+    if not elastic_utils.elastic_enabled(config):
+      return 0, (1, 1)
+    elastic_utils.ensure_elastic_manager_initialized(config)
+    # Devices of a single-slice job have no `slice_index`.
+    live_slices = len({getattr(d, "slice_index", 0) for d in global_mesh.devices.flat})
+    return 0, (live_slices, elastic_utils.elastic_manager.total_slice_count)  # pyrefly: ignore[missing-attribute]
+  _, num_shards = input_pipeline_utils.get_dataloading_shard(config, process_indices)
+  max_logging.log(f"Auto-computed grain_elastic_num_shards={num_shards}.")
+  return num_shards, None
+
+
 def _make_elastic_iterator(dataset, config, preprocessing_fn, shard_index=None, shard_count=None, mp_opts=None):
   """Applies `preprocessing_fn` and wraps the result in `ElasticIterator` (padding to physical batch if needed).
 
   ElasticIterator gives each shard `global_batch_size // shard_count` rows. The shards of `get_dataloading_shard`
   cover every data replica, so its global batch is that of all replicas.
+
+  If `preprocessing_fn` returns an IterDataset (packing or a mixture over virtual shards), the iterator keeps one
+  state per virtual shard; Grain does not support multiprocessing for it, and a padded logical batch is padded per host.
   """
-  ds = preprocessing_fn(dataset=dataset)
-  physical_batch_size = input_pipeline_utils.get_all_replicas_batch_size(config, config.global_batch_size_to_load)
-  logical_batch_size = (
-      input_pipeline_utils.get_all_replicas_batch_size(config, config.logical_global_batch_size_to_load)
-      if config.logical_global_batch_size_to_load
-      else physical_batch_size
+  loaded_global_batch = data_processing_utils.get_loaded_global_batch_size(config, is_eval=False)
+  physical_batch_size = input_pipeline_utils.get_all_replicas_batch_size(config, loaded_global_batch)
+  logical_loaded = data_processing_utils.get_loaded_logical_global_batch_size(config)
+  if logical_loaded is not None:
+    logical_batch_size = input_pipeline_utils.get_all_replicas_batch_size(config, logical_loaded)
+  else:
+    logical_batch_size = physical_batch_size
+  shard_options = grain.ShardOptions(
+      shard_index=shard_index if shard_index is not None else jax.process_index(),
+      shard_count=shard_count if shard_count is not None else jax.process_count(),
   )
+  preprocessing_kwargs = {}
+  if config.packing:
+    # Pack into as many bins as the most real rows this host reads per step, for the host count it is given.
+    preprocessing_kwargs["local_batch_size"] = math.ceil(logical_batch_size / shard_options.shard_count)
+  ds = preprocessing_fn(dataset=dataset, **preprocessing_kwargs)
+  read_options = grain.ReadOptions(
+      num_threads=config.grain_num_threads,
+      prefetch_buffer_size=config.grain_prefetch_buffer_size,
+  )
+  if isinstance(ds, grain.IterDataset):
+    if mp_opts is not None:
+      raise ValueError(
+          "grain's ElasticIterator over an IterDataset (packing or a dataset mixture) does not support worker"
+          " processes yet; set grain_worker_count=0."
+      )
+    if logical_batch_size != physical_batch_size:
+      return _PaddedIterDatasetElasticIterator(
+          ds,
+          logical_batch_size=logical_batch_size,
+          physical_batch_size=physical_batch_size,
+          shard_options=shard_options,
+          read_options=read_options,
+      )
+    return _DropRemainderElasticIterator(
+        ds, global_batch_size=physical_batch_size, shard_options=shard_options, read_options=read_options
+    )
   common_kwargs = {
-      "shard_options": grain.ShardOptions(
-          shard_index=shard_index if shard_index is not None else jax.process_index(),
-          shard_count=shard_count if shard_count is not None else jax.process_count(),
-      ),
-      "read_options": grain.ReadOptions(
-          num_threads=config.grain_num_threads,
-          prefetch_buffer_size=config.grain_prefetch_buffer_size,
-      ),
+      "shard_options": shard_options,
+      "read_options": read_options,
       "multiprocessing_options": mp_opts,
   }
   if logical_batch_size == physical_batch_size:
@@ -846,16 +1301,29 @@ def _make_elastic_iterator(dataset, config, preprocessing_fn, shard_index=None, 
   )
 
 
+def _check_file_instructions(config, file_instructions) -> None:
+  """Rejects pre-resolved ArrayRecord counts where the colocated hosts resolve their own."""
+  if file_instructions is not None and config.colocated_python_data_input:
+    raise ValueError(
+        "file_instructions are not supported with colocated_python_data_input=True: the colocated hosts count the"
+        " ArrayRecord records themselves."
+    )
+
+
 def make_grain_train_iterator(
     config: ml_collections.ConfigDict,
     global_mesh,
     process_indices,
+    file_instructions: dict[str, tuple[arrayrecord_utils.FileInstruction, ...]] | None = None,
 ):
-  """Load, preprocess dataset and return iterators"""
-  assert (
-      config.global_batch_size_to_load % global_mesh.size == 0
-  ), "Batch size should be divisible by number of global devices."
+  """Load, preprocess dataset and return iterators
 
+  `file_instructions` are ArrayRecord record counts from `arrayrecord_utils.resolve_arrayrecord_file_instructions`, so that
+  the data source does not open every file to count its records.
+  """
+  _check_file_instructions(config, file_instructions)
+  loaded_global_batch_size = data_processing_utils.get_loaded_global_batch_size(config, is_eval=False)
+  assert loaded_global_batch_size % global_mesh.size == 0, "Batch size should be divisible by number of global devices."
   pipeline_fn = _get_pipeline_fn(config)
   # The mmap_npy index is sharded among every data replica, so it holds the samples of all of them.
   mmap_npy_num_samples = (
@@ -869,7 +1337,7 @@ def make_grain_train_iterator(
       seed=config.data_shuffle_seed,
       split_ratio=config.mmap_npy_split or None,
       split_index=0,
-      batch_size=config.global_batch_size_to_load,
+      batch_size=loaded_global_batch_size,
   )
 
   grain_train_files = config.grain_train_files
@@ -890,6 +1358,10 @@ def make_grain_train_iterator(
   ):
     grain_train_files = construct_tfds_tfrecord_path(config.dataset_path, config.dataset_name, config.train_split)
 
+  elastic_num_shards, elastic_auto_slice_counts = 0, None
+  if uses_elastic_iter_dataset(config):
+    elastic_num_shards, elastic_auto_slice_counts = _resolve_elastic_num_shards(config, global_mesh, process_indices)
+
   get_ds_fn = functools.partial(
       get_datasets,
       grain_train_files,
@@ -905,10 +1377,31 @@ def make_grain_train_iterator(
       grain_index_storage_option=getattr(config, "grain_index_storage_option", None),
       mixture_config_path=config.grain_train_mixture_config_path,
       elastic=config.grain_use_elastic_iterator,
-      hf_access_token=getattr(config, "hf_access_token", None),
+      hf_access_token=config.hf_access_token,
       dataset_config=dataset_config,
       split="train",
+      elastic_num_shards=elastic_num_shards,
+      elastic_auto_slice_counts=elastic_auto_slice_counts,
+      hf_dataset_kwargs=_get_hf_dataset_kwargs(config, "train"),
   )
+  train_manifest_path = config.grain_train_file_manifest_path
+  write_manifest = config.grain_write_file_manifest
+  if (
+      file_instructions is None
+      and train_manifest_path
+      and config.grain_file_type == "arrayrecord"
+      and not config.colocated_python_data_input
+  ):
+    file_instructions = arrayrecord_utils.resolve_local_manifest_instructions(
+        grain_train_files,
+        train_manifest_path,
+        mixture_config_path=config.grain_train_mixture_config_path,
+        hf_access_token=config.hf_access_token,
+        max_workers=config.grain_data_source_max_workers,
+        write_manifest=write_manifest,
+    )
+  if file_instructions is not None:
+    get_ds_fn = functools.partial(get_ds_fn, file_instructions=file_instructions)
 
   preprocessing_fn_kwargs = {
       "config": config,
@@ -916,9 +1409,12 @@ def make_grain_train_iterator(
       "tokenize": config.tokenize_train_data,
       "grain_worker_count": config.grain_worker_count,
       "grain_per_worker_buffer_size": config.grain_per_worker_buffer_size,
+      "elastic": config.grain_use_elastic_iterator,
   }
   if config.use_sft and config.use_multimodal:
-    preprocessing_fn_kwargs["image_column"] = config.train_image_column
+    image_col, audio_col = _sft_media_columns(config, config.train_image_column, config.train_audio_column)
+    preprocessing_fn_kwargs["image_column"] = image_col
+    preprocessing_fn_kwargs["audio_column"] = audio_col
 
   preprocessing_fn = functools.partial(
       pipeline_fn,
@@ -932,10 +1428,21 @@ def make_grain_train_iterator(
   # While in other cases, get_ds_fn and preprocessing_fn to produce a data iterator and
   # pass to MultiHostDataLoadIterator
   if config.colocated_python_data_input:
+    count_shards = config.grain_file_type == "arrayrecord"
+    if count_shards:
+      get_ds_fn = arrayrecord_utils.ColocatedArrayRecordDatasetLoader(
+          get_ds_fn,
+          grain_train_files,
+          mixture_config_path=config.grain_train_mixture_config_path,
+          hf_access_token=config.hf_access_token,
+          max_workers=config.grain_data_source_max_workers,
+          manifest_path=train_manifest_path,
+          write_manifest=write_manifest,
+      )
     if config.grain_use_elastic_iterator:
       preprocessing_fn = functools.partial(_make_elastic_iterator, config=config, preprocessing_fn=preprocessing_fn)
 
-    global_shape = (config.global_batch_size_to_load, config.max_target_length)
+    global_shape = (loaded_global_batch_size, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(
         get_ds_fn,
         preprocessing_fn,
@@ -943,6 +1450,8 @@ def make_grain_train_iterator(
         global_shape,
         checkpoint_path=config.checkpoint_dir,
         elastic=config.grain_use_elastic_iterator,
+        count_shards=count_shards,
+        per_shard_state=uses_elastic_iter_dataset(config),
     )
 
   if 0 < config.expansion_factor_real_data < 1:
@@ -959,8 +1468,15 @@ def make_grain_train_iterator(
       train_dataloader = preprocessing_fn(dataset=train_ds)
       train_dataloader_list.append(train_dataloader)
     return [
-        multihost_dataloading.MultiHostDataLoadIterator(x, global_mesh, config.generate_padding_batch_train)
-        for x in train_dataloader_list
+        multihost_dataloading.MultiHostDataLoadIterator(
+            x,
+            global_mesh,
+            config.generate_padding_batch_train,
+            checkpoint_shard=input_pipeline_utils.get_loading_host_shard(
+                process_indices, shard_offset=i, shards_per_host=num_dataloader_to_restore
+            ),
+        )
+        for i, x in enumerate(train_dataloader_list)
     ]
 
   # Default non-colocated, expansion_factor_real_data >=1 path
@@ -970,21 +1486,13 @@ def make_grain_train_iterator(
       dataloading_host_count=shard_count,
   )
   if config.grain_use_elastic_iterator:
-    mp_options = (
-        grain.MultiprocessingOptions(
-            num_workers=config.grain_worker_count,
-            per_worker_buffer_size=config.grain_per_worker_buffer_size,
-        )
-        if config.grain_worker_count > 0
-        else None
-    )
     train_dataloader = _make_elastic_iterator(
         train_ds,
         config,
         preprocessing_fn,
         shard_index=shard_index,
         shard_count=shard_count,
-        mp_opts=mp_options,
+        mp_opts=_elastic_multiprocessing_options(config),
     )
   else:
     train_dataloader = preprocessing_fn(dataset=train_ds)
@@ -994,6 +1502,7 @@ def make_grain_train_iterator(
       global_mesh,
       config.generate_padding_batch_train,
       expansion_loading_factor_for_grain=config.expansion_factor_real_data,
+      checkpoint_shard=input_pipeline_utils.get_loading_host_shard(process_indices),
   )
 
 
@@ -1001,8 +1510,13 @@ def make_grain_eval_iterator(
     config: ml_collections.ConfigDict,
     global_mesh,
     process_indices,
+    file_instructions: dict[str, tuple[arrayrecord_utils.FileInstruction, ...]] | None = None,
 ):
-  """Load, preprocess dataset and return iterators"""
+  """Load, preprocess dataset and return iterators
+
+  `file_instructions` are as in `make_grain_train_iterator`.
+  """
+  _check_file_instructions(config, file_instructions)
   assert (
       config.global_batch_size_to_load_eval % global_mesh.size == 0
   ), "Batch size should be divisible by number of global devices."
@@ -1056,10 +1570,28 @@ def make_grain_eval_iterator(
       grain_prefetch_buffer_size=config.grain_prefetch_buffer_size_eval,
       grain_data_source_max_workers=config.grain_data_source_max_workers,
       grain_index_storage_option=getattr(config, "grain_index_storage_option", None),
-      hf_access_token=getattr(config, "hf_access_token", None),
+      hf_access_token=config.hf_access_token,
       dataset_config=dataset_config,
       split="eval",
+      hf_dataset_kwargs=_get_hf_dataset_kwargs(config, "eval"),
   )
+  eval_manifest_path = config.grain_eval_file_manifest_path
+  write_manifest = config.grain_write_file_manifest
+  if (
+      file_instructions is None
+      and eval_manifest_path
+      and config.grain_file_type == "arrayrecord"
+      and not config.colocated_python_data_input
+  ):
+    file_instructions = arrayrecord_utils.resolve_local_manifest_instructions(
+        grain_eval_files,
+        eval_manifest_path,
+        hf_access_token=config.hf_access_token,
+        max_workers=config.grain_data_source_max_workers,
+        write_manifest=write_manifest,
+    )
+  if file_instructions is not None:
+    get_ds_fn = functools.partial(get_ds_fn, file_instructions=file_instructions)
 
   eval_preprocessing_fn_kwargs = {
       "config": config,
@@ -1067,9 +1599,15 @@ def make_grain_eval_iterator(
       "tokenize": config.tokenize_eval_data,
       "grain_worker_count": config.grain_worker_count_eval,
       "grain_per_worker_buffer_size": config.grain_per_worker_buffer_size_eval,
+      # The eval pipeline is not wrapped in an ElasticIterator, so it batches and prefetches itself.
+      "elastic": False,
+      "is_eval": True,
   }
   if config.use_sft and config.use_multimodal:
-    eval_preprocessing_fn_kwargs["image_column"] = config.eval_image_column
+    image_col, audio_col = _sft_media_columns(config, config.eval_image_column, config.eval_audio_column)
+    eval_preprocessing_fn_kwargs["image_column"] = image_col
+    eval_preprocessing_fn_kwargs["audio_column"] = audio_col
+    eval_preprocessing_fn_kwargs["is_eval"] = True
 
   preprocessing_fn = functools.partial(
       pipeline_fn,
@@ -1087,6 +1625,16 @@ def make_grain_eval_iterator(
         eval_dataloader, global_mesh, config.generate_padding_batch_eval
     )
   else:
+    count_shards = config.grain_file_type == "arrayrecord"
+    if count_shards:
+      get_ds_fn = arrayrecord_utils.ColocatedArrayRecordDatasetLoader(
+          get_ds_fn,
+          grain_eval_files,
+          hf_access_token=config.hf_access_token,
+          max_workers=config.grain_data_source_max_workers,
+          manifest_path=eval_manifest_path,
+          write_manifest=write_manifest,
+      )
     global_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(
         get_ds_fn,
@@ -1096,4 +1644,5 @@ def make_grain_eval_iterator(
         checkpoint_path=config.checkpoint_dir,
         # The eval pipeline is not wrapped in an ElasticIterator.
         elastic=False,
+        count_shards=count_shards,
     )

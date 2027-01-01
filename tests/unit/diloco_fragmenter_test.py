@@ -40,12 +40,12 @@ _VOCAB = 11  # Not divisible by the number of layer fragments: exercises the rem
 _EMB = 6
 
 
-def _config(num_fragments, bucketize, sequential=False):
+def _config(num_fragments, bucketize, sequential=False, param_scan_axis=0):
   return SimpleNamespace(
       num_decoder_layers=_NUM_LAYERS,
       num_diloco_fragments=num_fragments,
       use_sequential_layers=sequential,
-      param_scan_axis=0,
+      param_scan_axis=param_scan_axis,
       diloco_bucketize_non_scanned=bucketize,
   )
 
@@ -302,6 +302,44 @@ class FragmentedTreeManipulatorTest(parameterized.TestCase):
       manipulator.get_flat_fragment(params, 3)
     with self.assertRaisesRegex(ValueError, r"fragment_idx \(-1\) must be in \[0, 3\)"):
       manipulator.apply_flat_fragment(params, -1, {})
+
+  def test_create_with_nonzero_param_scan_axis_and_1d_leaf_under_layers(self):
+    """Verifies that a 1-D leaf under /layers/ stays in fragment 0 when param_scan_axis >= 1.
+
+    MaxText's base.yml sets param_scan_axis=1 by default, which is inherited by nearly all model
+    configs including llama3.1-8b, gemma3-4b, qwen3-8b, and deepseek3-671b. Under param_scan_axis=1,
+    1-D leaves can still appear under /layers/, such as Llama 3.1 FP8 per-layer kernel_scale arrays
+    kept on axis 0 by create_scanned_layers or unscanned 1-D norm scales and vectors. Indexing
+    v.shape[param_scan_axis] without checking len(v.shape) > param_scan_axis raises IndexError.
+    """
+    params = {
+        "decoder": {
+            "layers": {
+                "mlp": jnp.arange(_EMB * _NUM_LAYERS * 3, dtype=jnp.float32).reshape(_EMB, _NUM_LAYERS, 3),
+                "norm": jnp.arange(_EMB * _NUM_LAYERS, dtype=jnp.float32).reshape(_EMB, _NUM_LAYERS),
+                "shared_scale": jnp.arange(_EMB, dtype=jnp.float32),
+            },
+            "final_norm": jnp.arange(_EMB, dtype=jnp.float32),
+        },
+    }
+    config = _config(num_fragments=3, bucketize=False, param_scan_axis=1)
+    manipulator = fragmenter.FragmentedTreeManipulator.create(params, config)
+
+    shared_scale_key = _keystr("decoder", "layers", "shared_scale")
+    mlp_key = _keystr("decoder", "layers", "mlp")
+    norm_key = _keystr("decoder", "layers", "norm")
+    self.assertFalse(manipulator.keypath_to_is_scanned[shared_scale_key])
+    self.assertTrue(manipulator.keypath_to_is_scanned[mlp_key])
+    self.assertTrue(manipulator.keypath_to_is_scanned[norm_key])
+
+    frag0 = manipulator.get_flat_fragment(params, 0)
+    self.assertIn(shared_scale_key, frag0)
+    np.testing.assert_array_equal(frag0[shared_scale_key], params["decoder"]["layers"]["shared_scale"])
+    for f in range(1, config.num_diloco_fragments):
+      frag = manipulator.get_flat_fragment(params, f)
+      self.assertNotIn(shared_scale_key, frag)
+      self.assertEqual(frag[mlp_key].shape, (_EMB, _NUM_LAYERS // 2, 3))
+      self.assertEqual(frag[norm_key].shape, (_EMB, _NUM_LAYERS // 2))
 
 
 class SpmdStreamingSyncTest(parameterized.TestCase):

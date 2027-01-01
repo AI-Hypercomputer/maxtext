@@ -16,7 +16,9 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
+import numpy as np
 import pytest
 
 import jax
@@ -157,6 +159,97 @@ class TfdsDataProcessingTest(unittest.TestCase):
     eval_batch2 = get_first_batch(self.eval_iter)
     self.assertTrue((eval_batch1["inputs"] == eval_batch2["inputs"]).all())
     self.assertTrue((eval_batch1["targets"] == eval_batch2["targets"]).all())
+
+
+class TfdsTunixGradientAccumulationTest(unittest.TestCase):
+  """Regression tests for TFDS train/eval batch sizing with Tunix gradient accumulation."""
+
+  @staticmethod
+  def _make_config(**overrides):
+    """Builds a minimal offline MaxText config and 1D CPU device mesh."""
+    cfg_kwargs = {
+        "per_device_batch_size": 1,
+        "eval_per_device_batch_size": 1,
+        "gradient_accumulation_steps": 2,
+        "use_tunix_gradient_accumulation": True,
+        "run_name": "test_tfds_ga",
+        "mesh_axes": ["data"],
+        "logical_axis_rules": [["batch", "data"]],
+        "data_sharding": ["data"],
+        "base_output_directory": get_test_base_output_directory(cloud_path="gs://max-experiments/"),
+        "dataset_path": "unused",
+        "tokenizer_path": os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "tokenizer.default"),
+        "tokenize_train_data": False,
+        "tokenize_eval_data": False,
+        "packing": False,
+        "enable_data_shuffling": False,
+        "enable_checkpointing": False,
+        "max_target_length": 8,
+        "skip_jax_distributed_system": True,
+    }
+    cfg_kwargs.update(overrides)
+    config = pyconfig.initialize([sys.argv[0], get_test_config_path()], **cfg_kwargs)
+    mesh = Mesh(mesh_utils.create_device_mesh((len(jax.devices()),)), config.mesh_axes)
+    process_indices = input_pipeline_interface.get_process_loading_real_data(
+        config.data_sharding,
+        config.global_batch_size_to_load,
+        config.global_batch_size_to_train_on,
+        config.max_target_length,
+        mesh,
+    )
+    return config, mesh, process_indices
+
+  def test_non_colocated_train_divides_batch_and_eval_keeps_eval_batch(self):
+    """TFDS train yields micro-batches under Tunix GA while eval keeps global_batch_size_to_load_eval."""
+    cfg, mesh, process_indices = self._make_config()
+    num_devices = jax.device_count()
+    self.assertEqual(cfg.global_batch_size_to_load, 2 * num_devices)
+    self.assertEqual(cfg.global_batch_size_to_load_eval, num_devices)
+
+    raw_ds = tf.data.Dataset.from_tensor_slices({"text": np.ones((64, 16), dtype=np.int32)})
+    with mock.patch.object(tfds_data_processing, "get_datasets", return_value=raw_ds):
+      train_iter = tfds_data_processing.make_tfds_train_iterator(cfg, mesh, process_indices)
+      eval_iter = tfds_data_processing.make_tfds_eval_iterator(cfg, mesh, process_indices)
+      train_batch = next(train_iter)
+      eval_batch = next(eval_iter)
+
+    self.assertEqual(train_batch["inputs"].shape, (num_devices, 8))
+    self.assertEqual(eval_batch["inputs"].shape, (num_devices, 8))
+
+  def test_colocated_train_uses_loaded_global_batch_size(self):
+    """Colocated TFDS passes per-yield micro-batch sizes to preprocessing_fn and global_shape."""
+    cfg, mesh, process_indices = self._make_config()
+    cfg = cfg.replace(colocated_python_data_input=True)
+    num_devices = jax.device_count()
+
+    with mock.patch.object(
+        tfds_data_processing.multihost_dataloading,
+        "RemoteIteratorWrapper",
+        return_value=object(),
+    ) as wrapper:
+      tfds_data_processing.make_tfds_train_iterator(cfg, mesh, process_indices)
+
+    _, preprocessing_fn, _, global_shape = wrapper.call_args.args
+    self.assertEqual(global_shape, (num_devices, 8))
+    self.assertEqual(preprocessing_fn.keywords["global_batch_size"], num_devices)
+
+  def test_train_rejects_microbatch_not_divisible_by_mesh_size(self):
+    """TFDS train rejects step batch divisible by mesh.size when per-yield micro-batch is not."""
+    cfg, mesh, process_indices = self._make_config()
+    bad_cfg = cfg.replace(
+        global_batch_size_to_load=mesh.size * 3,
+        gradient_accumulation_steps=2,
+        use_tunix_gradient_accumulation=True,
+    )
+    if (mesh.size * 3) // 2 % mesh.size == 0:
+      bad_cfg = cfg.replace(
+          global_batch_size_to_load=12,
+          gradient_accumulation_steps=2,
+          use_tunix_gradient_accumulation=True,
+      )
+      mesh = mock.Mock(size=4)
+    with self.assertRaisesRegex(AssertionError, "divisible by number of global devices"):
+      tfds_data_processing.make_tfds_train_iterator(bad_cfg, mesh, process_indices)
 
 
 if __name__ == "__main__":

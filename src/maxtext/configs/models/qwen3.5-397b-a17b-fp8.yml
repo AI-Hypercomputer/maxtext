@@ -87,5 +87,6 @@ unquantized_modules: [
   "in_proj_ba",
   "A_log",
   "dt_bias",
-  "norm"
+  "norm",
+  "mtp_projection"
 ]

@@ -34,6 +34,7 @@ except ImportError as error:
 
 import jax
 
+from maxtext.input_pipeline import data_processing_utils
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline.packing import sequence_packing
 from maxtext.input_pipeline import input_pipeline_utils
@@ -113,6 +114,7 @@ def preprocessing_pipeline(
     drop_remainder: bool = True,
     prefetch_size=tf.data.experimental.AUTOTUNE,
     hf_access_token: str = "",
+    tokenizer_trust_remote_code: bool = False,
 ):
   """pipeline for preprocessing TFDS dataset."""
   missing = [c for c in data_column_names if c not in dataset.element_spec]
@@ -141,7 +143,9 @@ def preprocessing_pipeline(
   )
   data_column_names = ("inputs", "targets")
 
-  tokenizer_model = input_pipeline_utils.get_tokenizer(tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token)
+  tokenizer_model = input_pipeline_utils.get_tokenizer(
+      tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token, trust_remote_code=tokenizer_trust_remote_code
+  )
   if tokenizer_model.pad_id is not None:
     pad_id = tokenizer_model.pad_id
   elif tokenizer_model.unk_id is not None:
@@ -208,10 +212,8 @@ def make_tfds_train_iterator(
     process_indices_train,
 ):
   """load dataset, preprocess and return iterators"""
-  assert (
-      config.global_batch_size_to_load % global_mesh.size == 0
-  ), "Batch size should be divisible by number of global devices."
-
+  loaded_global_batch_size = data_processing_utils.get_loaded_global_batch_size(config, is_eval=False)
+  assert loaded_global_batch_size % global_mesh.size == 0, "Batch size should be divisible by number of global devices."
   get_datasets_kwargs = {
       "dataset_name": config.dataset_name,
       "dataset_path": config.dataset_path,
@@ -232,7 +234,7 @@ def make_tfds_train_iterator(
         dataset=train_ds,
         tokenizer_path=config.tokenizer_path,
         tokenizer_type=config.tokenizer_type,
-        global_batch_size=config.global_batch_size_to_load,
+        global_batch_size=loaded_global_batch_size,
         max_target_length=config.max_target_length,
         data_column_names=config.train_data_columns,
         shuffle=config.enable_data_shuffling,
@@ -243,6 +245,7 @@ def make_tfds_train_iterator(
         num_epochs=config.num_epoch,
         pack_examples=config.packing,
         hf_access_token=config.hf_access_token,
+        tokenizer_trust_remote_code=config.tokenizer_trust_remote_code,
     )
     return multihost_dataloading.MultiHostDataLoadIterator(
         train_dataloader, global_mesh, config.generate_padding_batch_train
@@ -256,7 +259,7 @@ def make_tfds_train_iterator(
         preprocessing_pipeline,
         tokenizer_path=config.tokenizer_path,
         tokenizer_type=config.tokenizer_type,
-        global_batch_size=config.global_batch_size_to_load,
+        global_batch_size=loaded_global_batch_size,
         max_target_length=config.max_target_length,
         data_column_names=config.train_data_columns,
         shuffle=config.enable_data_shuffling,
@@ -267,8 +270,9 @@ def make_tfds_train_iterator(
         num_epochs=config.num_epoch,
         pack_examples=config.packing,
         hf_access_token=config.hf_access_token,
+        tokenizer_trust_remote_code=config.tokenizer_trust_remote_code,
     )
-    global_shape = (config.global_batch_size_to_load, config.max_target_length)
+    global_shape = (loaded_global_batch_size, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(
         get_ds_fn, preprocessing_fn, global_mesh, global_shape, checkpoint_path=config.checkpoint_dir
     )
@@ -310,6 +314,7 @@ def make_tfds_eval_iterator(
         add_eos=config.add_eos,
         pack_examples=config.packing,
         hf_access_token=config.hf_access_token,
+        tokenizer_trust_remote_code=config.tokenizer_trust_remote_code,
     )
     return multihost_dataloading.MultiHostDataLoadIterator(
         eval_dataloader, global_mesh, config.generate_padding_batch_eval
@@ -337,6 +342,7 @@ def make_tfds_eval_iterator(
         add_eos=config.add_eos,
         pack_examples=config.packing,
         hf_access_token=config.hf_access_token,
+        tokenizer_trust_remote_code=config.tokenizer_trust_remote_code,
     )
     global_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(

@@ -63,7 +63,7 @@ uv pip install --resolution=lowest \
 uv pip install --no-deps maxtext-*-py3-none-any.whl
 ```
 
-CI builds this environment on every pull request and runs the tests marked `decoupled_target` in it (the `cpu-unit` job, first worker group), so a newly added unguarded Google Cloud import fails there:
+CI builds this environment on every pull request and runs the tests marked `decoupled_target` in it (the `Targeted Decoupled Tests` job), so a newly added unguarded Google Cloud import fails there:
 
 ```bash
 DECOUPLE_GCLOUD=TRUE pytest -v -m decoupled_target --ignore=tests/post_training

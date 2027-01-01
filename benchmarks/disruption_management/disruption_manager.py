@@ -136,7 +136,7 @@ class DisruptionManager:
     else:
       print(f"Monitoring for workload: {workload_name} exited without trigger.")
 
-  # TODO(sujinesh): Implement recovery.
+  # TODO: Implement recovery.
   def _monitor_recovery(self) -> None:
     """Monitors for recovery trigger and initiates recovery."""
     raise NotImplementedError("Recovery not implemented yet.")

@@ -26,6 +26,7 @@ from maxtext.integration.vllm.hybrid_cache_utils import (
     build_qwen_gdn_cache_layout,
     call_with_supported_kwargs,
     gather_layer_kv_caches,
+    get_hybrid_state_layout,
     normalize_vllm_input_positions,
     resolve_layer_kv_cache_indices,
     scatter_layer_kv_caches,
@@ -132,6 +133,21 @@ class QwenGdnCacheLayoutTest(unittest.TestCase):
     self.assertEqual(dtypes, (torch.bfloat16, torch.float32))
     self.assertEqual(page_size_bytes, 2_146_304)
 
+  @pytest.mark.cpu_only
+  def test_hybrid_state_layout_dispatches_on_decoder_block(self):
+    # This is what MaxTextForCausalLM.get_mamba_state_{shape,dtype}_from_config
+    # report to tpu-inference: (conv state, recurrent state), in that order.
+    cfg = SimpleNamespace(
+        decoder_block="qwen3_5",
+        gdn_num_value_heads=32,
+        gdn_num_key_heads=16,
+        gdn_key_head_dim=128,
+        gdn_value_head_dim=128,
+        gdn_conv_kernel_dim=4,
+    )
+
+    self.assertEqual(get_hybrid_state_layout(cfg, torch), build_qwen_gdn_cache_layout(cfg, torch))
+
 
 class VllmInputPositionsTest(unittest.TestCase):
   """Verify vLLM position layouts are converted to MaxText decode layouts."""
@@ -220,6 +236,40 @@ class LayerOrderedKvCachesTest(unittest.TestCase):
     self.assertEqual(layer_view, ["c0", "c1", "c1"])
     # The highest-numbered sharing layer's update wins.
     self.assertEqual(scattered, ["c0'", "c1''"])
+
+  @pytest.mark.cpu_only
+  def test_unchanged_sharing_layers_do_not_clobber_the_donor_update(self):
+    # KV-sharing with the donor updated and the sharing layer only reading:
+    # layer 2 redirects to layer 1's cache and leaves its gathered entry as-is.
+    kv_caches = [object(), object()]
+    index_map = {"layer.0": 0, "layer.1": 1, "layer.2": 1}
+
+    physical_indices = resolve_layer_kv_cache_indices(index_map, len(kv_caches))
+    layer_view = gather_layer_kv_caches(kv_caches, physical_indices)
+    updated_c0, updated_c1 = object(), object()
+    updated_view = [updated_c0, updated_c1, layer_view[2]]  # layer 2 untouched
+    scattered = scatter_layer_kv_caches(kv_caches, updated_view, physical_indices)
+
+    self.assertIs(scattered[0], updated_c0)
+    self.assertIs(scattered[1], updated_c1)
+
+  @pytest.mark.cpu_only
+  def test_gemma4_e2b_kv_sharing_round_trip_keeps_every_donor_update(self):
+    # gemma4-e2b: 35 layers, the last 20 share the caches of layers 13
+    # (sliding) and 14 (global); tpu-inference allocates 15 physical caches.
+    # The gemma4 decoder writes the 15 donor slots and never the shared ones.
+    num_layers, num_physical = 35, 15
+    donor = {lyr: (14 if (lyr + 1) % 5 == 0 else 13) for lyr in range(num_physical, num_layers)}
+    index_map = {f"layer.{lyr}": (donor.get(lyr, lyr)) for lyr in range(num_layers)}
+    kv_caches = [f"c{i}" for i in range(num_physical)]
+
+    physical_indices = resolve_layer_kv_cache_indices(index_map, num_physical)
+    layer_view = gather_layer_kv_caches(kv_caches, physical_indices)
+    for slot in range(num_physical):
+      layer_view[slot] = f"c{slot}'"
+    scattered = scatter_layer_kv_caches(kv_caches, layer_view, physical_indices)
+
+    self.assertEqual(scattered, [f"c{i}'" for i in range(num_physical)])
 
   @pytest.mark.cpu_only
   def test_missing_map_keeps_positional_indexing(self):

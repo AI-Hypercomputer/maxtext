@@ -234,8 +234,8 @@ def install_ops_script_str(run_name, log_name):
       fi
     done
   fi
-  sudo chmod 777 /etc/google-cloud-ops-agent/config.yaml
-  sudo echo \\"{create_ops_config_str(run_name, log_name)}\\" >> /etc/google-cloud-ops-agent/config.yaml
+  sudo chmod 0644 /etc/google-cloud-ops-agent/config.yaml
+  echo \\"{create_ops_config_str(run_name, log_name)}\\" | sudo tee -a /etc/google-cloud-ops-agent/config.yaml > /dev/null
   sudo service google-cloud-ops-agent restart
 """
 

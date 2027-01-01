@@ -18,9 +18,13 @@
 #    - Tags the tested Docker image with the result of the Airflow DAG (E2E tests):
 #      verified-e2e-<tag>, failed-e2e-<tag>, or unknown-e2e-<tag>.
 #    - If E2E passed on an image from the daily build that also passed CI (verified-ci-<tag>),
-#      it promotes the image (and its nightly counterpart) by tagging it with the latest tag.
+#      it promotes the image (and its nightly counterpart; for maxtext_jax_nightly, only if
+#      verified-smoke-<tag> is present) by tagging it with latest.
+#    - After a post-training run, it also tags the image with pw_<first 12 characters of the digest>_<build date>
+#      for each Pathways server image the run used, whether the E2E tests passed or not.
 # 2. Manual workflow dispatch (workflow_dispatch):
-#    - Forcefully promotes a Docker image when Airflow E2E tests could not run (e.g. due to capacity).
+#    - Forcefully promotes a Docker image when Airflow E2E tests could not run (e.g. due to capacity), after a
+#      reviewer approves the run in the manual-image-promotion environment.
 
 name: Promote MaxText Docker Image
 run-name: >-
@@ -34,7 +38,7 @@ on:
   workflow_dispatch:
     inputs:
       docker_image:
-        description: 'Full Docker image URI to promote, e.g. us-docker.pkg.dev/<project>/maxtext-images/tpu_pre_training:<tag> (7-char SHA for RC images, or GitHub run ID for daily images)'
+        description: 'Full Docker image URI to promote: us-docker.pkg.dev/<project>/maxtext-images/<name>:<tag>, where <name>:<tag> is tpu_pre_training:<SHA>, tpu_post_training:<SHA>, gpu_pre_training:amd64-<SHA>, maxtext_jax_stable:<run ID>, maxtext_post_training_stable:<run ID>, or maxtext_gpu_jax_stable:amd64-<run ID>.'
         required: true
         type: string
 
@@ -47,7 +51,27 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       e2e_state: ${{ steps.report.outputs.e2e_state }}
+      image: ${{ steps.validate.outputs.image }}
+      image_tag: ${{ steps.validate.outputs.image_tag }}
     steps:
+      # Only the account in AIRFLOW_CALLBACK_ACTOR may report E2E results, so that other accounts cannot use
+      # repository_dispatch to skip the approval that manual promotions need. github.triggering_actor is whoever started
+      # this attempt; github.actor stays the original sender when a run is re-run.
+      - name: Verify callback sender
+        if: github.event_name == 'repository_dispatch'
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+          EXPECTED_ACTOR: ${{ vars.AIRFLOW_CALLBACK_ACTOR }}
+        run: |
+          if [[ -z "${EXPECTED_ACTOR}" ]]; then
+            echo "::error::Set the AIRFLOW_CALLBACK_ACTOR repository variable to the GitHub login that sends Airflow callbacks."
+            exit 1
+          fi
+          if [[ "${ACTOR}" != "${EXPECTED_ACTOR}" ]]; then
+            echo "::error::Refusing repository_dispatch from ${ACTOR}: Airflow callbacks come from ${EXPECTED_ACTOR}."
+            exit 1
+          fi
+
       - name: Report DAG result
         id: report
         if: github.event_name == 'repository_dispatch'
@@ -93,12 +117,74 @@ jobs:
           echo "Docker Image:  ${DOCKER_IMAGE}"
           echo "================================"
 
+      # The image URI from the callback payload or the manual input is untrusted, so validate it before anything runs on
+      # the build runners. Keep IMAGE_RE in sync with the image URIs that run_e2e_tests.yml sends to Airflow.
+      - name: Validate Docker image
+        id: validate
+        shell: bash
+        env:
+          DOCKER_IMAGE: ${{ github.event.client_payload.docker_image || inputs.docker_image }}
+          PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+        run: |
+          set -euo pipefail
+          # Release Candidate images are tagged with a commit SHA and daily stable images with a GitHub run ID; GPU
+          # image tags carry an amd64- prefix.
+          REGISTRY="us-docker.pkg.dev/${PROJECT_NAME:-tpu-prod-env-multipod}/maxtext-images"
+          IMAGE_RE='^((tpu_pre_training|tpu_post_training):[0-9a-f]{7,40}|gpu_pre_training:amd64-[0-9a-f]{7,40}|(maxtext_jax|maxtext_post_training)_stable:[0-9]+|maxtext_gpu_jax_stable:amd64-[0-9]+)$'
+          NAME_AND_TAG="${DOCKER_IMAGE#"${REGISTRY}/"}"
+          if [[ "${NAME_AND_TAG}" == "${DOCKER_IMAGE}" || ! "${NAME_AND_TAG}" =~ ${IMAGE_RE} ]]; then
+            printf 'Requested image: %q\n' "${DOCKER_IMAGE}"
+            echo "::error::Refusing to promote the requested image: expected ${REGISTRY}/<name>:<tag>, where <name>:<tag> matches ${IMAGE_RE}"
+            exit 1
+          fi
+          {
+            echo "image=${DOCKER_IMAGE%:*}"
+            echo "image_tag=${DOCKER_IMAGE##*:}"
+          } >> "$GITHUB_OUTPUT"
+
+  approve_manual_promotion:
+    name: Approve Manual Promotion
+    needs: handle_result
+    # Manual promotions bypass the Airflow E2E results, including the verified-e2e-<tag> tags that the release pipeline
+    # requires, so a reviewer of the manual-image-promotion environment has to approve them.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: manual-image-promotion
+    permissions:
+      actions: read
+    steps:
+      # GitHub creates a referenced environment without protection rules and lets admins bypass them by default, so fail
+      # closed until the environment requires reviewers who cannot approve their own runs and admins cannot bypass.
+      - name: Check approval rules
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.handle_result.outputs.image }}
+          IMAGE_TAG: ${{ needs.handle_result.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          GATED=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/environments/manual-image-promotion" \
+            --jq '.can_admins_bypass == false and ([.protection_rules[]? | select(.type == "required_reviewers" and
+              .prevent_self_review and ((.reviewers // []) | length) > 0)] | length) > 0')
+          if [[ "${GATED}" != "true" ]]; then
+            echo "::error::The manual-image-promotion environment must require reviewers, prevent self-review, and block admin bypass."
+            exit 1
+          fi
+          echo "Manual promotion of ${IMAGE}:${IMAGE_TAG} was approved."
+
   tag_docker_image:
     name: Promote Docker Image
-    needs: handle_result
-    if: needs.handle_result.result == 'success'
+    needs: [handle_result, approve_manual_promotion]
+    # Re-running only this job reuses the results of the jobs it needs, so check the callback sender again here, and
+    # never reuse an approval: a manual promotion has to be dispatched and approved again.
+    if: >-
+      !cancelled() &&
+      github.repository == 'AI-Hypercomputer/maxtext' &&
+      needs.handle_result.result == 'success' &&
+      ((github.event_name == 'repository_dispatch' && github.triggering_actor == vars.AIRFLOW_CALLBACK_ACTOR) ||
+       (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' &&
+        needs.approve_manual_promotion.result == 'success'))
     runs-on: linux-x86-n4-16-buildkit
-    container: google/cloud-sdk:524.0.0
+    container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
     steps:
       - name: Configure Docker
         run: gcloud auth configure-docker us-docker.pkg.dev -q
@@ -106,7 +192,9 @@ jobs:
         shell: bash
         env:
           E2E_STATE: ${{ needs.handle_result.outputs.e2e_state || 'success' }}
-          PAYLOAD_IMAGE: ${{ github.event.client_payload.docker_image || inputs.docker_image }}
+          IMAGE: ${{ needs.handle_result.outputs.image }}
+          IMAGE_TAG: ${{ needs.handle_result.outputs.image_tag }}
+          PATHWAYS_SERVER_DIGESTS: ${{ github.event.client_payload.pathways_server_digests }}
         run: |
           tag_image() {
             local img="$1"
@@ -117,25 +205,57 @@ jobs:
 
           # Promotes a daily stable image to latest once it has also passed CI. Nightly images are
           # built alongside stable ones but are not E2E tested, so they are promoted together with
-          # their stable counterpart.
+          # their stable counterpart (for maxtext_jax_nightly, only if smoke tests verified it).
           promote_to_latest() {
             if gcloud container images describe "${IMAGE}:verified-ci-${IMAGE_TAG}" >/dev/null 2>&1; then
               tag_image "${IMAGE}" "latest"
               local nightly_image="${IMAGE%_stable}_nightly"
-              if gcloud container images describe "${nightly_image}:${IMAGE_TAG}" >/dev/null 2>&1; then
-                tag_image "${nightly_image}" "latest"
-              else
+              local nightly_digest
+              nightly_digest=$(gcloud container images describe "${nightly_image}:${IMAGE_TAG}" --format='value(image_summary.digest)' 2>/dev/null || true)
+              if [[ -z "${nightly_digest}" ]]; then
                 echo "Nightly image ${nightly_image}:${IMAGE_TAG} does not exist. Skipping nightly image tagging."
+              elif [[ "${nightly_image}" == */maxtext_jax_nightly ]]; then
+                local verified_digest
+                verified_digest=$(gcloud container images describe "${nightly_image}:verified-smoke-${IMAGE_TAG}" --format='value(image_summary.digest)' 2>/dev/null || true)
+                if [[ "${nightly_digest}" != "${verified_digest}" ]]; then
+                  echo "Nightly image ${nightly_image}:${IMAGE_TAG} does not match verified-smoke-${IMAGE_TAG}. Skipping latest tag."
+                else
+                  echo "Tagging ${nightly_image}@${verified_digest} as latest..."
+                  gcloud container images add-tag "${nightly_image}@${verified_digest}" "${nightly_image}:latest" --quiet
+                fi
+              else
+                tag_image "${nightly_image}" "latest"
               fi
             else
               echo "${IMAGE}:verified-ci-${IMAGE_TAG} does not exist. Skipping latest tag."
             fi
           }
 
-          # Both Airflow and manual runs pass the full image URI (<image>:<tag>).
-          IMAGE="${PAYLOAD_IMAGE%:*}"
-          IMAGE_TAG="${PAYLOAD_IMAGE##*:}"
+          # Prints the tags of image $1:$2, one per line (same lookup as release_pipeline.yml).
+          tags_of() {
+            local digest
+            digest=$(gcloud container images describe "$1:$2" --format='value(image_summary.digest)') || return 0
+            gcloud container images list-tags "$1" --filter="digest=\"${digest}\"" --flatten='tags[]' --format='value(tags)'
+          }
 
+          # Tags a post-training image pw_<first 12 characters of the digest>_<build date> for each Pathways
+          # server digest that its E2E run sent. The build date comes from its maxtext_<commit>_<date> tag.
+          tag_pathways_digests() {
+            local commit_tag digest digests
+            [[ -n "${PATHWAYS_SERVER_DIGESTS}" ]] || return 0
+            commit_tag=$(grep -m 1 -E '^maxtext_[0-9a-f]+_[0-9]{8}$' <<< "$(tags_of "${IMAGE}" "${IMAGE_TAG}")" || true)
+            IFS=', ' read -ra digests <<< "${PATHWAYS_SERVER_DIGESTS}"
+            for digest in "${digests[@]}"; do
+              if [[ -n "${commit_tag}" && "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                tag_image "${IMAGE}" "pw_${digest:7:12}_${commit_tag##*_}" || echo "Could not add the Pathways tag for ${digest}."
+              else
+                echo "Skipping Pathways digest ${digest}: no maxtext_<commit>_<date> tag on the image, or not a digest."
+              fi
+            done
+          }
+
+          # handle_result validated the image URI (<image>:<tag>) from Airflow or the manual input and split it into
+          # IMAGE and IMAGE_TAG.
           if ! gcloud container images describe "${IMAGE}:${IMAGE_TAG}" >/dev/null 2>&1; then
             echo "Error: Image ${IMAGE}:${IMAGE_TAG} was not found."
             exit 1
@@ -146,6 +266,7 @@ jobs:
             success)
               tag_image "${IMAGE}" "verified-e2e-${IMAGE_TAG}"
               gcloud container images untag "${IMAGE}:failed-e2e-${IMAGE_TAG}" --quiet 2>/dev/null || true
+              gcloud container images untag "${IMAGE}:unknown-e2e-${IMAGE_TAG}" --quiet 2>/dev/null || true
               # Only daily-build images are promoted to latest. RC images already get latest-rc
               # when they are built.
               if [[ "$IMAGE" == *_stable ]]; then
@@ -159,3 +280,6 @@ jobs:
               tag_image "${IMAGE}" "unknown-e2e-${IMAGE_TAG}"
               ;;
           esac
+
+          # Post-training runs send the Pathways server images they used, whatever the result.
+          tag_pathways_digests

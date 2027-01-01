@@ -100,7 +100,7 @@ def to_diloco_checkpoint_dict(state: Any, config: Any = None) -> dict[str, Any]:
     inner_state = state.inner_state
     params = getattr(state, "params", None)
     outer_opt_state = getattr(state, "outer_opt_state", None)
-    step = getattr(state, "step", jnp.array(0, dtype=jnp.int32))
+    step = getattr(state, "step", jnp.array(0, dtype=jnp.uint32))
   else:
     # Single-replica state (e.g. abstract TrainStateNNX passed during checkpoint restoration)
     def _add_diloco_dim(leaf):
@@ -131,7 +131,7 @@ def to_diloco_checkpoint_dict(state: Any, config: Any = None) -> dict[str, Any]:
         nesterov=True,
     )
     outer_opt_state = outer_optimizer.init(params)
-    step = getattr(getattr(state, "optimizer", None), "step", jnp.array(0, dtype=jnp.int32))
+    step = getattr(getattr(state, "optimizer", None), "step", jnp.array(0, dtype=jnp.uint32))
 
   # 1. Inner state: convert per-replica NNX state to Linen checkpoint layout
   if isinstance(inner_state, (nnx.State, train_state_nnx.TrainStateNNX)):
@@ -262,7 +262,7 @@ def from_diloco_checkpoint_dict(
   else:
     raw_params = restored_dict
 
-  step = restored_dict.get("step", jnp.array(0, dtype=jnp.int32))
+  step = restored_dict.get("step", jnp.array(0, dtype=jnp.uint32))
 
   broadcasted_model_params = jax.tree_util.tree_map(_add_diloco_dim, raw_params)
 

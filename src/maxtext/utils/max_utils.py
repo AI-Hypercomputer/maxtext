@@ -17,8 +17,9 @@ All the functions include MaxText modules, such as Pyconfig, should be moved to 
 """
 
 import collections
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import functools
+import inspect
 from functools import partial
 import os
 import socket
@@ -33,6 +34,7 @@ from etils import epath
 import flax
 from flax.core.spmd import get_logical_axis_rules
 import jax
+from jax.core import Tracer
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 from jax.experimental import mesh_utils
@@ -53,6 +55,7 @@ from maxtext.common.common_types import MODEL_MODE_PREFILL, MODEL_MODE_AUTOREGRE
 initialize_multi_tier_checkpointing = initialization.initialize_multi_tier_checkpointing
 HYBRID_RING_64X4 = "hybrid_ring_64x4"
 HYBRID_RING_32X8 = "hybrid_ring_32x8"
+TPU7X_TORUS_YX_ZCORE = "tpu7x_torus_yx_zcore"
 
 # pylint: disable=too-many-positional-arguments
 
@@ -92,6 +95,58 @@ def parse_libtpu_flags_to_dict(flags_str: str) -> dict:
     options_dict[key] = value
 
   return options_dict
+
+
+def xla_strips_optimization_barriers(compile_xla_flags: str = "") -> bool:
+  """Returns whether --xla_tpu_aggressive_opt_barrier_removal is set to a value that strips barriers in the compile.
+
+  libtpu removes optimization barriers before scheduling when the flag is true or ENABLED; false, DISABLED and the
+  default keep them. Values are compared case-insensitively, and 1 counts as true. `compile_xla_flags` reaches the
+  compiler as per-compile options, which override LIBTPU_INIT_ARGS and XLA_FLAGS, so the environment is read only
+  when `compile_xla_flags` does not set the flag. The environment may repeat a flag, which
+  `parse_libtpu_flags_to_dict` rejects, so it is scanned token by token and its last setting wins. Flags set only on
+  a remote compile server, such as Pathways workers, are not visible here.
+  """
+  flag = "xla_tpu_aggressive_opt_barrier_removal"
+  value = parse_libtpu_flags_to_dict(compile_xla_flags).get(flag)
+  if value is None:
+    env_flags = f"{os.environ.get('LIBTPU_INIT_ARGS', '')} {os.environ.get('XLA_FLAGS', '')}".split()
+    env_values = [token.split("=", 1)[1] for token in env_flags if token.startswith(f"--{flag}=")]
+    value = env_values[-1] if env_values else None
+  return value is not None and value.lower() in ("true", "1", "enabled")
+
+
+def _apply_layout_constraint(x: jax.Array, major_to_minor: tuple[int, ...]) -> jax.Array:
+  """Applies an XLA `major_to_minor` layout constraint when `x` is a JAX tracer."""
+  try:
+    from jax.experimental.layout import Layout, with_layout_constraint  # pylint: disable=import-outside-toplevel
+  except ImportError:
+    return x
+  if not isinstance(x, Tracer):
+    return x
+  return with_layout_constraint(x, Layout(major_to_minor=major_to_minor))
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
+def forward_layout_constraint(x: jax.Array, major_to_minor: tuple[int, ...]) -> jax.Array:
+  """Constrains `x` to `major_to_minor` in the forward pass only, leaving its backward cotangent unconstrained."""
+  return _apply_layout_constraint(x, major_to_minor)
+
+
+def _forward_layout_constraint_fwd(x: jax.Array, major_to_minor: tuple[int, ...]):
+  return _apply_layout_constraint(x, major_to_minor), None
+
+
+def _forward_layout_constraint_bwd(_major_to_minor, _res, cotangent):
+  return (cotangent,)
+
+
+forward_layout_constraint.defvjp(_forward_layout_constraint_fwd, _forward_layout_constraint_bwd)
+
+
+def forward_row_major(x: jax.Array) -> jax.Array:
+  """Returns `x` unchanged, constrained to row-major layout in memory in the forward pass only."""
+  return forward_layout_constraint(x, tuple(range(x.ndim)))
 
 
 def with_memory_kind(t, memory_kind):
@@ -233,6 +288,16 @@ def add_text_to_summary_writer(key, value, summary_writer):
     summary_writer.add_text(key, value)
 
 
+def _uses_checkpoints(raw_keys):
+  """Returns True if the run saves or loads checkpoints, which needs the distributed system on multi-host."""
+  return bool(
+      raw_keys["enable_checkpointing"]
+      or raw_keys.get("load_parameters_path")
+      or raw_keys.get("load_full_state_path")
+      or raw_keys.get("source_checkpoint_layout") == "safetensors_dynamic"
+  )
+
+
 def maybe_initialize_jax_distributed_system(raw_keys):
   """The best recipe to initialize the Jax Distributed System has varied over time. We keep a layer of
   indirection in MaxText to avoid breaking the call sites unnecessarily.
@@ -311,7 +376,7 @@ def maybe_initialize_jax_distributed_system(raw_keys):
         num_slices=raw_keys["num_slices"],
     )
     max_logging.log("Jax distributed system initialized on TPUs for multi-tier checkpointing!")
-  elif raw_keys["enable_checkpointing"] and raw_keys["compile_topology_num_slices"] == -1:
+  elif _uses_checkpoints(raw_keys) and raw_keys["compile_topology_num_slices"] == -1:
     if not raw_keys["enable_emergency_checkpoint"]:
       jax.distributed.initialize(initialization_timeout=raw_keys["jax_distributed_initialization_timeout"])
     else:
@@ -506,6 +571,75 @@ def fill_unspecified_mesh_axes(parallelism_vals, target_product, parallelism_typ
   return parallelism_vals
 
 
+def create_ring_axis_device_mesh(ici_parallelism, mesh_axes, devices, ring_axis):
+  """Creates an ICI device mesh with `ring_axis` groups arranged as physical TPU rings."""
+  axis = list(mesh_axes).index(ring_axis)
+  ring = ici_parallelism[axis]
+  if ring % 2:
+    raise ValueError(f"mesh_ring_axis={ring_axis} needs an even parallelism, got {ring}")
+
+  coords = np.array([d.coords for d in devices])
+  num_chips = len({tuple(coord) for coord in coords})
+  if num_chips != len(devices):
+    raise ValueError(
+        f"mesh_ring_axis needs one device per chip; got {len(devices)} devices on {num_chips} chip coordinates."
+        " TPUs that expose several cores per chip as separate devices (e.g. TPU7x, v2, v3) are not supported."
+    )
+  origin, extent = coords.min(axis=0), coords.max(axis=0) - coords.min(axis=0) + 1
+  physical = np.full(tuple(extent), None, dtype=object)
+  for device, coord in zip(devices, coords):
+    physical[tuple(coord - origin)] = device
+  physical = physical.reshape([dim for dim in extent if dim > 1])
+  if physical.ndim != 2:
+    raise ValueError(f"mesh_ring_axis needs a 2D slice of the torus, got physical shape {tuple(extent)}")
+  if None in physical:
+    raise ValueError("The physical device grid is not fully populated (contains missing devices/coordinates).")
+  ring_height, ring_width = ring // 2, 2
+  # Determine if transposing is needed/preferred to allow valid tiling and logical axis alignment.
+  can_tile_normal = (physical.shape[0] % ring_height == 0) and (physical.shape[1] % ring_width == 0)
+  can_tile_transposed = (physical.shape[1] % ring_height == 0) and (physical.shape[0] % ring_width == 0)
+
+  other_axes = [size for i, size in enumerate(ici_parallelism) if i != axis]
+  non_trivial_other_axes = [size for size in other_axes if size > 1]
+  if len(non_trivial_other_axes) == 2:
+    target_shape = tuple(non_trivial_other_axes)
+    normal_ring_shape = (physical.shape[0] // ring_height, physical.shape[1] // ring_width)
+    transposed_ring_shape = (physical.shape[1] // ring_height, physical.shape[0] // ring_width)
+    if can_tile_transposed and transposed_ring_shape == target_shape:
+      physical = physical.T
+    elif can_tile_normal and normal_ring_shape == target_shape:
+      pass
+    elif not can_tile_normal and can_tile_transposed:
+      physical = physical.T
+    elif can_tile_normal and can_tile_transposed and physical.shape[0] > physical.shape[1]:
+      physical = physical.T
+  else:
+    if not can_tile_normal and can_tile_transposed:
+      physical = physical.T
+    elif can_tile_normal and can_tile_transposed and physical.shape[0] > physical.shape[1]:
+      physical = physical.T
+  if physical.shape[0] % ring_height or physical.shape[1] % ring_width:
+    raise ValueError(
+        f"mesh_ring_axis={ring_axis} of size {ring} needs a {ring_height}x{ring_width} block to tile the"
+        f" physical mesh {physical.shape}"
+    )
+
+  rings = []
+  for i in range(physical.shape[0] // ring_height):
+    for j in range(physical.shape[1] // ring_width):
+      left = list(physical[i * ring_height : (i + 1) * ring_height, ring_width * j])
+      right = list(physical[i * ring_height : (i + 1) * ring_height, ring_width * j + 1])
+      rings.append(left + right[::-1])
+
+  mesh = np.array(rings, dtype=object)
+  mesh = np.moveaxis(mesh.reshape([*other_axes, ring]), -1, axis)
+  max_logging.log(
+      f"Laid the '{ring_axis}' mesh axis out as {len(rings)} {ring_height}x{ring_width} physical rings on the"
+      f" {physical.shape} chip grid; the other mesh axes {dict(zip(mesh_axes, ici_parallelism))} stride over the rings."
+  )
+  return mesh
+
+
 def reshape_mesh_to_rings(a, strategy):
   """Reshape device mesh to rings for 64x4 or 32x8 mesh shape"""
   b = []
@@ -576,7 +710,7 @@ def create_custom_device_mesh(
   ]
 
   per_granule_meshes = [np.reshape(reshape_mesh_to_rings(x, custom_strategy), mesh_shape) for x in per_granule_meshes]
-  # TODO(jekbradbury): handle non-uniform DCN topologies
+  # TODO: handle non-uniform DCN topologies
   granule_mesh = np.arange(len(granules)).reshape(dcn_mesh_shape)
   blocks = np.vectorize(lambda i: per_granule_meshes[i], otypes=[object])(granule_mesh)
   device_mesh = np.block(blocks.tolist())
@@ -669,11 +803,12 @@ def tie_cotangents(*args):
 
 # Cross entropy implementation is taken from original T5X codebase:
 # https://github.com/google-research/t5x/blob/ace831eea1e2742b4299cd1a9af7e4f302038351/t5x/losses.py#L25-L101
-@jax.custom_vjp
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
 def cross_entropy_with_logits(
     logits: jnp.ndarray,
     targets: jnp.ndarray,
     z_loss: float = 0.0,
+    residual_dtype: Any = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
   """Computes cross entropy loss with stable custom gradient.
   Computes a stabilized-gradient version of:
@@ -689,10 +824,14 @@ def cross_entropy_with_logits(
     targets: categorical one-hot targets [batch, length, num_classes] float
       array.
     z_loss: coefficient for auxiliary z-loss loss term.
+    residual_dtype: static. None saves exp(logits - max) for the backward. Otherwise the float32 logits are saved as
+      `logits.astype(residual_dtype)` (plus the per-row max) and exp(logits - max) is recomputed in the backward.
+      Bitwise exact when the logits are exactly representable in `residual_dtype`.
   Returns:
     tuple with the total loss and the z_loss, both
     float arrays with shape [batch, length].
   """
+  del residual_dtype  # Only changes what the backward saves.
   logits_sum = jax.scipy.special.logsumexp(logits, axis=-1, keepdims=True)
   log_softmax = logits - logits_sum
   loss = -jnp.sum(targets * log_softmax, axis=-1)
@@ -703,17 +842,12 @@ def cross_entropy_with_logits(
   return loss, total_z_loss
 
 
-def _cross_entropy_with_logits_fwd(logits: jnp.ndarray, targets: jnp.ndarray, z_loss: float = 0.0) -> tuple[
-    tuple[jnp.ndarray, jnp.ndarray],
-    tuple[
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-    ],
-]:
+def _cross_entropy_with_logits_fwd(
+    logits: jnp.ndarray, targets: jnp.ndarray, z_loss: float = 0.0, residual_dtype: Any = None
+) -> tuple[tuple[jnp.ndarray, jnp.ndarray], tuple[Any, ...]]:
   """Forward-mode of `cross_entropy_with_logits`."""
+  if residual_dtype is not None and logits.dtype != jnp.float32:
+    raise ValueError(f"cross_entropy_with_logits with residual_dtype expects float32 logits, got {logits.dtype}.")
   max_logit = logits.max(axis=-1, keepdims=True)
   shifted = logits - max_logit
   exp_shifted = jnp.exp(shifted)
@@ -724,28 +858,25 @@ def _cross_entropy_with_logits_fwd(logits: jnp.ndarray, targets: jnp.ndarray, z_
   log_z = jnp.squeeze(jnp.log(sum_exp) + max_logit, axis=-1)
   total_z_loss = z_loss * jax.lax.square(log_z)
   loss += total_z_loss
-  return (loss, total_z_loss), (  # pyrefly: ignore[bad-return]
-      targets,
-      z_loss,
-      exp_shifted,
-      sum_exp,  # pytype: disable=bad-return-type  #jax-ndarray
-      log_z,
-  )
+  saved = exp_shifted if residual_dtype is None else (logits.astype(residual_dtype), max_logit)
+  return (loss, total_z_loss), (targets, z_loss, saved, sum_exp, log_z)  # pyrefly: ignore[bad-return]
 
 
 def _cross_entropy_with_logits_bwd(
-    res: tuple[
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-    ],
+    residual_dtype: Any,
+    res: tuple[Any, ...],
     g: tuple[jnp.ndarray, jnp.ndarray],
 ) -> tuple[jnp.ndarray, None, None]:
   """Backward-mode of `cross_entropy_with_logits`."""
   g = g[0]  # Ignore z_loss component as that is only used for logging.  # pyrefly: ignore[bad-assignment]
-  targets, z_loss, exp_shifted, sum_exp, log_z = res
+  targets, z_loss, saved, sum_exp, log_z = res
+  if residual_dtype is None:
+    exp_shifted = saved
+  else:
+    # The optimization barrier keeps this recompute distinct from the forward's exp(logits - max): without it XLA
+    # CSEs the two and keeps the forward's float32 [batch, length, num_classes] exp alive until the backward.
+    saved_logits, max_logit = jax.lax.optimization_barrier(saved)
+    exp_shifted = jnp.exp(saved_logits.astype(jnp.float32) - max_logit)
   # z-loss term adds the (2 * z_loss * log_z) factor.
   deriv = jnp.expand_dims(1 + 2 * z_loss * log_z, -1) * exp_shifted / sum_exp - targets
   g_logits = jnp.expand_dims(g, axis=-1) * deriv  # pyrefly: ignore[bad-argument-type]
@@ -1005,6 +1136,7 @@ def reorder_causal_load_balanced(batch, cp_size, reorder_strategy, hardware="tpu
       "targets_position",
       "inputs_segmentation",
       "targets_segmentation",
+      "completion_mask",
       "corruption_mask",
       "targets_loss_mask",
   }
@@ -1065,6 +1197,38 @@ def reordered_cp_size(config, mesh) -> int:
   if mesh is None or not getattr(config, "context_parallel_load_balance", False):
     return 1
   return mesh.shape.get(config.context_sharding, 1)
+
+
+def check_no_load_balanced_context_parallelism(config, entrypoint_name: str, mesh=None) -> None:
+  """Raises ValueError if load-balanced CP is active on an entrypoint whose input pipeline does not reorder batches."""
+  load_balance = getattr(config, "context_parallel_load_balance", False)
+  if not isinstance(load_balance, bool) or not load_balance:
+    return
+
+  if mesh is not None and isinstance(getattr(mesh, "shape", None), Mapping):
+    cp_size = reordered_cp_size(config, mesh)
+    if isinstance(cp_size, int) and not isinstance(cp_size, bool) and cp_size > 1:
+      raise ValueError(
+          f"{entrypoint_name} does not reorder batches for load-balanced context parallelism "
+          f"(mesh axis {getattr(config, 'context_sharding', 'context')!r} has size {cp_size} with "
+          "context_parallel_load_balance=True). Set context_parallel_load_balance=False."
+      )
+    return
+
+  ici_cp = getattr(config, "ici_context_parallelism", 1)
+  dcn_cp = getattr(config, "dcn_context_parallelism", 1)
+  if (
+      isinstance(ici_cp, int)
+      and not isinstance(ici_cp, bool)
+      and isinstance(dcn_cp, int)
+      and not isinstance(dcn_cp, bool)
+      and (ici_cp > 1 or dcn_cp > 1)
+  ):
+    raise ValueError(
+        f"{entrypoint_name} does not reorder batches for load-balanced context parallelism "
+        f"(ici_context_parallelism={ici_cp}, dcn_context_parallelism={dcn_cp} with "
+        "context_parallel_load_balance=True). Set context_parallel_load_balance=False."
+    )
 
 
 def resolve_reorder_strategy(config):
@@ -1337,6 +1501,10 @@ def transformer_engine_context():
 
 
 _te_moe_bootstrap_signature = None
+# True when the signature above came from `maybe_bootstrap_te_moe(..., compile_only=True)` (no NCCL EP).
+_te_moe_compile_only = False
+# True when `maybe_bootstrap_te_moe` halved per-call batch sizing for batch-split microbatches.
+_te_moe_halved_for_batch_split = False
 
 
 def get_te_moe_recv_capacity_per_rank():
@@ -1346,12 +1514,93 @@ def get_te_moe_recv_capacity_per_rank():
   return _te_moe_bootstrap_signature[5]
 
 
-def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
-  """Eagerly initialize TransformerEngine NCCL EP for the fused MoEBlock path."""
+def get_te_moe_max_tokens_per_rank():
+  """Return the per-rank token bound used by the process-local TE bootstrap."""
+  if _te_moe_bootstrap_signature is None:
+    raise RuntimeError("TE MoE EP has not been bootstrapped yet.")
+  return _te_moe_bootstrap_signature[4]
+
+
+def is_te_moe_compile_only() -> bool:
+  """True after `maybe_bootstrap_te_moe(..., compile_only=True)` recorded EP capacities without NCCL EP."""
+  return _te_moe_compile_only
+
+
+def is_te_moe_bootstrapped_for_batch_split() -> bool:
+  """True when the active TE MoE bootstrap sized per-rank capacities for halved batch-split microbatches."""
+  return _te_moe_halved_for_batch_split
+
+
+def _te_ep_uses_borrowed_comm() -> bool:
+  """Returns True when TE EP supports multi-GPU-per-process via XLA borrowed comms."""
+  try:
+    from transformer_engine.jax.cpp_extensions import ep as tex_ep  # pylint: disable=import-outside-toplevel
+  except ImportError:
+    return False
+  fn = getattr(tex_ep, "use_nccl_comm_from_xla", None)
+  return bool(callable(fn) and fn())
+
+
+def _te_moe_batch_split_halves_batch(config, train_batch_size: int, dp_ep_size: int) -> bool:
+  """Returns True when config-level batch-split guards halve each TE MoE invocation batch size."""
+  from maxtext.layers import batch_split_auto  # pylint: disable=import-outside-toplevel
+
+  if not batch_split_auto.config_enables_batch_split(config):
+    return False
+  return train_batch_size > 0 and train_batch_size % 2 == 0 and (train_batch_size // 2) % dp_ep_size == 0
+
+
+def _set_te_local_ep_config(
+    *,
+    world_size: int,
+    rank: int,
+    ep_size: int,
+    num_ep_groups: int,
+    num_experts: int,
+    num_topk: int,
+    max_tokens_per_rank: int,
+    recv_capacity_per_rank: int,
+    hidden_dim: int,
+) -> None:
+  """Sets TE's host-side EpConfig without running device collectives or NCCL init (compile-only EP=1)."""
+  try:
+    from transformer_engine.jax.cpp_extensions import ep as tex_ep  # pylint: disable=import-outside-toplevel
+  except ImportError:
+    return
+  ep_config_cls = getattr(tex_ep, "EpConfig", None)
+  set_ep_config = getattr(tex_ep, "set_ep_config", None)
+  if ep_config_cls is None or not callable(set_ep_config):
+    return
+  ep_cfg_kwargs = {
+      "world_size": world_size,
+      "rank": rank,
+      "ep_size": ep_size,
+      "num_ep_groups": num_ep_groups,
+      "num_experts": num_experts,
+      "num_local_experts": num_experts // ep_size,
+      "max_tokens_per_rank": max_tokens_per_rank,
+      "recv_capacity_per_rank": recv_capacity_per_rank,
+      "hidden_dim": hidden_dim,
+      "num_topk": num_topk,
+  }
+  ep_cfg_params = inspect.signature(ep_config_cls).parameters
+  ep_cfg_kwargs = {k: v for k, v in ep_cfg_kwargs.items() if k in ep_cfg_params}
+  set_ep_config(ep_config_cls(**ep_cfg_kwargs))
+
+
+def maybe_bootstrap_te_moe(config, mesh, shaped_batch, *, compile_only: bool = False):
+  """Eagerly initialize TransformerEngine NCCL EP for the fused MoEBlock path.
+
+  With `compile_only=True` (ahead-of-time compilation on hosts whose devices cannot execute collectives on
+  the target topology mesh), only the exact per-rank token bound and receive capacity are computed and
+  recorded (plus TE's host-side local `EpConfig` at EP=1), without invoking `ep_bootstrap` or initializing
+  NCCL EP.
+  """
   if not getattr(config, "te_moe_block", False):
     return
 
-  if jax.local_device_count() != 1:
+  local_devices = jax.local_device_count()
+  if not compile_only and local_devices != 1 and not _te_ep_uses_borrowed_comm():
     raise ValueError(
         "te_moe_block=True requires one local device per process. Run MaxText with "
         "`test-maxtext.sh --multiprocess` or an equivalent one-GPU-per-process launcher."
@@ -1366,10 +1615,13 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
   except ImportError as exc:
     raise ImportError("te_moe_block=True requires TransformerEngine with JAX EP MoE support.") from exc
 
+  data_axis = "data"
   ep_axis = "expert"
   fsdp_axis = "fsdp"
+  data_size = mesh.shape.get(data_axis, 1)
   ep_size = mesh.shape.get(ep_axis, 1)
   fsdp_size = mesh.shape.get(fsdp_axis, 1)
+  dp_ep_size = data_size * fsdp_size * ep_size
 
   loaded_batch_size, sequence_length = shaped_batch["inputs"].shape[:2]
   ga_steps = config.gradient_accumulation_steps
@@ -1377,22 +1629,35 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
     raise ValueError(f"TE MoE EP loaded batch size ({loaded_batch_size}) must be divisible by GA steps ({ga_steps}).")
   # Bootstrap for one model invocation, not the full accumulated batch.
   # Cover both the loaded microbatch and the model-initialization batch.
-  batch_size = max(loaded_batch_size // ga_steps, config.micro_batch_size_to_train_on)
+  train_batch_size = max(loaded_batch_size // ga_steps, config.micro_batch_size_to_train_on)
+  halved_for_batch_split = _te_moe_batch_split_halves_batch(config, train_batch_size, dp_ep_size)
+  if halved_for_batch_split:
+    train_batch_size //= 2
+  batch_size = train_batch_size
   if config.eval_interval > 0:
     batch_size = max(batch_size, config.micro_batch_size_to_eval_on)
-  if batch_size <= 0 or batch_size % (fsdp_size * ep_size) != 0:
+  if batch_size <= 0 or batch_size % dp_ep_size != 0:
+    divisor_label = "DATA * FSDP * EP" if data_size > 1 else "FSDP * EP"
     raise ValueError(
-        f"TE MoE EP per-call batch size ({batch_size}) must be positive and divisible by FSDP * EP ({fsdp_size * ep_size})."
+        f"TE MoE EP per-call batch size ({batch_size}) must be positive and divisible by "
+        f"{divisor_label} ({dp_ep_size})."
     )
   if config.num_experts % ep_size != 0:
     raise ValueError(f"num_experts={config.num_experts} must be divisible by EP size={ep_size}.")
 
-  max_tokens_per_rank = (batch_size // (fsdp_size * ep_size)) * sequence_length
+  max_tokens_per_rank = (batch_size // dp_ep_size) * sequence_length
+  use_cudnn_fusion = not bool(getattr(config, "te_moe_disable_cudnn_gmm_fusion", False))
+  cap_extra_kwargs = (
+      {"use_cudnn_fusion": use_cudnn_fusion}
+      if "use_cudnn_fusion" in inspect.signature(get_moe_recv_capacity_per_rank).parameters
+      else {}
+  )
   worst_case_recv_capacity_per_rank = get_moe_recv_capacity_per_rank(
       num_experts=config.num_experts,
       num_experts_per_tok=config.num_experts_per_tok,
       max_tokens_per_rank=max_tokens_per_rank,
       ep_size=ep_size,
+      **cap_extra_kwargs,
   )
   recv_capacity_factor = None if config.ragged_buffer_factor <= 0 else config.ragged_buffer_factor
   recv_capacity_per_rank = get_moe_recv_capacity_per_rank(
@@ -1401,13 +1666,24 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
       max_tokens_per_rank=max_tokens_per_rank,
       ep_size=ep_size,
       recv_capacity_factor=recv_capacity_factor,
+      **cap_extra_kwargs,
   )
   drop_on_overflow = recv_capacity_per_rank < worst_case_recv_capacity_per_rank
   hidden_dim = config.moe_expert_input_dim if config.moe_expert_input_dim > 0 else config.emb_dim
+  if compile_only:
+    world_size = int(np.prod(list(mesh.shape.values())))
+    rank = 0
+  else:
+    # TE ep_bootstrap requires `world_size` == mesh device count in both modes. On the
+    # borrowed-comm path (`local_devices > 1`), TE ignores `rank` for comm init (each
+    # device gets its identity from its mesh position) and uses `jax.process_index()` as
+    # the default `EpConfig.rank`.
+    world_size = jax.process_count() if local_devices == 1 else jax.device_count()
+    rank = jax.process_index()
 
   signature = (
-      jax.process_count(),
-      jax.process_index(),
+      world_size,
+      rank,
       ep_size,
       config.num_experts,
       max_tokens_per_rank,
@@ -1415,31 +1691,85 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
       hidden_dim,
       drop_on_overflow,
   )
-  global _te_moe_bootstrap_signature
+  global _te_moe_bootstrap_signature, _te_moe_compile_only, _te_moe_halved_for_batch_split
+  if _te_moe_compile_only and (not compile_only or _te_moe_bootstrap_signature != signature):
+    # A compile-only record never initialized NCCL EP; allow replacing it for subsequent
+    # compile-only calls (e.g. estimator.py sweeping batch sizes via train_compile.is_oom)
+    # or a real live bootstrap.
+    _te_moe_bootstrap_signature = None
+    _te_moe_compile_only = False
+    _te_moe_halved_for_batch_split = False
   if _te_moe_bootstrap_signature == signature:
     return
   if _te_moe_bootstrap_signature is not None:
     raise ValueError(
-        f"TE MoE EP was already bootstrapped with {_te_moe_bootstrap_signature}, " f"but this run needs {signature}."
+        f"TE MoE EP was already bootstrapped with {_te_moe_bootstrap_signature}, but this run needs {signature}."
     )
 
-  with jax.set_mesh(mesh), mesh:
+  if compile_only:
+    max_logging.log(
+        "Recording TE MoE EP capacities for compile-only AoT (NCCL EP not initialized): "
+        f"world={world_size} ep={ep_size} num_experts={config.num_experts} "
+        f"max_tokens_per_rank={max_tokens_per_rank} recv_capacity_per_rank={recv_capacity_per_rank} "
+        f"hidden_dim={hidden_dim} drop_on_overflow={drop_on_overflow}"
+    )
+    if ep_size == 1:
+      _set_te_local_ep_config(
+          world_size=world_size,
+          rank=rank,
+          ep_size=ep_size,
+          num_ep_groups=data_size * fsdp_size,
+          num_experts=config.num_experts,
+          num_topk=config.num_experts_per_tok,
+          max_tokens_per_rank=max_tokens_per_rank,
+          recv_capacity_per_rank=recv_capacity_per_rank,
+          hidden_dim=hidden_dim,
+      )
+    record_ep_bootstrap_signature_for_moe(
+        num_experts=config.num_experts,
+        max_tokens_per_rank=max_tokens_per_rank,
+        recv_capacity_per_rank=recv_capacity_per_rank,
+        hidden_dim=hidden_dim,
+        ep_size=ep_size,
+    )
+    _te_moe_bootstrap_signature = signature
+    _te_moe_compile_only = True
+    _te_moe_halved_for_batch_split = halved_for_batch_split
+    return
+
+  # TE ep_bootstrap internally calls shard_map on a replicated dummy array, which
+  # rejects AxisType.Explicit meshes; mirror the exact device layout as Auto.
+  bootstrap_mesh = mesh
+  if isinstance(mesh, jax.sharding.Mesh) and any(
+      ax_type == jax.sharding.AxisType.Explicit for ax_type in getattr(mesh, "axis_types", ())
+  ):
+    bootstrap_mesh = jax.sharding.Mesh(mesh.devices, mesh.axis_names)
+
+  bootstrap_extra_kwargs = (
+      {"num_topk": config.num_experts_per_tok} if "num_topk" in inspect.signature(ep_bootstrap).parameters else {}
+  )
+
+  # Enter both set_mesh and the concrete physical mesh context: TE's _get_mesh()
+  # reads the physical mesh context first and falls back to AbstractMesh (which
+  # lacks .devices and fails under self-hosted ep_bootstrap).
+  with jax.set_mesh(bootstrap_mesh), bootstrap_mesh:
     max_logging.log(
         "Bootstrapping TE MoE EP: "
-        f"world={jax.process_count()} rank={jax.process_index()} ep={ep_size} "
+        f"world={world_size} rank={rank} ep={ep_size} "
         f"num_experts={config.num_experts} max_tokens_per_rank={max_tokens_per_rank} "
         f"recv_capacity_per_rank={recv_capacity_per_rank} hidden_dim={hidden_dim} "
         f"recv_capacity_factor={recv_capacity_factor} drop_on_overflow={drop_on_overflow}"
     )
     ep_bootstrap(
-        world_size=jax.process_count(),
-        rank=jax.process_index(),
+        world_size=world_size,
+        rank=rank,
         num_experts=config.num_experts,
         max_tokens_per_rank=max_tokens_per_rank,
         recv_capacity_per_rank=recv_capacity_per_rank,
         hidden_dim=hidden_dim,
         max_token_dtype=config.dtype,
         drop_on_overflow=drop_on_overflow,
+        **bootstrap_extra_kwargs,
     )
     record_ep_bootstrap_signature_for_moe(
         num_experts=config.num_experts,
@@ -1449,6 +1779,8 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
         ep_size=ep_size,
     )
   _te_moe_bootstrap_signature = signature
+  _te_moe_compile_only = compile_only
+  _te_moe_halved_for_batch_split = halved_for_batch_split
 
 
 def maybe_pad(inputs, tile_size):

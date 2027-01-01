@@ -63,7 +63,7 @@ class DisruptionConfig:
   disruption_method: DisruptionMethod  # Disruption method (SIGTERM, SIGILL)
   worker_container_name: str  # Name of the container to disrupt
 
-  # TODO(sujinesh): Currently unimplemented.
+  # TODO: Currently unimplemented.
   # Some disruption types may require a recovery mechanism.
   # For example, Simulating a maintenance event requires adding metadata to the
   # node. To recover from this, a recovery method to remove the node metadata.

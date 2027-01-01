@@ -545,6 +545,138 @@ class TestGrainDPOPipelineProcessing(unittest.TestCase):
     self.assertIn("chosen", decoded_chosen)
     self.assertIn("rejected", decoded_rejected)
 
+  def test_dpo_tunix_gradient_accumulation_hf_and_grain(self):
+    """With `dpo.yml` and GA=2, both HF and Grain DPO pipelines yield microbatches for train and full batches for eval."""
+    num_devices = jax.device_count()
+    num_rows = max(16, num_devices * 4)
+    dataset = Dataset.from_dict(
+        {
+            "prompt": [f"Question {i}?" for i in range(num_rows)],
+            "chosen": [f"Answer {i} yes" for i in range(num_rows)],
+            "rejected": [f"Answer {i} no" for i in range(num_rows)],
+        }
+    )
+
+    with self.subTest(pipeline="hf"):
+      cfg = pyconfig.initialize_pydantic(
+          [
+              os.path.join(MAXTEXT_PKG_DIR, "dpo_trainer"),
+              os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "dpo.yml"),
+          ],
+          per_device_batch_size=1,
+          gradient_accumulation_steps=2,
+          run_name="test_dpo_ga_hf",
+          mesh_axes=["data"],
+          logical_axis_rules=[["batch", "data"]],
+          data_sharding=["data"],
+          base_output_directory="gs://max-experiments/",
+          tokenizer_path=os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "qwen3-tokenizer"),
+          train_split="train",
+          enable_checkpointing=False,
+          enable_data_shuffling=False,
+          max_target_length=64,
+          eval_interval=5,
+          eval_steps=1,
+      )
+      self.assertTrue(cfg.use_tunix_gradient_accumulation)
+      train_iter = hf_data_processing.preprocessing_pipeline(
+          dataloading_host_index=0,
+          dataloading_host_count=1,
+          global_mesh=self.mesh,
+          dataset=dataset,
+          config=cfg,
+          data_column_names=["prompt", "chosen", "rejected"],
+          tokenize=True,
+          tokenizer_path=cfg.tokenizer_path,
+          hf_access_token=cfg.hf_access_token,
+          global_batch_size=cfg.global_batch_size_to_load,
+          max_target_length=cfg.max_target_length,
+          shuffle=False,
+          data_shuffle_seed=0,
+          packing=False,
+          use_dpo=True,
+          use_sft=False,
+          use_tunix_gradient_accumulation=cfg.use_tunix_gradient_accumulation,
+          num_microbatches=cfg.gradient_accumulation_steps,
+          grain_worker_count=0,
+      )
+      eval_iter = hf_data_processing.preprocessing_pipeline(
+          dataloading_host_index=0,
+          dataloading_host_count=1,
+          global_mesh=self.mesh,
+          dataset=dataset,
+          config=cfg,
+          data_column_names=["prompt", "chosen", "rejected"],
+          tokenize=True,
+          tokenizer_path=cfg.tokenizer_path,
+          hf_access_token=cfg.hf_access_token,
+          global_batch_size=cfg.global_batch_size_to_load_eval,
+          max_target_length=cfg.max_target_length,
+          shuffle=False,
+          data_shuffle_seed=0,
+          packing=False,
+          use_dpo=True,
+          use_sft=False,
+          num_microbatches=cfg.gradient_accumulation_steps,
+          grain_worker_count=0,
+      )
+      self.assertEqual(next(train_iter)["chosen_ids"].shape[0], num_devices)
+      self.assertEqual(next(eval_iter)["chosen_ids"].shape[0], num_devices)
+
+    with self.subTest(pipeline="grain"):
+      cfg = pyconfig.initialize_pydantic(
+          [
+              os.path.join(MAXTEXT_PKG_DIR, "dpo_trainer"),
+              os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "dpo.yml"),
+          ],
+          per_device_batch_size=1,
+          gradient_accumulation_steps=2,
+          run_name="test_dpo_ga_grain",
+          mesh_axes=["data"],
+          logical_axis_rules=[["batch", "data"]],
+          data_sharding=["data"],
+          base_output_directory="gs://max-experiments/",
+          tokenizer_path=os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "qwen3-tokenizer"),
+          train_split="train",
+          enable_checkpointing=False,
+          enable_data_shuffling=False,
+          max_target_length=64,
+          dataset_type="grain",
+          grain_file_type="parquet",
+          grain_train_files="dummy",
+          eval_interval=5,
+          eval_steps=1,
+      )
+      rows = [
+          {"prompt": f"Question {i}?", "chosen": f"Answer {i} yes", "rejected": f"Answer {i} no"} for i in range(num_rows)
+      ]
+      train_ds = grain.MapDataset.source(rows).to_iter_dataset()
+      eval_ds = grain.MapDataset.source(rows).to_iter_dataset()
+      train_iter = iter(
+          grain_data_processing.dpo_preprocessing_pipeline(
+              dataset=train_ds,
+              config=cfg,
+              data_columns=["prompt", "chosen", "rejected"],
+              tokenize=True,
+              grain_worker_count=0,
+              grain_per_worker_buffer_size=1,
+              is_eval=False,
+          )
+      )
+      eval_iter = iter(
+          grain_data_processing.dpo_preprocessing_pipeline(
+              dataset=eval_ds,
+              config=cfg,
+              data_columns=["prompt", "chosen", "rejected"],
+              tokenize=True,
+              grain_worker_count=0,
+              grain_per_worker_buffer_size=1,
+              is_eval=True,
+          )
+      )
+      self.assertEqual(next(train_iter)["chosen_ids"].shape[0], num_devices)
+      self.assertEqual(next(eval_iter)["chosen_ids"].shape[0], num_devices)
+
 
 if __name__ == "__main__":
   unittest.main()

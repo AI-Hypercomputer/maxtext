@@ -268,6 +268,7 @@ def load_resharded_params(config, mesh: Mesh) -> nnx.State:
         target,
         config.checkpoint_storage_concurrent_gb,
         convert_flat_moe_weights=bool(config.moe_flat_fsdp_weights),
+        flat_moe_restore_wo_on_embed=bool(config.moe_flat_restore_wo_on_embed),
         **load_kwargs,
     )
 
@@ -276,7 +277,9 @@ def load_resharded_params(config, mesh: Mesh) -> nnx.State:
   flat_moe_plan = {}
   if config.moe_flat_fsdp_weights:
     plan = checkpointing._flat_moe_restore_plan(  # pylint: disable=protected-access
-        nnx.traversals.unflatten_mapping(target_weights), stored
+        nnx.traversals.unflatten_mapping(target_weights),
+        stored,
+        wo_shard_on_embed=bool(config.moe_flat_restore_wo_on_embed),
     )
     flat_moe_plan = {tuple(path): value for path, value in plan.items()}
 

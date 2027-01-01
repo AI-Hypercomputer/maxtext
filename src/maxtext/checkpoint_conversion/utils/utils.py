@@ -15,15 +15,21 @@
 """Checkpoint conversion utility functions."""
 
 import contextlib
+import errno
+import functools
 import gc
 import io
 import logging
+import ntpath
 import os
+import re
+import stat
+import struct
 import tempfile
 import time
 import json
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, Callable
 from tqdm import tqdm
 import resource
 import numpy as np
@@ -42,7 +48,8 @@ from safetensors.numpy import save_file as numpy_save_file
 from safetensors.numpy import save as numpy_save
 from safetensors.flax import save as save_flax_to_bytes
 
-from huggingface_hub import HfApi, repo_exists, snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, repo_exists, snapshot_download
+from huggingface_hub.utils import EntryNotFoundError
 
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 from transformers import AutoModelForCausalLM
@@ -51,7 +58,9 @@ from flax.training import train_state
 from maxtext.common import checkpointing
 from maxtext.common.gcloud_stub import gcs_storage
 from maxtext.checkpoint_conversion.utils.tensor_handling import nesting_depth, single_stack_axis, stacked_axes
+from maxtext.utils import checkpoint_dtype_utils
 from maxtext.utils import max_logging
+from maxtext.utils import sparsity_utils
 import orbax.checkpoint as ocp
 
 _storage = gcs_storage()
@@ -177,6 +186,58 @@ def convert_jax_weight_to_numpy(weight: "jax.Array", dtype_str: None | str = Non
   return np_array.reshape(expected_shape)
 
 
+def torch_tensor_to_numpy(tensor) -> np.ndarray:
+  """Converts a CPU PyTorch tensor to a NumPy array, preserving bfloat16 via `ml_dtypes.bfloat16`."""
+  import ml_dtypes  # pylint: disable=import-outside-toplevel
+  import torch  # pylint: disable=import-outside-toplevel
+
+  if tensor.dtype == torch.bfloat16:  # No native numpy bfloat16: reinterpret the bits.
+    return tensor.view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
+  return tensor.numpy()
+
+
+def resolve_weight_norm_alias(key: str, available_keys) -> str:
+  """Maps legacy `weight_g`/`weight_v` keys to PyTorch 2.x `parametrizations.weight.original{0,1}` when needed."""
+  if key in available_keys:
+    return key
+  for legacy, modern in (
+      (".weight_g", ".parametrizations.weight.original0"),
+      (".weight_v", ".parametrizations.weight.original1"),
+  ):
+    if key.endswith(legacy):
+      candidate = key[: -len(legacy)] + modern
+      if candidate in available_keys:
+        return candidate
+  return key
+
+
+class PthReader:
+  """Reads single tensors (as numpy) from a PyTorch `.pth` state dict file (e.g. `Wan2.1_VAE.pth`)."""
+
+  def __init__(self, weights_path: str):
+    try:
+      import torch  # pylint: disable=import-outside-toplevel
+    except ImportError as exc:
+      raise ImportError("Reading PyTorch .pth checkpoints needs torch.") from exc
+    if not os.path.isfile(weights_path):
+      raise FileNotFoundError(f"Weights file not found: {weights_path}")
+    self.state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
+
+  def get(self, key: str) -> np.ndarray:
+    resolved = resolve_weight_norm_alias(key, self.state_dict)
+    if resolved not in self.state_dict:
+      raise KeyError(f"Checkpoint key '{key}' not found in state dict.")
+    return torch_tensor_to_numpy(self.state_dict[resolved].detach().cpu())
+
+
+CHECKPOINT_FILE_SUFFIXES = (".safetensors", ".pth", ".bin")
+
+
+def has_checkpoint_files(subdir: str) -> bool:
+  """Returns True when `subdir` contains at least one `.safetensors`, `.pth`, or `.bin` weight file."""
+  return any(name.endswith(CHECKPOINT_FILE_SUFFIXES) for name in os.listdir(subdir))
+
+
 def _process(hf_path, processed_slice, output_weights, current_hook_fns, hf_shape_map, save_dtype):
   """Applies hooks, converts a JAX slice to NumPy, and appends it to the output list, used in to_huggingface"""
   # --- Case 1: 1-to-N Splitting (hf_path is a tuple) ---
@@ -205,6 +266,89 @@ def _process(hf_path, processed_slice, output_weights, current_hook_fns, hf_shap
       processed_slice = apply_hook_fns(processed_slice, target_hf_shape, current_hook_fns)
     numpy_slice = convert_jax_weight_to_numpy(processed_slice, save_dtype).reshape(target_hf_shape)
     output_weights.append((hf_path, numpy_slice))
+
+
+@functools.lru_cache(maxsize=None)
+def _get_cached_export_sparsify_jit(rule: sparsity_utils.NMSparsityRule, axis: int):
+  """Returns a cached jitted N:M sparsifier keyed by `(rule, axis)` for export."""
+  return jax.jit(functools.partial(sparsity_utils.sparsify, how=rule, axis=axis))
+
+
+def _maybe_sparsify_outputs(output_weights, maxtext_config):
+  """Applies N:M magnitude sparsity to exported decoder weights if configured.
+
+  Uses the same layer selection (`weight_sparsity_layers`,
+  `weight_sparsity_mlp_layers`, `weight_sparsity_attn_layers`,
+  `weight_sparsity_experts_only`, `weight_sparsity_experts_only_layers`) and
+  mask (`sparsity_utils.sparsify`) as weight-only sparsity in training, so that
+  the exported weights have the
+  structure the model was trained with. Hugging Face matmul weights are laid
+  out as [..., out, in], so groups of M are taken along the last (input) axis,
+  which corresponds to the innermost contracting axis in MaxText. Runs on host
+  CPU so post-gather weights are not copied back onto a single accelerator's
+  HBM.
+  """
+  n = getattr(maxtext_config, "weight_sparsity_n", None)
+  m = getattr(maxtext_config, "weight_sparsity_m", None)
+  if n is None or m is None or getattr(maxtext_config, "quantization", ""):
+    return output_weights
+
+  decoder_block = getattr(maxtext_config, "decoder_block", "")
+  # Gemma 2 pairs two HF decoder layers (2*i local, 2*i+1 global) per MaxText layer.
+  is_paired_layers = getattr(decoder_block, "value", str(decoder_block)).lower() == "gemma2"
+  if sparsity_utils.has_submodule_sparse_layers(maxtext_config):
+    mlp_idx, attn_idx = sparsity_utils.get_sparse_submodule_layer_indices(maxtext_config)
+    if is_paired_layers:
+      mlp_layers = {hf_idx for i in (mlp_idx or ()) for hf_idx in (2 * i, 2 * i + 1)}
+      attn_layers = {hf_idx for i in (attn_idx or ()) for hf_idx in (2 * i, 2 * i + 1)}
+    else:
+      mlp_layers = set() if mlp_idx is None else set(mlp_idx)
+      attn_layers = set() if attn_idx is None else set(attn_idx)
+    target_layers = None
+    experts_only_layers = None
+  else:
+    sparse_indices = sparsity_utils.get_sparse_layer_indices(maxtext_config)
+    eo_indices = sparsity_utils.get_sparse_experts_only_layer_indices(maxtext_config)
+    if not eo_indices:
+      experts_only_layers = None
+    elif is_paired_layers:
+      experts_only_layers = {hf_idx for i in eo_indices for hf_idx in (2 * i, 2 * i + 1)}
+    else:
+      experts_only_layers = set(eo_indices)
+    if sparse_indices is None:
+      if experts_only_layers is None:
+        num_decoder_layers = getattr(maxtext_config, "num_decoder_layers", None)
+        if num_decoder_layers is None:
+          target_layers = None
+        else:
+          hf_num_layers = 2 * num_decoder_layers if is_paired_layers else num_decoder_layers
+          target_layers = set(range(hf_num_layers))
+      else:
+        target_layers = None
+    elif is_paired_layers:
+      target_layers = {hf_idx for i in sparse_indices for hf_idx in (2 * i, 2 * i + 1)}
+    else:
+      target_layers = set(sparse_indices)
+    mlp_layers = attn_layers = None
+  experts_only = bool(getattr(maxtext_config, "weight_sparsity_experts_only", False))
+  scan_layers = bool(getattr(maxtext_config, "scan_layers", False))
+  rule = sparsity_utils.NMSparsityRule(n=n, m=m)
+  cpu_device = jax.devices("cpu")[0]
+  with jax.default_device(cpu_device):
+    for i, (hf_path, weight) in enumerate(output_weights):
+      if weight.ndim >= 2 and sparsity_utils.is_sparsifiable_hf_param(
+          hf_path,
+          target_layers,
+          experts_only,
+          mlp_layers=mlp_layers,
+          attn_layers=attn_layers,
+          experts_only_layers=experts_only_layers,
+          scan_layers=scan_layers,
+      ):
+        axis = sparsity_utils.hf_param_sparsity_axis(hf_path, decoder_block)
+        sparsify_fn = _get_cached_export_sparsify_jit(rule, axis)
+        output_weights[i] = (hf_path, np.asarray(sparsify_fn(jax.device_put(weight, cpu_device))))
+  return output_weights
 
 
 def process_maxtext_param(
@@ -258,6 +402,9 @@ def process_maxtext_param(
 
   # If maxtext_param_key is not in hook_fn_map, current_hook_fns is None, indicating identity (no transformation)
   current_hook_fns = hook_fn_map.get(maxtext_param_key)
+  save_dtype = checkpoint_dtype_utils.param_save_dtype(
+      maxtext_param_key, maxtext_config.weight_dtype, model_name=getattr(maxtext_config, "model_name", None)
+  )
 
   # This list will store tuples of (hf_path, hf_weight)
   output_weights = []
@@ -272,9 +419,9 @@ def process_maxtext_param(
         output_weights,
         current_hook_fns,
         hf_shape_map,
-        save_dtype=maxtext_config.weight_dtype,
+        save_dtype=save_dtype,
     )
-    return output_weights
+    return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
   # Stacked MaxText weight
   # This handles the 3 remaining cases:
@@ -308,10 +455,10 @@ def process_maxtext_param(
           output_weights,
           current_hook_fns,
           hf_shape_map,
-          save_dtype=maxtext_config.weight_dtype,
+          save_dtype=save_dtype,
       )
 
-    return output_weights
+    return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
   # Case 4: Multi-axis stacked -- the exact inverse of _build_multi_axis_stacked_tensor.
   # `stacked_axes` says where the stacked axes sit in the MaxText tensor: leading for
@@ -332,7 +479,7 @@ def process_maxtext_param(
           output_weights,
           current_hook_fns,
           hf_shape_map,
-          save_dtype=maxtext_config.weight_dtype,
+          save_dtype=save_dtype,
       )
       return
     axis_to_slice = axes[level] - level
@@ -346,7 +493,7 @@ def process_maxtext_param(
 
   _emit_slices(maxtext_param_weight, hf_target_paths, 0)
 
-  return output_weights
+  return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
 
 def create_huggingface_hub_repo_if_not_exist(repo_id, repo_type):
@@ -710,7 +857,7 @@ def upload_state_dict_to_gcs(state_dict: dict, gs_bucket_path: str):
       state_dict: A PyTorch model's state_dict.
       gs_bucket_path: GCS destination (e.g., "gs://my-bucket/models/model.pt").
   """
-  # TODO(shuningjin): max retries exceeded when uploading hf checkpoint for deepseek3-671b, b/457821616
+  # TODO: max retries exceeded when uploading hf checkpoint for deepseek3-671b, b/457821616
   # Standardize bucket path format
   gs_bucket_path = gs_bucket_path.removeprefix("gs://")
   bucket_name, *blob_path_parts = gs_bucket_path.split("/")
@@ -861,6 +1008,32 @@ def _recursive_update(d: dict, u: dict) -> dict:
   return d
 
 
+def _param_key_from_checkpoint_tree_path(checkpoint_tree: Any, path_tuple: tuple[Any, ...]) -> str:
+  """Derives the `-`-delimited MaxText parameter key for a leaf path in an Orbax `checkpoint_tree`."""
+  raw_keys = [getattr(e, "key", getattr(e, "idx", getattr(e, "name", e))) for e in path_tuple]
+  if isinstance(checkpoint_tree, dict) and "params" in checkpoint_tree and raw_keys and raw_keys[0] == "params":
+    actual = checkpoint_tree["params"]
+    if isinstance(actual, dict) and "params" in actual and len(path_tuple) >= 2:
+      prefix = f"{raw_keys[1]}-"
+      sub_path = path_tuple[2:]
+    else:
+      prefix = "params-"
+      sub_path = path_tuple[1:]
+  elif (
+      isinstance(checkpoint_tree, dict)
+      and "base" in checkpoint_tree
+      and isinstance(checkpoint_tree["base"], dict)
+      and raw_keys
+      and raw_keys[0] == "base"
+  ):
+    prefix = "params-"
+    sub_path = path_tuple[1:]
+  else:
+    prefix = "params-"
+    sub_path = path_tuple
+  return prefix + "-".join(param_key_parts_from_path(sub_path))
+
+
 def load_orbax_checkpoint(config) -> dict:
   """Loads Orbax checkpoints from Base and/or LoRA paths in config.
 
@@ -883,27 +1056,30 @@ def load_orbax_checkpoint(config) -> dict:
   devices = np.array(jax.devices()).reshape((-1,))
   single_device_mesh = jax.sharding.Mesh(devices, ("x",))
 
-  def create_restore_args(tree_metadata):
-    """Create restore args for unsharded restoration."""
+  def create_restore_args(tree_root, path_tuple, tree_metadata):
+    """Create restore args for unsharded restoration, preserving fp32 state when weight_dtype is bfloat16."""
     if hasattr(tree_metadata, "shape"):
       restore_dtype = None
-      if hasattr(tree_metadata, "dtype") and tree_metadata.dtype is not None:
+      raw_dtype = tree_metadata.dtype if hasattr(tree_metadata, "dtype") else None
+      if isinstance(raw_dtype, (np.dtype, jnp.dtype, type, str)):
         try:
           orig_dtype = jnp.dtype(tree_metadata.dtype)
-          if jnp.issubdtype(orig_dtype, jnp.floating) and getattr(config, "weight_dtype", None) is not None:
-            restore_dtype = jnp.dtype(config.weight_dtype)
+          weight_dtype = getattr(config, "weight_dtype", None)
+          if jnp.issubdtype(orig_dtype, jnp.floating) and weight_dtype is not None:
+            mt_key = _param_key_from_checkpoint_tree_path(tree_root, path_tuple)
+            target_dtype = checkpoint_dtype_utils.param_save_dtype(
+                mt_key, weight_dtype, model_name=getattr(config, "model_name", None)
+            )
+            restore_dtype = jnp.dtype(getattr(target_dtype, "value", target_dtype))
           else:
             restore_dtype = orig_dtype
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
           restore_dtype = None
       return ocp.ArrayRestoreArgs(
           sharding=jax.sharding.NamedSharding(single_device_mesh, jax.sharding.PartitionSpec()),
           dtype=restore_dtype,
       )
-    elif isinstance(tree_metadata, dict):
-      return {k: create_restore_args(v) for k, v in tree_metadata.items()}
-    else:
-      return None
+    return None
 
   lora_path = config.lora.lora_restore_path
   paths = [p for p in [config.load_parameters_path, lora_path] if p]
@@ -923,8 +1099,10 @@ def load_orbax_checkpoint(config) -> dict:
           checkpoint_tree = filtered_tree
           max_logging.log(f"Filtering checkpoint to exclude optimizer keys from {path}")
 
-    restore_args = jax.tree_util.tree_map(
-        lambda x: create_restore_args(x) if hasattr(x, "shape") else None,
+    restore_args = jax.tree_util.tree_map_with_path(
+        lambda path_tuple, x, tree_root=checkpoint_tree: (
+            create_restore_args(tree_root, path_tuple, x) if hasattr(x, "shape") else None
+        ),
         checkpoint_tree,
         is_leaf=lambda x: hasattr(x, "shape"),
     )
@@ -1122,11 +1300,12 @@ def load_hf_dict_from_transformers(model_id: str, token: str, revision: str | No
     model_classes = [Qwen3OmniMoeForConditionalGeneration]
   # 2. For all other models, use AutoModel cascade logic
   else:
-    from transformers import AutoModel  # pylint: disable=import-outside-toplevel
+    from transformers import AutoModel, AutoModelForImageTextToText  # pylint: disable=import-outside-toplevel
     # Fallback cascade:
     # 1. AutoModelForCausalLM (Standard text-only LLMs)
-    # 2. Base AutoModel (Final fallback)
-    model_classes = [AutoModelForCausalLM, AutoModel]
+    # 2. AutoModelForImageTextToText (Multimodal VLMs with LM head, e.g. Muse-Spark)
+    # 3. Base AutoModel (Final fallback)
+    model_classes = [AutoModelForCausalLM, AutoModelForImageTextToText, AutoModel]
 
   # Note: transformers deprecates `torch_dtype` in favor of standard `dtype` in model loading
   last_exception = None
@@ -1147,6 +1326,337 @@ def load_hf_dict_from_transformers(model_id: str, token: str, revision: str | No
   return hf_model.state_dict()
 
 
+_RAW_SAFETENSORS_DTYPES = {
+    "BOOL": np.bool_,
+    "U8": np.uint8,
+    "I8": np.int8,
+    "I16": np.int16,
+    "U16": np.uint16,
+    "I32": np.int32,
+    "U32": np.uint32,
+    "I64": np.int64,
+    "U64": np.uint64,
+    "F16": np.float16,
+    "BF16": jnp.bfloat16,
+    "F32": np.float32,
+    "F64": np.float64,
+    "F8_E4M3": jnp.float8_e4m3fn,
+    "F8_E5M2": jnp.float8_e5m2,
+    "F8_E8M0": jnp.float8_e8m0fnu,
+}
+
+
+_MAX_SAFETENSORS_HEADER_BYTES = 100 << 20
+_MAX_SAFETENSORS_RANK = 64
+_MAX_SAFETENSORS_DIM = int(np.iinfo(np.intp).max)
+_SAFETENSORS_NP_FALLBACK_DTYPES = frozenset({"F8_E4M3", "F8_E5M2", "F8_E8M0"})
+_SAFETENSORS_DTYPE_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
+_HF_SHARED_BLOBS_MARKER = ".huggingface-shared-blobs"
+_HF_XET_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_real_dir(path: str) -> bool:
+  """Returns whether `path` is an existing non-symlink directory."""
+  try:
+    return stat.S_ISDIR(os.lstat(path).st_mode)
+  except OSError:
+    return False
+
+
+def _is_real_file(path: str) -> bool:
+  """Returns whether `path` is an existing non-symlink regular file."""
+  try:
+    return stat.S_ISREG(os.lstat(path).st_mode)
+  except OSError:
+    return False
+
+
+def validate_relative_shard_path(shard: Any, *, require_safetensors: bool = False) -> str:
+  """Validates that `shard` is a normalized relative path using `/` separators."""
+  if not isinstance(shard, str) or not shard or "\x00" in shard or shard.startswith("/") or "\\" in shard:
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: must be a non-empty relative path.")
+  parts = shard.split("/")
+  if any(part in ("", ".", "..") for part in parts):
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: '.', '..', and empty segments are not allowed.")
+  if any(ntpath.splitdrive(part)[0] for part in parts):
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: drive-prefix segments are not allowed.")
+  if require_safetensors and not shard.endswith(".safetensors"):
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: must end with '.safetensors'.")
+  return shard
+
+
+def _hf_hub_repo_dir(real_local_dir: str) -> str | None:
+  """Returns the innermost Hugging Face Hub `models--<repo>` dir for `real_local_dir`, if any."""
+  cur = real_local_dir
+  while True:
+    parent, name = os.path.split(cur)
+    if not name:
+      return None
+    grandparent, parent_name = os.path.split(parent)
+    repo_dir = os.path.basename(grandparent)
+    if parent_name == "snapshots" and repo_dir.startswith("models--"):
+      return grandparent if len(repo_dir) > len("models--") else None
+    cur = parent
+
+
+def _in_hf_hub_blobs(joined_path: str, real_shard: str, real_local_dir: str) -> bool:
+  """Checks whether `real_shard` sits in the repo's `blobs/` dir or a linked Hub shared blob store."""
+  repo_dir = _hf_hub_repo_dir(real_local_dir)
+  if repo_dir is None:
+    return False
+  blobs_dir = os.path.join(repo_dir, "blobs")
+  if not _is_real_dir(blobs_dir):
+    return False
+  shard_name = os.path.basename(real_shard)
+  if os.path.dirname(real_shard) == blobs_dir and not shard_name.endswith(".incomplete"):
+    return True
+  # Support two-hop huggingface_hub v1 shared blobs:
+  # snapshots/<rev>/<file> -> ../../blobs/<etag> -> ../../blobs/<2-hex>/<64-hex>.
+  if not os.path.islink(joined_path):
+    return False
+  parent_real = os.path.realpath(os.path.dirname(joined_path))
+  if os.path.commonpath([real_local_dir, parent_real]) != real_local_dir:
+    return False
+  try:
+    hop1 = os.path.normpath(os.path.join(parent_real, os.readlink(joined_path)))
+    if os.path.dirname(hop1) != blobs_dir or os.path.basename(hop1).endswith(".incomplete") or not os.path.islink(hop1):
+      return False
+    hop2 = os.path.normpath(os.path.join(blobs_dir, os.readlink(hop1)))
+  except OSError:
+    return False
+  if hop2 != real_shard or _HF_XET_HASH_RE.fullmatch(shard_name) is None:
+    return False
+  shared_dir = os.path.join(os.path.dirname(repo_dir), "blobs")
+  if not _is_real_dir(shared_dir) or not _is_real_file(os.path.join(shared_dir, _HF_SHARED_BLOBS_MARKER)):
+    return False
+  prefix_dir = os.path.dirname(real_shard)
+  return (
+      os.path.dirname(prefix_dir) == shared_dir
+      and os.path.basename(prefix_dir) == shard_name[:2]
+      and _is_real_dir(prefix_dir)
+  )
+
+
+def validate_local_shard_path(
+    shard: Any, local_dir: str, *, require_safetensors: bool = False, must_exist: bool = True
+) -> str:
+  """Validates that a local checkpoint file resolves inside `local_dir` (or HF Hub `blobs/` when present)."""
+  validate_relative_shard_path(shard, require_safetensors=require_safetensors)
+  real_local_dir = os.path.realpath(local_dir)
+  joined = os.path.join(local_dir, shard)
+  real_shard = os.path.realpath(joined)
+  in_local_dir = os.path.commonpath([real_local_dir, real_shard]) == real_local_dir and real_shard != real_local_dir
+  in_blobs_dir = not in_local_dir and must_exist and _in_hf_hub_blobs(joined, real_shard, real_local_dir)
+  if not (in_local_dir or in_blobs_dir):
+    raise ValueError(
+        f"Invalid checkpoint shard path {shard!r}: resolved path escapes {real_local_dir!r} "
+        "(pass a repo ID, a --local-dir download, or a standard Hugging Face Hub snapshot)."
+    )
+  if must_exist:
+    try:
+      st_mode = os.lstat(real_shard).st_mode
+    except FileNotFoundError:
+      raise ValueError(f"Invalid checkpoint shard path {shard!r}: target file does not exist.") from None
+    if not stat.S_ISREG(st_mode):
+      raise ValueError(f"Invalid checkpoint shard path {shard!r}: must be a regular file.")
+  return real_shard
+
+
+@contextlib.contextmanager
+def _open_regular_file_rb(path: str | os.PathLike[str], error_message: str, *, follow_symlinks: bool = True):
+  """Opens `path` non-blockingly and yields `(file_obj, size)` after confirming it is a regular file."""
+  flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+  if not follow_symlinks:
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+  try:
+    fd = os.open(path, flags)
+  except OSError as exc:
+    if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+      raise ValueError(error_message) from exc
+    raise
+  try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+      raise ValueError(error_message)
+    with os.fdopen(fd, "rb") as f:
+      fd = -1
+      yield f, st.st_size
+  finally:
+    if fd >= 0:
+      os.close(fd)
+
+
+def read_safetensors_index_weight_map(
+    index_path: str | os.PathLike[str], label: str, *, follow_symlinks: bool = True
+) -> dict[str, Any]:
+  """Reads a SafeTensors index JSON file with a size bound and returns its `weight_map` dict."""
+  not_reg_err = f"Invalid checkpoint shard path {label!r}: must be a regular file."
+  with _open_regular_file_rb(index_path, not_reg_err, follow_symlinks=follow_symlinks) as (f, file_len):
+    if file_len > _MAX_SAFETENSORS_HEADER_BYTES:
+      raise ValueError(f"Checkpoint index {label!r} exceeds maximum size of {_MAX_SAFETENSORS_HEADER_BYTES} bytes.")
+    raw = f.read(_MAX_SAFETENSORS_HEADER_BYTES + 1)
+  if len(raw) > _MAX_SAFETENSORS_HEADER_BYTES:
+    raise ValueError(f"Checkpoint index {label!r} exceeds maximum size of {_MAX_SAFETENSORS_HEADER_BYTES} bytes.")
+  try:
+    index_data = json.loads(raw.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    raise ValueError(f"Invalid checkpoint index JSON in {label!r}: {exc}") from exc
+  if not isinstance(index_data, dict):
+    raise ValueError(f"Invalid checkpoint index {label!r}: root must be a JSON object.")
+  weight_map = index_data.get("weight_map")
+  if not isinstance(weight_map, dict):
+    raise ValueError(f"Invalid checkpoint index {label!r}: 'weight_map' must be a JSON object.")
+  return weight_map
+
+
+def _short_repr(value: Any, limit: int = 120) -> str:
+  """Returns a bounded representation for header keys or dtype codes in error messages."""
+  if not isinstance(value, str):
+    return f"type={type(value).__name__}"
+  if len(value) <= limit:
+    return repr(value)
+  return f"{value[:limit]!r}...(len={len(value)})"
+
+
+def safetensors_raw_fallback_dtypes(framework: str) -> frozenset[str]:
+  """Returns SafeTensors dtype codes that should use direct reads instead of `safe_open.get_tensor`."""
+  return _SAFETENSORS_NP_FALLBACK_DTYPES if framework in ("np", "flax") else frozenset()
+
+
+def _parse_safetensors_header(sf, file_len: int, ckpt_path: str | os.PathLike[str]) -> tuple[int, dict[str, Any]]:
+  """Reads and validates the bounded JSON header from an open SafeTensors file object."""
+  header_len_bytes = sf.read(8)
+  if len(header_len_bytes) != 8:
+    raise ValueError(f"Truncated SafeTensors header length in {ckpt_path!r}.")
+  header_len = struct.unpack("<Q", header_len_bytes)[0]
+  max_header = min(file_len - 8, _MAX_SAFETENSORS_HEADER_BYTES)
+  if header_len == 0 or header_len > max_header:
+    raise ValueError(f"Invalid SafeTensors header length {header_len} in {ckpt_path!r}.")
+  header_bytes = sf.read(header_len)
+  if len(header_bytes) != header_len:
+    raise ValueError(f"Truncated SafeTensors header in {ckpt_path!r}.")
+  try:
+    header = json.loads(header_bytes.decode("utf-8"))
+  except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    raise ValueError(f"Invalid SafeTensors header JSON in {ckpt_path!r}: {exc}") from exc
+  if not isinstance(header, dict):
+    raise ValueError(f"Invalid SafeTensors header in {ckpt_path!r}: root must be an object.")
+  return header_len, header
+
+
+@contextlib.contextmanager
+def _open_safetensors_header(ckpt_path: str | os.PathLike[str], *, follow_symlinks: bool = True):
+  """Opens a regular SafeTensors file non-blockingly and yields `(file_obj, file_len, header_len, header)`."""
+  not_reg_err = f"Checkpoint path {ckpt_path!r} must be a regular file."
+  with _open_regular_file_rb(ckpt_path, not_reg_err, follow_symlinks=follow_symlinks) as (sf, file_len):
+    header_len, header = _parse_safetensors_header(sf, file_len, ckpt_path)
+    yield sf, file_len, header_len, header
+
+
+def _validate_safetensors_shape(shape: Any, key: str, ckpt_path: str | os.PathLike[str]) -> tuple[int, ...]:
+  """Validates a SafeTensors shape list against rank and dimension bounds."""
+  if (
+      not isinstance(shape, list)
+      or len(shape) > _MAX_SAFETENSORS_RANK
+      or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 or d > _MAX_SAFETENSORS_DIM for d in shape)
+  ):
+    shape_desc = f"len={len(shape)}" if isinstance(shape, list) else f"type={type(shape).__name__}"
+    raise ValueError(f"Invalid SafeTensors shape ({shape_desc}) for {key!r} in {ckpt_path!r}.")
+  return tuple(shape)
+
+
+def _read_safetensor_entry(
+    raw_state: tuple[Any, int, int, dict[str, Any]], key: str, ckpt_path: str | os.PathLike[str]
+) -> np.ndarray:
+  """Reads one validated tensor entry from an already-opened SafeTensors header state."""
+  if key == "__metadata__":
+    raise ValueError(f"Key {key!r} is metadata, not a tensor in {ckpt_path}")
+  sf, file_len, header_len, header = raw_state
+  if key not in header:
+    raise KeyError(f"Key {key!r} not found in {ckpt_path}")
+  entry = header[key]
+  if not isinstance(entry, dict):
+    raise ValueError(f"Invalid SafeTensors metadata entry for {_short_repr(key)} in {ckpt_path!r}.")
+  dtype_code = entry.get("dtype")
+  if not isinstance(dtype_code, str) or dtype_code not in _RAW_SAFETENSORS_DTYPES:
+    raise ValueError(f"Unsupported SafeTensors dtype {_short_repr(dtype_code)} for {_short_repr(key)} in {ckpt_path!r}.")
+  np_dtype = np.dtype(_RAW_SAFETENSORS_DTYPES[dtype_code])
+  shape = _validate_safetensors_shape(entry.get("shape"), key, ckpt_path)
+  offsets = entry.get("data_offsets")
+  if (
+      not isinstance(offsets, list)
+      or len(offsets) != 2
+      or any(isinstance(o, bool) or not isinstance(o, int) for o in offsets)
+  ):
+    off_desc = f"len={len(offsets)}" if isinstance(offsets, list) else f"type={type(offsets).__name__}"
+    raise ValueError(f"Invalid SafeTensors data_offsets ({off_desc}) for {key!r} in {ckpt_path!r}.")
+  begin, end = offsets
+  data_len = file_len - (8 + header_len)
+  if begin < 0 or end < begin or end > data_len:
+    raise ValueError(f"Out-of-bounds SafeTensors data_offsets for {key!r} in {ckpt_path!r}.")
+  byte_len = end - begin
+  if byte_len % np_dtype.itemsize != 0:
+    raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
+  expected_elems = byte_len // np_dtype.itemsize
+  if any(d == 0 for d in shape):
+    num_elems = 0
+  else:
+    num_elems = 1
+    for d in shape:
+      if d > expected_elems // num_elems:
+        raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
+      num_elems *= d
+  if num_elems != expected_elems:
+    raise ValueError(f"SafeTensors byte length mismatch for {key!r} in {ckpt_path!r}.")
+  sf.seek(8 + header_len + begin)
+  raw_bytes = sf.read(byte_len)
+  if len(raw_bytes) != byte_len:
+    raise ValueError(f"Truncated SafeTensors tensor payload for {key!r} in {ckpt_path!r}.")
+  return np.frombuffer(raw_bytes, dtype=np_dtype).reshape(shape).copy()
+
+
+def read_safetensors_header_specs(
+    ckpt_path: str | os.PathLike[str],
+    *,
+    follow_symlinks: bool = True,
+    lookup_cached: Callable[[tuple[int, int, int, int, int]], Any] | None = None,
+    allowed_keys: Any = None,
+) -> tuple[Any, tuple[int, int, int, int, int]]:
+  """Reads `{key: (shape, dtype)}` metadata and `(dev, ino, size, mtime_ns, ctime_ns)` without `mmap`."""
+  not_reg_err = f"Checkpoint path {ckpt_path!r} must be a regular file."
+  with _open_regular_file_rb(ckpt_path, not_reg_err, follow_symlinks=follow_symlinks) as (sf, file_len):
+    st = os.fstat(sf.fileno())
+    file_id = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    if lookup_cached is not None:
+      cached = lookup_cached(file_id)
+      if cached is not None:
+        return cached, file_id
+    _, header = _parse_safetensors_header(sf, file_len, ckpt_path)
+  specs: dict[str, tuple[tuple[int, ...], np.dtype | str]] = {}
+  for key, entry in header.items():
+    if key == "__metadata__" or (allowed_keys is not None and key not in allowed_keys):
+      continue
+    if not isinstance(entry, dict):
+      raise ValueError(f"Invalid SafeTensors metadata entry for {_short_repr(key)} in {ckpt_path!r}.")
+    dtype_code = entry.get("dtype")
+    if not isinstance(dtype_code, str) or _SAFETENSORS_DTYPE_RE.fullmatch(dtype_code) is None:
+      raise ValueError(
+          f"Unsupported SafeTensors dtype {_short_repr(dtype_code)} for {_short_repr(key)} in {ckpt_path!r}."
+      )
+    shape = _validate_safetensors_shape(entry.get("shape"), key, ckpt_path)
+    dt = _RAW_SAFETENSORS_DTYPES.get(dtype_code)
+    specs[key] = (shape, np.dtype(dt) if dt is not None else dtype_code)
+  return specs, file_id
+
+
+def read_safetensor_slice(ckpt_path: str | os.PathLike[str], key: str, *, follow_symlinks: bool = True) -> np.ndarray:
+  """Reads a single SafeTensors entry directly into a NumPy array without requiring PyTorch."""
+  if key == "__metadata__":
+    raise ValueError(f"Key {key!r} is metadata, not a tensor in {ckpt_path}")
+  with _open_safetensors_header(ckpt_path, follow_symlinks=follow_symlinks) as raw_state:
+    return _read_safetensor_entry(raw_state, key, ckpt_path)
+
+
 def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="pt"):
   """
   If the safetensor contains more HF keys than MaxText model,
@@ -1155,7 +1665,8 @@ def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="
   then safetensor weight with prefix `model.layers.61` will be the extra keys.
   """
   # Determine if the path is local or remote
-  if os.path.isdir(model_id_or_path):
+  is_local = os.path.isdir(model_id_or_path)
+  if is_local:
     local_path = model_id_or_path
   else:
     # Download only the safetensors files to the local HF cache
@@ -1169,10 +1680,90 @@ def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="
   hf_state_dict = {}
   max_logging.log(f"Loading {len(ckpt_paths)} checkpoints")
   for ckpt_path in tqdm(ckpt_paths, total=len(ckpt_paths)):
-    with safe_open(ckpt_path, framework=framework, device="cpu") as f:
+    open_path = ckpt_path
+    if is_local:
+      rel_path = os.path.relpath(ckpt_path, local_path).replace(os.sep, "/")
+      open_path = validate_local_shard_path(rel_path, local_path, require_safetensors=True)
+    fallback_dtypes = set(safetensors_raw_fallback_dtypes(framework))
+    with contextlib.ExitStack() as stack:
+      f = stack.enter_context(safe_open(open_path, framework=framework, device="cpu"))
+      raw_state = None
       for key in f.keys():
-        hf_state_dict[key] = f.get_tensor(key)
+        dtype_code = f.get_slice(key).get_dtype() if framework in ("np", "flax") else None
+        if dtype_code not in fallback_dtypes:
+          try:
+            hf_state_dict[key] = f.get_tensor(key)
+            continue
+          except (AttributeError, TypeError):
+            if dtype_code is not None and dtype_code in _RAW_SAFETENSORS_DTYPES:
+              fallback_dtypes.add(dtype_code)
+        if raw_state is None:
+          raw_state = stack.enter_context(_open_safetensors_header(open_path, follow_symlinks=not is_local))
+        hf_state_dict[key] = _read_safetensor_entry(raw_state, key, open_path)
   return hf_state_dict
+
+
+def load_passthrough_hf_weights_by_prefix(
+    model_id_or_path: str,
+    prefixes: tuple[str, ...],
+    token: str | None = None,
+    existing_keys: set[str] | None = None,
+) -> dict[str, np.ndarray]:
+  """Loads untouched HF tensors matching prefixes (e.g. encoder-free multimodal weights).
+
+  For Hugging Face Hub repos, resolves `model.safetensors.index.json` first and downloads only the
+  shards containing keys matching `prefixes` (falling back to `model.safetensors` for single-file
+  repos) instead of downloading the entire checkpoint.
+  """
+  skip = existing_keys or set()
+  if model_id_or_path.startswith("gs://"):
+    max_logging.warning(
+        f"Skipping HF passthrough weight load from GCS path {model_id_or_path!r}; pass a local directory or HF repo ID."
+    )
+    return {}
+  is_local = os.path.isdir(model_id_or_path)
+  if is_local:
+    ckpt_paths = sorted(pathlib.Path(model_id_or_path).rglob("[!.]*.safetensors"))
+  else:
+    try:
+      index_path = hf_hub_download(
+          repo_id=model_id_or_path,
+          filename="model.safetensors.index.json",
+          token=token,
+      )
+    except (FileNotFoundError, OSError, EntryNotFoundError):
+      try:
+        ckpt_paths = [pathlib.Path(hf_hub_download(repo_id=model_id_or_path, filename="model.safetensors", token=token))]
+      except (FileNotFoundError, OSError, EntryNotFoundError):
+        ckpt_paths = []
+    else:
+      weight_map = read_safetensors_index_weight_map(index_path, "model.safetensors.index.json")
+      shard_files = sorted(
+          {
+              validate_relative_shard_path(shard, require_safetensors=True)
+              for key, shard in weight_map.items()
+              if key not in skip and any(key.startswith(p) for p in prefixes)
+          }
+      )
+      ckpt_paths = [
+          pathlib.Path(hf_hub_download(repo_id=model_id_or_path, filename=shard, token=token)) for shard in shard_files
+      ]
+  passthrough: dict[str, np.ndarray] = {}
+  for ckpt_path in ckpt_paths:
+    open_path = ckpt_path
+    if is_local:
+      rel_path = os.path.relpath(ckpt_path, model_id_or_path).replace(os.sep, "/")
+      open_path = validate_local_shard_path(rel_path, model_id_or_path, require_safetensors=True)
+    with safe_open(open_path, framework="flax", device="cpu") as f:
+      for key in f.keys():
+        if key not in skip and any(key.startswith(p) for p in prefixes):
+          try:
+            passthrough[key] = np.asarray(f.get_tensor(key))
+          except (AttributeError, TypeError):
+            passthrough[key] = read_safetensor_slice(open_path, key, follow_symlinks=not is_local)
+  if not passthrough:
+    max_logging.warning(f"No passthrough HF tensors matched prefixes {prefixes} in {model_id_or_path!r}.")
+  return passthrough
 
 
 def shard_jax_weights(jax_weights, device_count, mem_info):
@@ -1276,7 +1867,7 @@ def save_weights_to_checkpoint(
       use_ocdbt: If True, enables the Optimized Checkpoint Database with Transactions
           (OCDBT) format for improved metadata handling.
       use_zarr3: If True, uses the Zarr3 storage format for the underlying array data.
-      config: Optional config to save along with checkpoint metadata.
+      config: Optional config to save with checkpoint metadata and size Orbax write buffers.
   """
   mem_info = psutil.Process()
   logging.debug("Memory usage: %f GB", mem_info.memory_info().rss / (1024**3))
@@ -1306,6 +1897,12 @@ def save_weights_to_checkpoint(
       use_zarr3=use_zarr3,
       # Sets Orbax-V1 I/O write timeout to 60 minutes (up from 20-minute default) to facilitate large model saving.
       enable_continuous_checkpointing=True,
+      # Pass when set on config; standalone callers pass config=None and keep the 96 GB default.
+      **(
+          {"checkpoint_storage_concurrent_gb": config.checkpoint_storage_concurrent_gb}
+          if getattr(config, "checkpoint_storage_concurrent_gb", None) is not None
+          else {}
+      ),
   )
   if checkpoint_manager is None:
     raise RuntimeError("Failed to create Orbax checkpoint manager.")

@@ -36,6 +36,7 @@ from maxtext.checkpoint_conversion.utils import hf_shape
 from maxtext.checkpoint_conversion.utils import param_mapping
 from maxtext.configs import pyconfig
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.granitemoe import granitemoe_config
 from maxtext.m3.models.granitemoe import modeling_granitemoe
 from maxtext.m3.models.granitemoe import utils_granitemoe
 import ml_dtypes
@@ -307,7 +308,7 @@ class GraniteMoeRealWeightTpuParityTest(absltest.TestCase):
     _ensure_orbax_pathways_compat()
     from maxtext.checkpoint_conversion.utils import utils as conversion_utils  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
-    cfg = modeling_granitemoe.GraniteMoeConfig.from_hf_config_json(self.hf_dir)
+    cfg = granitemoe_config.GraniteMoeModelConfig.from_hf_config_json(self.hf_dir)
     self.assertEqual(cfg.vocab_size, 49155)
     self.assertEqual(cfg.hidden_size, 1024)
     self.assertEqual(cfg.intermediate_size, 512)
@@ -390,8 +391,15 @@ class GraniteMoeRealWeightTpuParityTest(absltest.TestCase):
     for layer in self.hf_model_fp32.model.layers:
 
       def _hook(_mod: Any, _inp: Any, out: Any) -> None:
-        r_logits = out[-1].detach().cpu().numpy()  # (B*S, E)
-        tk_idx = torch.topk(out[-1].detach(), k=8, dim=-1).indices.cpu().numpy()  # (B*S, 8)
+        logits_t = out
+        if isinstance(out, tuple):
+          logits_t = next(
+              item
+              for item in out
+              if torch.is_tensor(item) and torch.is_floating_point(item) and item.ndim == 2 and item.shape[-1] == 32
+          )
+        r_logits = logits_t.detach().cpu().numpy()  # (B*S, E)
+        tk_idx = torch.topk(logits_t.detach(), k=8, dim=-1).indices.cpu().numpy()  # (B*S, 8)
         captured_router_logits.append(r_logits.reshape(bsz, seq_len, 32))
         captured_topk_indices.append(tk_idx.reshape(bsz, seq_len, 8))
 

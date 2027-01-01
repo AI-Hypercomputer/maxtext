@@ -79,7 +79,6 @@ def main():
   """
   os.environ["VLLM_TARGET_DEVICE"] = "tpu"
   os.environ["UV_TORCH_BACKEND"] = "cpu"
-  os.environ.setdefault("VLLM_VERSION_OVERRIDE", "0.30.0+tpu")
   ensure_cpp20_compiler()
 
   current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -90,7 +89,7 @@ def main():
 
   # Check if 'uv' is available in the environment
   try:
-    subprocess.run([sys.executable, "-m", "pip", "install", "uv"], check=True, capture_output=True)
+    subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", "uv"], check=True, capture_output=True)
     subprocess.run([sys.executable, "-m", "uv", "--version"], check=True, capture_output=True)
   except subprocess.CalledProcessError as e:
     print(f"Error checking uv version: {e}")

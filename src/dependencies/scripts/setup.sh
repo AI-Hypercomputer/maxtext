@@ -360,13 +360,24 @@ if [[ $MODE == "nightly" ]]; then
     python3 -m uv pip show jaxlib && python3 -m uv pip uninstall jaxlib
     python3 -m uv pip show libtpu && python3 -m uv pip uninstall libtpu
 
+    # Scope pre-releases to JAX packages so transitive deps (e.g. numpy==2.6.0rc1) stay on
+    # stable releases, and cap numpy below 2.6 when TF=true (tensorflow==2.20.0 crashes on
+    # import when np.issubdtype is a C builtin).
+    tf_numpy_cap=()
+    if [[ "$TF" == "true" ]]; then
+        tf_numpy_cap=("numpy<2.6")
+    fi
+
     if [[ $DEVICE == "tpu" ]]; then
         if [[ -n "$JAX_VERSION" ]]; then
             echo -e "\nInstalling jax-nightly, jaxlib-nightly ${JAX_VERSION}"
-            python3 -m uv pip install -U --pre --no-deps jax==${JAX_VERSION} jaxlib==${JAX_VERSION} -i https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/
+            python3 -m uv pip install --prerelease=explicit jax==${JAX_VERSION} jaxlib==${JAX_VERSION} "${tf_numpy_cap[@]}" \
+                --extra-index-url https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/ --index-strategy unsafe-best-match
         else
             echo -e "\nInstalling the latest jax-nightly, jaxlib-nightly"
-            python3 -m uv pip install --pre -U --no-deps jax jaxlib -i https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/
+            python3 -m uv pip install --prerelease=disallow --prerelease-package jax=allow --prerelease-package jaxlib=allow \
+                --upgrade-package jax --upgrade-package jaxlib jax jaxlib "${tf_numpy_cap[@]}" \
+                --extra-index-url https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/ --index-strategy unsafe-best-match
         fi
         if [[ -n "$LIBTPU_GCS_PATH" ]]; then
             install_custom_libtpu
@@ -381,12 +392,17 @@ if [[ $MODE == "nightly" ]]; then
     elif [[ $DEVICE == "gpu" ]]; then
         if [[ -n "$JAX_VERSION" ]]; then
             echo -e "\nInstalling jax-nightly, jaxlib-nightly ${JAX_VERSION}"
-            python3 -m uv pip install -U --pre --no-deps jax==${JAX_VERSION} jaxlib==${JAX_VERSION} \
-                jax-cuda12-plugin[with-cuda]==${JAX_VERSION} jax-cuda12-pjrt==${JAX_VERSION} -i https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/
+            python3 -m uv pip install --prerelease=explicit jax==${JAX_VERSION} jaxlib==${JAX_VERSION} \
+                jax-cuda12-plugin[with-cuda]==${JAX_VERSION} jax-cuda12-pjrt==${JAX_VERSION} "${tf_numpy_cap[@]}" \
+                --extra-index-url https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/ --index-strategy unsafe-best-match
         else
             echo -e "\nInstalling the latest jax-nightly, jaxlib-nightly"
-            python3 -m uv pip install -U --pre --no-deps jax jaxlib \
-                jax-cuda12-plugin[with-cuda] jax-cuda12-pjrt -i https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/
+            python3 -m uv pip install --prerelease=disallow --prerelease-package jax=allow --prerelease-package jaxlib=allow \
+                --prerelease-package jax-cuda12-plugin=allow --prerelease-package jax-cuda12-pjrt=allow \
+                --upgrade-package jax --upgrade-package jaxlib \
+                --upgrade-package jax-cuda12-plugin --upgrade-package jax-cuda12-pjrt \
+                jax jaxlib jax-cuda12-plugin[with-cuda] jax-cuda12-pjrt "${tf_numpy_cap[@]}" \
+                --extra-index-url https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/ --index-strategy unsafe-best-match
         fi
     fi
     exit 0

@@ -2,10 +2,25 @@
 
 [run]
 source = maxtext
-branch = True
+# Line coverage by default so Python 3.12 PR runs can use PEP 669 `COVERAGE_CORE=sysmon`.
+# Scheduled CI passes `--cov-branch` explicitly to keep full branch coverage on `main`.
 omit =
     tests/*
     .venv/*
+    src/maxtext/assets/*
+    src/maxtext/configs/*
+    src/maxtext/examples/*
+    src/maxtext/experimental/*
+    src/maxtext/inference/*
+    src/maxtext/integration/vllm/*
+    src/maxtext/scratch_code/*
+    */site-packages/maxtext/assets/*
+    */site-packages/maxtext/configs/*
+    */site-packages/maxtext/examples/*
+    */site-packages/maxtext/experimental/*
+    */site-packages/maxtext/inference/*
+    */site-packages/maxtext/integration/vllm/*
+    */site-packages/maxtext/scratch_code/*
 
 [paths]
 source =

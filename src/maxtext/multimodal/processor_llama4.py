@@ -39,7 +39,7 @@ LLAMA4_END_IMAGE_TOKEN = 200081  # <|image_end|>
 LLAMA4_PATCH_TOKEN = 200092  # <|patch|>
 LLAMA4_TILE_X_SEPARATOR_TOKEN = 200084  # <|tile_x_separator|>
 LLAMA4_TILE_Y_SEPARATOR_TOKEN = 200085  # <|tile_y_separator|>
-LLAMA4_PIXEL_SHUFFLE_RATIO = 0.5  # TODO(hengtaoguo): We should reuse config.pixel_shuffle_ratio_for_vit
+LLAMA4_PIXEL_SHUFFLE_RATIO = 0.5  # TODO: We should reuse config.pixel_shuffle_ratio_for_vit
 
 
 @dataclass

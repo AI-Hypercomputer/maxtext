@@ -127,15 +127,17 @@ from tunix.generate.vllm_sampler import VllmConfig
 import pathwaysutils
 import maxtext.integration.vllm.maxtext_vllm_adapter as adapter
 
-# Registers MaxTextForCausalLM with tpu_inference's model registry and applies
-# patch_kv_cache_manager() (correct FP32 GDN recurrent-state cache dtype --
-# see PR #4770, "Fix Qwen 3.5 35B RL gibberish output issue"). vLLM's
-# vllm.general_plugins entry point is supposed to call this automatically, but
-# both train_rl.py and vllm_decode.py call it explicitly rather than relying
-# on that -- this validator must do the same, or vLLM boots without the patch
-# and Qwen3.5's GDN recurrent state silently degrades to bf16 across decode
-# steps, producing fluent-looking-but-wrong ("gibberish") generation despite
-# perfectly correct weights.
+# Registers MaxTextForCausalLM with tpu_inference's model registry so
+# tpu-inference's JAX hybrid hooks (or the legacy patch_kv_cache_manager()
+# fallback on older tpu-inference versions) give Qwen3.5's GDN layers
+# recurrent-state caches with the correct FP32 SSM dtype (see PR #4770, "Fix
+# Qwen 3.5 35B RL gibberish output issue"). vLLM's vllm.general_plugins entry
+# point is supposed to call this automatically, but both train_rl.py and
+# vllm_decode.py call it explicitly rather than relying on that -- this
+# validator must do the same, or vLLM boots without the registration and
+# Qwen3.5's GDN recurrent state silently degrades across decode steps, producing
+# fluent-looking-but-wrong ("gibberish") generation despite perfectly correct
+# weights.
 adapter.register()
 
 from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE
@@ -151,6 +153,7 @@ from maxtext.integration.vllm.torchax_converter.gemma4_moe import Gemma4MaxTextT
 from maxtext.integration.vllm.torchax_converter.qwen3_moe import Qwen3MaxTextToVLLMConverter
 from maxtext.integration.vllm.torchax_converter.qwen35_moe import Qwen35MaxTextToVLLMConverter
 from maxtext.configs import types
+from maxtext.integration.tunix import model_creation
 from maxtext.utils import model_creation_utils
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
@@ -736,7 +739,7 @@ def validate_converter(argv) -> None:
   # production's rollout_actor looks like) *and* a to_hf_mappings() method,
   # so the same model_state and the same mapping_config feed every sync path
   # below -- legacy direct, legacy HF-mapping, and both WeightConverter modes.
-  model, mesh = model_creation_utils.from_pretrained(
+  model, mesh = model_creation.from_pretrained(
       trainer_config,
       devices=trainer_devices,
       model_mode=MODEL_MODE_AUTOREGRESSIVE,

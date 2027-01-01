@@ -5,7 +5,8 @@ description: >-
   (`ml-goodput-measurement`). Use when enabling Goodput and Badput recording or
   monitoring in MaxText, configuring cumulative or rolling-window Goodput flags,
   or inspecting Goodput outputs in training logs, Google Cloud Logs Explorer,
-  Metrics Explorer, and Google Cloud Monitoring Dashboards.
+  Metrics Explorer, Google Cloud Monitoring Dashboards, and the Goodput timeline
+  page (`python -m ml_goodput_measurement.timeline`).
 ---
 
 # MaxText Goodput Measurement
@@ -147,3 +148,7 @@ or label_replace(compute_googleapis_com:workload_interval_badput{workload_id="<R
 
 1. In **Monitoring > Dashboards** (`https://console.cloud.google.com/monitoring/dashboards`), import [`ml_goodput_measurement/dashboards/goodput_dashboard.json`](https://github.com/AI-Hypercomputer/ml-goodput-measurement/blob/main/ml_goodput_measurement/dashboards/goodput_dashboard.json).
 2. Filter the dashboard by `workload_id: <RUN_NAME>` over the run's time range to view Cumulative and Rolling Window Goodput/Badput breakdown charts.
+
+### E. (Optional) Goodput Timeline Page
+
+To visualize a job as a standalone HTML timeline (Goodput, disruptions, MTTR breakdown, lost progress and a Gantt chart of every run), pull its Goodput log from Cloud Logging with the `ml-goodput-measurement` timeline tool: see [timeline.md](timeline.md).

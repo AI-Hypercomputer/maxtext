@@ -1412,7 +1412,7 @@ def _convert_pytorch_to_jax_weights(base_model_path: str, model_size: str, model
         layer_weight["gate"]["kernel"] = np.zeros(stack_shape + gate.shape, dtype=CAST_DTYPE)
       layer_weight["gate"]["kernel"][layer_idx, ...] = gate
 
-      # TODO @jacobplatin: clean this up (since most of the logic is identical for the llama4/non-llama4 cases)
+      # TODO: clean this up (since most of the logic is identical for the llama4/non-llama4 cases)
       if is_llama4_model:
         base_emb_dim = model_params["base_emb_dim"]
 

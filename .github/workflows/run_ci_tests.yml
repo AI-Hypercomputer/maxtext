@@ -40,6 +40,10 @@ permissions:
 jobs:
   check_image:
     name: Check Docker Image Existence
+    if: >-
+      github.repository == 'AI-Hypercomputer/maxtext' &&
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target'
     runs-on: linux-x86-n4-16-buildkit
     container: google/cloud-sdk:524.0.0
     outputs:
@@ -84,7 +88,11 @@ jobs:
   tag_docker_image:
     name: Tag Docker Image
     needs: test
-    if: needs.test.result == 'success'
+    if: >-
+      github.repository == 'AI-Hypercomputer/maxtext' &&
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target' &&
+      needs.test.result == 'success'
     runs-on: linux-x86-n4-16-buildkit
     container: google/cloud-sdk:524.0.0
     steps:

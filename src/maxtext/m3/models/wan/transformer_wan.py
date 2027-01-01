@@ -16,8 +16,9 @@
 
 import contextlib
 import dataclasses
+import functools
 import math
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from flax import nnx
 import jax
@@ -28,15 +29,22 @@ import numpy as np
 from jax.sharding import PartitionSpec as P
 import tokamax
 
-from maxtext.common import common_types
 from maxtext.m3.core.sharding import Sharding, TensorType
 from maxtext.utils import max_logging
+from . import fixed_max_flash_attention
+from . import short_kv_cross_attention
 from .utils_wan import (
+    BATCH,
     BlockSizes,
     CONTEXT,
     CROSS_ATTN_HEAD,
     CROSS_ATTN_KV_LENGTH,
     CROSS_ATTN_Q_LENGTH,
+    D_KV,
+    EMBED,
+    HEAD,
+    KV_LENGTH,
+    LENGTH,
     SELF_ATTN_HEAD,
     SELF_ATTN_KV_LENGTH,
     SELF_ATTN_Q_LENGTH,
@@ -55,16 +63,9 @@ try:
 except ImportError:
   from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as tokamax_splash_mask
 
-# Constants & type aliases
-Array = common_types.Array
-DType = common_types.DType
-AxisNames = common_types.AxisNames
-BATCH = common_types.BATCH
-LENGTH = common_types.LENGTH
-KV_LENGTH = common_types.KV_LENGTH
-HEAD = common_types.HEAD
-D_KV = common_types.D_KV
-EMBED = common_types.EMBED
+# Type aliases
+DType = jnp.dtype
+AxisNames = tuple[str, ...]
 
 
 # =============================================================================
@@ -73,17 +74,33 @@ EMBED = common_types.EMBED
 
 
 class FP32LayerNorm(nnx.Module):
-  """LayerNorm computed in float32 for numerical stability."""
+  """LayerNorm computed in float32 for numerical stability.
 
-  def __init__(self, rngs: nnx.Rngs, dim: int, eps: float, elementwise_affine: bool):
+  `use_fast_variance=False` computes the two-pass `E[(x - E[x])^2]` variance (as PyTorch does) instead of
+  `E[x^2] - E[x]^2`, which loses precision on residual streams with a large mean.
+  """
+
+  def __init__(
+      self,
+      rngs: nnx.Rngs,
+      dim: int,
+      eps: float,
+      elementwise_affine: bool,
+      use_fast_variance: bool = True,
+      sharding: Sharding | None = None,
+  ):
+    norm_meta = param_metadata(sharding, "layer_norm_param", ("norm",)) if elementwise_affine else {}
     self.layer_norm = nnx.LayerNorm(
         rngs=rngs,
         num_features=dim,
         epsilon=eps,
         use_bias=elementwise_affine,
         use_scale=elementwise_affine,
+        use_fast_variance=use_fast_variance,
         param_dtype=jnp.float32,
         dtype=jnp.float32,
+        scale_metadata=norm_meta,
+        bias_metadata=norm_meta,
     )
 
   def __call__(self, inputs: jax.Array) -> jax.Array:
@@ -207,8 +224,11 @@ def _check_attention_inputs(query: Array, key: Array, value: Array) -> None:
 
 
 # The attention kernels this model can run, keyed by the `attention` config string: "dot_product"
-# (`tokamax.dot_product_attention`, XLA) and "flash" (Tokamax's TPU Splash kernel).
-_ATTENTION_KERNELS = ("dot_product", "flash")
+# (`tokamax.dot_product_attention`, XLA), "flash" (Tokamax's TPU Splash kernel) and "wan_flash" (Pallas kernels for
+# training: `fixed_max_flash_attention`, fixed row max + fused single-pass backward, for self attention, and
+# `short_kv_cross_attention` for unmasked cross attention to <= `short_kv_cross_attention.MAX_T` text tokens; masks and
+# sequence-sharded q / kv fall back to "flash").
+_ATTENTION_KERNELS = ("dot_product", "flash", "wan_flash")
 
 
 def unflatten_heads(tensor: Array, heads: int) -> Array:
@@ -216,6 +236,20 @@ def unflatten_heads(tensor: Array, heads: int) -> Array:
   batch, seq, heads_and_dim_head = tensor.shape
   tensor = tensor.reshape(batch, seq, heads, heads_and_dim_head // heads)
   return jnp.transpose(tensor, (0, 2, 1, 3))
+
+
+@jax.custom_vjp
+def _bf16_cotangent_barrier(x):
+  """Identity whose backward materializes the (bf16) cotangent before its consumer.
+
+  Used on the q / k RMSNorm outputs: otherwise XLA hoists the norm backward's bf16 -> f32 convert above the
+  [B, H, S, D] -> [B, S, H*D] gradient transpose, so the transpose copy and the norm-backward reductions move f32
+  (2x the bytes). Wan 2.1 14B: -0.6 % step time with Ulysses, -2.0 % without context parallelism.
+  """
+  return x
+
+
+_bf16_cotangent_barrier.defvjp(lambda x: (x, None), lambda _, g: (jax.lax.optimization_barrier(g),))
 
 
 def _pad_axis(x: Array, axis: int, multiple: int) -> Array:
@@ -364,6 +398,78 @@ def _flash_attention(
   return out.reshape(*out.shape[:2], -1)
 
 
+def _divisible_by_shards(shape: tuple[int, ...], spec: P) -> bool:
+  """Whether each leading dim of `shape` divides by the mesh axes `spec` shards it over (as `jax.shard_map` needs)."""
+  mesh_shape = jax.sharding.get_abstract_mesh().shape
+  for dim, axes in zip(shape, spec):
+    axes = () if axes is None else (axes,) if isinstance(axes, str) else axes
+    if dim % math.prod(mesh_shape[axis] for axis in axes):
+      return False
+  return True
+
+
+def _wan_flash_attention(
+    query: Array,
+    key: Array,
+    value: Array,
+    heads: int,
+    q_spec: P,
+    residual_checkpoint_name: str | None,
+    seq_real: int | None,
+) -> Array:
+  """Self attention with `fixed_max_flash_attention` under `jax.shard_map` -> [B, S, H * D].
+
+  q / k / v: [B, S, H * D] or [B, H, S, D], k already scaled; the sequence must not be sharded (q_spec[2] is None),
+  each shard attends over its whole local samples / heads. Tokens >= `seq_real` (passed by WanModel when it pads the
+  video tokens once; None: no model-level padding) are always masked in the kernel; the kernel pads (and masks)
+  internally when the length is not block-friendly.
+  """
+  mesh = jax.sharding.get_abstract_mesh()
+  query, key, value = (x if x.ndim == 4 else unflatten_heads(x, heads) for x in (query, key, value))
+  seq_real = query.shape[2] if seq_real is None else seq_real
+  spec = P(q_spec[0], q_spec[1], None, None)
+
+  def local_attention(q, k, v):
+    return fixed_max_flash_attention.fixed_max_flash_attention(
+        q, k, v, seq_real=seq_real, scale=1.0, residual_checkpoint_name=residual_checkpoint_name
+    ).astype(q.dtype)
+
+  out = jax.shard_map(local_attention, mesh=mesh, in_specs=(spec,) * 3, out_specs=spec, check_vma=False)(
+      query, key, value
+  )
+  out = jnp.transpose(out, (0, 2, 1, 3))
+  return out.reshape(*out.shape[:2], -1)
+
+
+def _wan_cross_attention(
+    query: Array,
+    key: Array,
+    value: Array,
+    heads: int,
+    scale: float,
+    q_spec: P,
+    kv_spec: P,
+    residual_checkpoint_name: str | None,
+) -> Array:
+  """Cross attention to a short, unmasked key sequence with the `short_kv_cross_attention` kernel -> [B, S, H * D].
+
+  q / k / v stay in the projection layout [B, S, H * D] / [B, T, H * D] (no transposes, padding or segment ids); the
+  kernel holds each head group's whole k / v in VMEM. `scale` is applied inside the kernel (k is not pre-scaled).
+  """
+  mesh = jax.sharding.get_abstract_mesh()
+  q_spec3 = P(q_spec[0], q_spec[2], None)
+  kv_spec3 = P(kv_spec[0], kv_spec[2], None)
+
+  def local_attention(q, k, v):
+    return short_kv_cross_attention.short_kv_cross_attention(
+        q, k, v, scale=scale, heads=heads, residual_checkpoint_name=residual_checkpoint_name
+    ).astype(q.dtype)
+
+  return jax.shard_map(
+      local_attention, mesh=mesh, in_specs=(q_spec3, kv_spec3, kv_spec3), out_specs=q_spec3, check_vma=False
+  )(query, key, value)
+
+
 def _apply_attention(
     query: Array,
     key: Array,
@@ -383,33 +489,85 @@ def _apply_attention(
     mask_spec: P | None = None,
     out_spec: P | None = None,
     context_axis: str = CONTEXT,
+    key_prescaled: bool = False,
+    seq_real: int | None = None,
 ):
   """Runs `attention_kernel` ("flash" falls back to "dot_product" below `flash_min_seq_length`) -> [B, S, H * D].
 
   The kernels run on the mesh in scope (`jax.set_mesh`); `q_spec` / `kv_spec` / `mask_spec` / `out_spec` are the
   caller's resolved activation specs and `context_axis` its sequence-parallel mesh axis. `attention_mask` is a
-  [B, K] keep mask.
+  [B, K] keep mask. `key_prescaled`: the caller already multiplied k by `scale`. `seq_real`: number of real tokens when
+  WanModel padded the video tokens for `wan_flash` self attention (tokens >= seq_real are padding); None: no
+  model-level padding (always masked, by any kernel).
+
+  Routing (`use_memory_efficient_attention` always runs "dot_product"):
+    * "wan_flash": unmasked self attention over an unsharded sequence with head_dim 128 and length >=
+      `flash_min_seq_length` -> `fixed_max_flash_attention`; unmasked cross attention to <=
+      `short_kv_cross_attention.MAX_T` keys in the [B, S, H*D] layout (any length, head_dim a multiple of 128) ->
+      `short_kv_cross_attention`; both only when the sharded dims divide their mesh axes (`jax.shard_map`). Anything
+      else as "flash".
+    * "flash": Splash at lengths >= `flash_min_seq_length`, else "dot_product".
   """
 
   _check_attention_inputs(query, key, value)
   if attention_kernel not in _ATTENTION_KERNELS:
     raise ValueError(f"Unexpected attention kernel {attention_kernel=}.")
   seq_len_idx = 2 if query.ndim == 4 else 1
+  q_len, kv_len = query.shape[seq_len_idx], key.shape[seq_len_idx]
+  head_dim = query.shape[-1] if query.ndim == 4 else query.shape[-1] // heads
+  long_enough = min(q_len, kv_len) >= flash_min_seq_length
+  wan_kernel = attention_kernel == "wan_flash" and not use_memory_efficient_attention and attention_mask is None
+  use_wan_flash = (
+      wan_kernel
+      and long_enough
+      and q_len == kv_len  # self attention
+      and q_spec[2] is None
+      and kv_spec[2] is None  # unsharded sequence
+      and head_dim == fixed_max_flash_attention.HEAD_DIM
+      and _divisible_by_shards((query.shape[0], heads, q_len, head_dim), P(q_spec[0], q_spec[1]))
+  )
+  use_wan_cross = (
+      wan_kernel
+      and not use_wan_flash
+      and query.ndim == key.ndim == 3
+      and kv_len <= short_kv_cross_attention.MAX_T
+      and head_dim % short_kv_cross_attention.NUM_LANES == 0
+      and kv_spec[2] is None
+      and _divisible_by_shards(query.shape, P(q_spec[0], q_spec[2]))
+      and _divisible_by_shards(key.shape, P(kv_spec[0]))
+  )
   use_flash = (
-      attention_kernel == "flash"
+      attention_kernel in ("flash", "wan_flash")
       and not use_memory_efficient_attention
-      and min(query.shape[seq_len_idx], key.shape[seq_len_idx]) >= flash_min_seq_length
+      and long_enough
+      and not (use_wan_flash or use_wan_cross)
   )
   if attention_mask is not None:
     if attention_mask.ndim != 2:
       raise ValueError("attention_mask must have shape [batch, kv_length], got" f" {attention_mask.shape}.")
     attention_mask = attention_mask.astype(jnp.bool_)
+  elif seq_real is not None and not use_wan_flash:
+    # WanModel padded the video tokens for wan_flash but another kernel runs this call: mask the padded keys so the
+    # real tokens attend exactly as without padding (the padded rows are sliced off before the head).
+    attention_mask = jnp.broadcast_to(jnp.arange(kv_len) < seq_real, (query.shape[0], kv_len))
+  # The self-attention kernels (wan_flash, Splash) take pre-scaled keys; the others apply `scale` themselves. A
+  # `key_prescaled` k already carries `scale` (folded into the k norm), so no kernel may apply it again.
+  if key_prescaled:
+    scaled_key, scale = key, 1.0
+  else:
+    scaled_key = key * scale
 
-  if use_flash:
+  if use_wan_flash:
+    with jax.named_scope("kernel_wan_flash"):
+      out = _wan_flash_attention(query, scaled_key, value, heads, q_spec, residual_checkpoint_name, seq_real)
+  elif use_wan_cross:
+    with jax.named_scope("kernel_wan_cross"):
+      out = _wan_cross_attention(query, key, value, heads, scale, q_spec, kv_spec, residual_checkpoint_name)
+  elif use_flash:
     with jax.named_scope("kernel_flash"):
       out = _flash_attention(
           query,
-          key * scale,
+          scaled_key,
           value,
           heads,
           dtype,
@@ -433,6 +591,18 @@ def _activation_spec(sharding: Sharding | None, tensor_name: str, axes: AxisName
   if sharding is None:
     return P(*(None,) * len(axes))
   return sharding(tensor_name, axes, TensorType.ACTIVATION)
+
+
+def image_tokens_len(image_seq_len: int, alignment: int, flash_min_seq_length: int) -> int:
+  """Number of image tokens `WanImageEmbedding` emits for `image_seq_len` CLIP tokens (Wan 2.1 I2V).
+
+  For flash attention (`image_seq_len >= flash_min_seq_length`) the tokens are zero-padded up to a multiple of
+  `alignment` (257 -> 384 at 128 / 256 alignment) and masked; otherwise they are left as is. The image embedder pads
+  with it and the I2V cross-attention splits image from text tokens with it, so both always agree on the length.
+  """
+  if image_seq_len >= flash_min_seq_length:
+    return -(-image_seq_len // alignment) * alignment
+  return image_seq_len
 
 
 class AttentionOp(nnx.Module):
@@ -491,6 +661,8 @@ class AttentionOp(nnx.Module):
       key: Array,
       value: Array,
       attention_mask: Array = None,
+      key_prescaled: bool = False,
+      seq_real: int | None = None,
   ):
     return _apply_attention(
         query=query,
@@ -511,6 +683,8 @@ class AttentionOp(nnx.Module):
         mask_spec=self.mask_spec,
         out_spec=self.out_spec,
         context_axis=self.context_axis,
+        key_prescaled=key_prescaled,
+        seq_real=seq_real,
     )
 
 
@@ -583,6 +757,7 @@ class WanAttention(nnx.Module):
       )
     self.added_kv_proj_dim = added_kv_proj_dim  # New for I2V
     self.image_seq_len = image_seq_len  # New for I2V
+    self.flash_min_seq_length = flash_min_seq_length
     tpu_type = get_tpu_type()
     self.alignment = 256 if tpu_type in [TpuType.TPU_V6_LITE, TpuType.TPU_7X] else 128
 
@@ -678,6 +853,7 @@ class WanAttention(nnx.Module):
       self.norm_k = nnx.RMSNorm(
           num_features=self.inner_dim,
           rngs=rngs,
+          epsilon=eps,
           dtype=dtype,
           scale_init=nnx.initializers.ones,
           scale_metadata=param_metadata(sharding, "attn_k_norm_scale", ("norm",)),
@@ -720,29 +896,31 @@ class WanAttention(nnx.Module):
       )
 
   def _apply_rope(self, xq: jax.Array, xk: jax.Array, freqs_cis: jax.Array) -> Tuple[jax.Array, jax.Array]:
-    """Apply rotary embeddings to query and key."""
-    # 1. Extract cos and sin, keeping them in native bfloat16
-    cos = jnp.real(freqs_cis).astype(xq.dtype)
-    sin = jnp.imag(freqs_cis).astype(xq.dtype)
+    """Apply rotary embeddings to query and key in float32, matching diffusers precision."""
+    # 1. Extract cos and sin in float32 (do not downcast to bf16 before rotation)
+    cos = jnp.real(freqs_cis)
+    sin = jnp.imag(freqs_cis)
 
-    # 2. Reshape the last dimension into pairs
-    xq_reshaped = xq.reshape(*xq.shape[:-1], -1, 2)
-    xk_reshaped = xk.reshape(*xk.shape[:-1], -1, 2)
+    # 2. Upcast and reshape the last dimension into pairs
+    xq_f32 = xq.astype(jnp.float32)
+    xk_f32 = xk.astype(jnp.float32)
+    xq_reshaped = xq_f32.reshape(*xq.shape[:-1], -1, 2)
+    xk_reshaped = xk_f32.reshape(*xk.shape[:-1], -1, 2)
 
     # 3. Unbind the pairs
     xq_0, xq_1 = xq_reshaped[..., 0], xq_reshaped[..., 1]
     xk_0, xk_1 = xk_reshaped[..., 0], xk_reshaped[..., 1]
 
-    # 4. Pure real arithmetic (XLA will fuse these instantly into FMA instructions)
+    # 4. Pure real arithmetic in float32 (XLA fuses into FMA instructions)
     xq_out_0 = xq_0 * cos - xq_1 * sin
     xq_out_1 = xq_0 * sin + xq_1 * cos
 
     xk_out_0 = xk_0 * cos - xk_1 * sin
     xk_out_1 = xk_0 * sin + xk_1 * cos
 
-    # 5. Stack and reshape back to original
-    xq_out = jnp.stack([xq_out_0, xq_out_1], axis=-1).reshape(xq.shape)
-    xk_out = jnp.stack([xk_out_0, xk_out_1], axis=-1).reshape(xk.shape)
+    # 5. Stack, reshape back to original, and cast to input dtype
+    xq_out = jnp.stack([xq_out_0, xq_out_1], axis=-1).reshape(xq.shape).astype(xq.dtype)
+    xk_out = jnp.stack([xk_out_0, xk_out_1], axis=-1).reshape(xk.shape).astype(xk.dtype)
 
     return xq_out, xk_out
 
@@ -759,6 +937,7 @@ class WanAttention(nnx.Module):
       deterministic: bool = True,
       rngs: nnx.Rngs = None,
       cached_kv: Optional[Dict[str, Tuple[jax.Array, jax.Array]]] = None,
+      seq_real: Optional[int] = None,
   ) -> jax.Array:
     # TODO: re-enable (was a no-op under the legacy `with mesh:`; changes numerics, see code_cleanup.md).
     # hidden_states / encoder_hidden_states: constrain(..., "attn_input", (BATCH, LENGTH, HEAD)).
@@ -769,18 +948,15 @@ class WanAttention(nnx.Module):
 
     is_i2v_cross_attention = self.added_kv_proj_dim is not None and not is_self_attention
 
-    # For T2V self-attention and cross-attention, we skip passing the mask
-    # to avoid overhead, as it should be all 1s for unpadded sequences.
     if not is_i2v_cross_attention:
-      encoder_attention_mask = None
-
-    if not is_i2v_cross_attention:
+      # wan_flash self attention takes pre-scaled keys (scale folded into the k norm below).
+      key_prescaled = self.attention_op.attention_kernel == "wan_flash" and rotary_emb is not None and self.qk_norm
       with jax.named_scope("query_proj"):
         query_proj = self.query(hidden_states)
 
       if self.qk_norm:
         with self.conditional_named_scope("attn_q_norm"):
-          query_proj = self.norm_q(query_proj)
+          query_proj = _bf16_cotangent_barrier(self.norm_q(query_proj))
 
       if not is_self_attention and cached_kv is not None and "text" in cached_kv:
         key_proj, value_proj = cached_kv["text"]
@@ -793,6 +969,11 @@ class WanAttention(nnx.Module):
         if self.qk_norm:
           with self.conditional_named_scope("attn_k_norm"):
             key_proj = self.norm_k(key_proj)
+            if key_prescaled:
+              # Fold the softmax scale into the norm's output fusion (RoPE is linear, so the order does not matter)
+              # instead of a separate pass over the rotated [B, H, S, D] keys before the kernel.
+              key_proj = key_proj * jnp.asarray(self.attention_op.scale, key_proj.dtype)
+            key_proj = _bf16_cotangent_barrier(key_proj)
 
       if rotary_emb is not None:
         with self.conditional_named_scope("attn_rope"):
@@ -812,6 +993,8 @@ class WanAttention(nnx.Module):
             key_proj,
             value_proj,
             attention_mask=encoder_attention_mask,
+            key_prescaled=key_prescaled,
+            seq_real=seq_real,
         )
 
     else:
@@ -819,15 +1002,10 @@ class WanAttention(nnx.Module):
       with self.conditional_named_scope("proj_query"):
         query_proj_raw = self.query(hidden_states)
 
-      # Image embeddings are padded to multiples of 128 (v5p and below) or 256 (v6e and above) for TPU flash attention
-      # Calculate the padded length to correctly split image and text embeddings
+      # Image tokens come first, padded for TPU flash attention (see `image_tokens_len`); split them from the text.
       if self.added_kv_proj_dim is not None:
-        alignment = self.alignment
-        if self.image_seq_len is not None:
-          image_seq_len_actual = self.image_seq_len
-        else:
-          image_seq_len_actual = 257
-        padded_img_len = ((image_seq_len_actual + alignment - 1) // alignment) * alignment  # 257 -> 384
+        image_seq_len_actual = self.image_seq_len if self.image_seq_len is not None else 257
+        padded_img_len = image_tokens_len(image_seq_len_actual, self.alignment, self.flash_min_seq_length)
         encoder_hidden_states_img = encoder_hidden_states[:, :padded_img_len, :]
         encoder_hidden_states_text = encoder_hidden_states[:, padded_img_len:, :]
 
@@ -873,7 +1051,7 @@ class WanAttention(nnx.Module):
             key_proj_img = self.norm_added_k(key_proj_img)
           with self.conditional_named_scope("add_proj_v"):
             value_proj_img = self.add_v_proj(encoder_hidden_states_img)
-        query_proj_img = query_proj_raw
+        query_proj_img = query_proj_text
         # Check norm_added_k too
         # Checkpointing
         query_proj_text = checkpoint_name(query_proj_text, "query_proj")
@@ -934,16 +1112,9 @@ class WanAttention(nnx.Module):
 
       return {"text": (key_proj, value_proj)}
     else:
-      # Image embeddings are padded to multiples of 128 (v5p and below) or 256 (v6e and above) for TPU flash attention
-      alignment = self.alignment
-      if self.image_seq_len is not None:
-        image_seq_len_actual = self.image_seq_len
-      else:
-        image_seq_len_actual = 257
-      padded_img_len = ((image_seq_len_actual + alignment - 1) // alignment) * alignment
-
-      if encoder_attention_mask is None:
-        padded_img_len = image_seq_len_actual
+      # Image tokens come first, padded for TPU flash attention (see `image_tokens_len`).
+      image_seq_len_actual = self.image_seq_len if self.image_seq_len is not None else 257
+      padded_img_len = image_tokens_len(image_seq_len_actual, self.alignment, self.flash_min_seq_length)
 
       encoder_hidden_states_img = encoder_hidden_states[:, :padded_img_len, :]
       encoder_hidden_states_text = encoder_hidden_states[:, padded_img_len:, :]
@@ -1128,6 +1299,7 @@ class Timesteps(nnx.Module):
         embedding_dim=self.dim,
         flip_sin_to_cos=self.flip_sin_to_cos,
         freq_shift=self.freq_shift,
+        scale=self.scale,
     )
 
 
@@ -1167,7 +1339,7 @@ class WanImageEmbedding(nnx.Module):
       flash_min_seq_length: int = 4096,
       sharding: Sharding | None = None,
   ):
-    self.norm1 = FP32LayerNorm(rngs=rngs, dim=in_features, elementwise_affine=True, eps=1e-6)
+    self.norm1 = FP32LayerNorm(rngs=rngs, dim=in_features, elementwise_affine=True, eps=1e-5)
     self.ff = SimpleFeedForward(
         rngs=rngs,
         dim=in_features,
@@ -1179,7 +1351,7 @@ class WanImageEmbedding(nnx.Module):
         precision=precision,
         sharding=sharding,
     )
-    self.norm2 = FP32LayerNorm(rngs=rngs, dim=out_features, elementwise_affine=True, eps=1e-6)
+    self.norm2 = FP32LayerNorm(rngs=rngs, dim=out_features, elementwise_affine=True, eps=1e-5)
     if alignment is None:
       tpu_type = get_tpu_type()
       self.alignment = 256 if tpu_type in [TpuType.TPU_V6_LITE, TpuType.TPU_7X] else 128
@@ -1209,13 +1381,7 @@ class WanImageEmbedding(nnx.Module):
     # hidden_states shape: (B, current_seq_len, out_features)
     B, current_seq_len, D_out = hidden_states.shape
     use_flash_attn = current_seq_len >= self.flash_min_seq_length
-
-    if use_flash_attn:
-      # --- Dynamic Padding to nearest multiple of self.alignment ---
-      num_blocks = (current_seq_len + self.alignment - 1) // self.alignment
-      target_seq_len = num_blocks * self.alignment
-    else:
-      target_seq_len = current_seq_len
+    target_seq_len = image_tokens_len(current_seq_len, self.alignment, self.flash_min_seq_length)
 
     # Create attention mask: 1 for real tokens, 0 for padded tokens
     attention_mask = jnp.ones((B, current_seq_len), dtype=jnp.int32)
@@ -1297,13 +1463,30 @@ class PixArtAlphaTextProjection(nnx.Module):
 # =============================================================================
 
 
-def get_frequencies(max_seq_len: int, theta: int, attention_head_dim: int):
-  """Return per-axis (t, h, w) complex rotary frequencies."""
+@functools.lru_cache(maxsize=16)
+def _get_1d_rotary_pos_embed_float64(dim: int, max_seq_len: int, theta: float) -> np.ndarray:
+  """Host `get_1d_rotary_pos_embed`: float64 angles, cos / sin rounded once to complex64 (<= 0.5 float32 ulp)."""
+  inv_freq = 1.0 / np.power(theta, np.arange(0, dim, 2, dtype=np.float64)[: (dim // 2)] / float(dim))
+  angles = np.outer(np.arange(max_seq_len, dtype=np.float64), inv_freq)
+  freqs = (np.cos(angles) + 1j * np.sin(angles)).astype(np.complex64)
+  freqs.setflags(write=False)
+  return freqs
+
+
+def get_frequencies(max_seq_len: int, theta: int, attention_head_dim: int, host_float64: bool = False):
+  """Return per-axis (t, h, w) complex rotary frequencies.
+
+  `host_float64=True` builds the tables in float64 on the host (cos / sin within 0.5 float32 ulp at every position)
+  instead of from float32 angles, whose rounding error grows with the position.
+  """
   h_dim = w_dim = 2 * (attention_head_dim // 6)
   t_dim = attention_head_dim - h_dim - w_dim
   freqs = []
   for dim in [t_dim, h_dim, w_dim]:
-    freq = get_1d_rotary_pos_embed(dim, max_seq_len, theta, freqs_dtype=jnp.float32)
+    if host_float64:
+      freq = _get_1d_rotary_pos_embed_float64(dim, max_seq_len, theta)
+    else:
+      freq = get_1d_rotary_pos_embed(dim, max_seq_len, theta, freqs_dtype=jnp.float32)
     freqs.append(freq)
   freqs = jnp.concatenate(freqs, axis=1)
   t_size = attention_head_dim // 2 - 2 * (attention_head_dim // 6)
@@ -1327,20 +1510,27 @@ class WanRotaryPosEmbed(nnx.Module):
       patch_size: Tuple[int, int, int],
       max_seq_len: int,
       theta: float = 10000.0,
+      host_float64: bool = False,
   ):
     self.attention_head_dim = attention_head_dim
     self.patch_size = patch_size
     self.max_seq_len = max_seq_len
     self.theta = theta
+    self.host_float64 = host_float64
 
-  def __call__(self, hidden_states: jax.Array) -> jax.Array:
+  def __call__(self, hidden_states: jax.Array, start_frame: Union[int, jax.Array] = 0) -> jax.Array:
+    """Frequencies of the (f, h, w) latent grid; `start_frame` offsets the frame positions (causal chunks)."""
     _, num_frames, height, width, _ = hidden_states.shape
     p_t, p_h, p_w = self.patch_size
     ppf, pph, ppw = num_frames // p_t, height // p_h, width // p_w
 
-    freqs_split = get_frequencies(self.max_seq_len, self.theta, self.attention_head_dim)
+    freqs_split = get_frequencies(self.max_seq_len, self.theta, self.attention_head_dim, host_float64=self.host_float64)
 
-    freqs_f = jnp.expand_dims(jnp.expand_dims(freqs_split[0][:ppf], axis=1), axis=1)
+    if isinstance(start_frame, int) and start_frame == 0:
+      freqs_f = freqs_split[0][:ppf]
+    else:
+      freqs_f = jax.lax.dynamic_slice_in_dim(freqs_split[0], jnp.asarray(start_frame, jnp.int32), ppf, axis=0)
+    freqs_f = jnp.expand_dims(jnp.expand_dims(freqs_f, axis=1), axis=1)
     freqs_f = jnp.broadcast_to(freqs_f, (ppf, pph, ppw, freqs_split[0].shape[-1]))
 
     freqs_h = jnp.expand_dims(jnp.expand_dims(freqs_split[1][:pph], axis=0), axis=2)
@@ -1371,6 +1561,10 @@ class WanTimeTextImageEmbedding(nnx.Module):
       precision: jax.lax.Precision = None,
       flash_min_seq_length: int = 4096,
       sharding: Sharding | None = None,
+      # Compute / weight dtype and precision of the text projection (default float32, independent of `dtype`).
+      text_embedder_dtype: Optional[jnp.dtype] = None,
+      text_embedder_weights_dtype: Optional[jnp.dtype] = None,
+      text_embedder_precision: Optional[jax.lax.Precision] = None,
   ):
     self.timesteps_proj = Timesteps(dim=time_freq_dim, flip_sin_to_cos=True, freq_shift=0)
     self.time_embedder = TimestepEmbedding(
@@ -1400,6 +1594,9 @@ class WanTimeTextImageEmbedding(nnx.Module):
         in_features=text_embed_dim,
         hidden_size=dim,
         act_fn="gelu_tanh",
+        dtype=jnp.float32 if text_embedder_dtype is None else text_embedder_dtype,
+        weights_dtype=jnp.float32 if text_embedder_weights_dtype is None else text_embedder_weights_dtype,
+        precision=text_embedder_precision,
         sharding=sharding,
     )
 
@@ -1423,8 +1620,11 @@ class WanTimeTextImageEmbedding(nnx.Module):
       encoder_hidden_states: jax.Array,
       encoder_hidden_states_image: Optional[jax.Array] = None,
       skip_embeddings: bool = False,
+      timestep_seq_len: Optional[int] = None,
   ):
     timestep = self.timesteps_proj(timestep)
+    if timestep_seq_len is not None:
+      timestep = timestep.reshape(-1, timestep_seq_len, timestep.shape[-1])
     temb = self.time_embedder(timestep)
     with jax.named_scope("time_proj"):
       timestep_proj = self.time_proj(self.act_fn(temb))
@@ -1538,12 +1738,14 @@ class WanFeedForward(nnx.Module):
       precision: jax.lax.Precision = None,
       enable_jax_named_scopes: bool = False,
       sharding: Sharding | None = None,
+      seq_chunks: int = 1,
   ):
     if inner_dim is None:
       inner_dim = int(dim * mult)
     dim_out = dim_out if dim_out is not None else dim
 
     self.enable_jax_named_scopes = enable_jax_named_scopes
+    self.seq_chunks = seq_chunks
     self.act_fn = nnx.data(None)
     if activation_fn == "gelu-approximate":
       self.act_fn = ApproximateGELU(
@@ -1570,6 +1772,7 @@ class WanFeedForward(nnx.Module):
         precision=precision,
         kernel_init=nnx.initializers.xavier_uniform(),
         kernel_metadata=param_metadata(sharding, "ffn_proj_out_kernel", ("mlp", "embed")),
+        bias_metadata=param_metadata(sharding, "ffn_proj_out_bias", ("embed",)),
     )
 
   def conditional_named_scope(self, name: str):
@@ -1582,6 +1785,18 @@ class WanFeedForward(nnx.Module):
       deterministic: bool = True,
       rngs: nnx.Rngs = None,
   ) -> jax.Array:
+    chunks = self.seq_chunks
+    if chunks > 1 and hidden_states.ndim == 3 and hidden_states.shape[1] % chunks == 0 and self.drop_out.rate == 0:
+      # Sequence chunks bound the live (tokens, ffn_dim) intermediate, so XLA's memory-pressure rematerialization
+      # does not recompute the up-projection a second time (Wan 2.1 14B without context parallelism: -0.7 %). Only for
+      # an unsharded sequence without dropout whose length the chunks divide; otherwise the feed-forward runs whole.
+      step = hidden_states.shape[1] // chunks
+      return jnp.concatenate(
+          [self._ffn(hidden_states[:, i * step : (i + 1) * step], deterministic, rngs) for i in range(chunks)], axis=1
+      )
+    return self._ffn(hidden_states, deterministic, rngs)
+
+  def _ffn(self, hidden_states, deterministic, rngs):
     hidden_states = self.act_fn(hidden_states)  # Output is (4, 75600, 13824)
     hidden_states = checkpoint_name(hidden_states, "ffn_activation")
     if self.drop_out.rate > 0:
@@ -1689,6 +1904,8 @@ class WanTransformerBlock(nnx.Module):
         dropout=dropout,
         enable_jax_named_scopes=enable_jax_named_scopes,
         sharding=sharding,
+        # Not every model sets it (WanS2VModel's blocks run the feed-forward whole).
+        seq_chunks=attention_config.get("ffn_seq_chunks", 1),
     )
     self.norm3 = FP32LayerNorm(rngs=rngs, dim=dim, eps=eps, elementwise_affine=False)
 
@@ -1711,6 +1928,7 @@ class WanTransformerBlock(nnx.Module):
       rngs: nnx.Rngs = None,
       encoder_attention_mask: Optional[jax.Array] = None,
       cached_kv: Optional[Dict[str, Tuple[jax.Array, jax.Array]]] = None,
+      seq_real: Optional[int] = None,
   ):
     with self.conditional_named_scope("transformer_block"):
       # Support both global [B, 6, dim] and per-token [B, seq_len, 6, dim] temb.
@@ -1757,6 +1975,7 @@ class WanTransformerBlock(nnx.Module):
               rotary_emb=rotary_emb,
               deterministic=deterministic,
               rngs=rngs,
+              seq_real=seq_real,
           )
         with self.conditional_named_scope("self_attn_residual"):
           hidden_states = (hidden_states.astype(jnp.float32) + attn_output * gate_msa).astype(hidden_states.dtype)
@@ -1837,9 +2056,16 @@ class WanModel(nnx.Module):
       weights_dtype: jnp.dtype = jnp.float32,
       precision: jax.lax.Precision = None,
       attention: str = "dot_product",
+      remat_policy: Optional[Callable] = None,
       mask_padding_tokens: bool = True,
       scan_layers: bool = True,
       enable_jax_named_scopes: bool = False,
+      use_base2_exp: bool = False,
+      use_experimental_scheduler: bool = False,
+      ulysses_shards: int = -1,
+      ulysses_attention_chunks: int = 1,
+      ffn_seq_chunks: int = 1,
+      pad_tokens_for_wan_flash: bool = True,
       attention_config: Optional[dict] = None,
   ):
     inner_dim = num_attention_heads * attention_head_dim
@@ -1851,10 +2077,11 @@ class WanModel(nnx.Module):
     self.enable_jax_named_scopes = enable_jax_named_scopes
     self.sharding = sharding
     attention_config = {
-        "use_base2_exp": False,
-        "use_experimental_scheduler": False,
-        "ulysses_shards": -1,
-        "ulysses_attention_chunks": 1,
+        "use_base2_exp": use_base2_exp,
+        "use_experimental_scheduler": use_experimental_scheduler,
+        "ulysses_shards": ulysses_shards,
+        "ulysses_attention_chunks": ulysses_attention_chunks,
+        "ffn_seq_chunks": ffn_seq_chunks,
         **(attention_config or {}),
     }
 
@@ -1919,6 +2146,17 @@ class WanModel(nnx.Module):
           attention_config=attention_config,
       )
 
+    # A `jax.checkpoint` policy from the driver (e.g. `m3.infra.remat.remat_policy(config.remat_policy, ...)` in
+    # `m3/train/loop_diffusers.py`), or None for no remat. Applied path-transparently to the per-layer forward in
+    # `__call__`.
+    self.remat_policy = remat_policy
+    # wan_flash pads the video tokens once (see `__call__`) and passes the real length to the blocks as `seq_real`, so
+    # the kernel masks the padding (and any fallback kernel masks it via a keep mask). With
+    # `pad_tokens_for_wan_flash=False` the kernel pads in its own Pallas loads instead (no extra tokens in the other
+    # layers, but per-call handling of the ragged last block). Only for the kernel's head_dim, where it can run.
+    self.pad_tokens_for_wan_flash = (
+        attention == "wan_flash" and pad_tokens_for_wan_flash and attention_head_dim == fixed_max_flash_attention.HEAD_DIM
+    )
     if scan_layers:
       self.blocks = init_block(rngs)
     else:
@@ -1990,6 +2228,12 @@ class WanModel(nnx.Module):
   def conditional_named_scope(self, name: str):
     """Return a JAX named scope if enabled, otherwise a null context."""
     return jax.named_scope(name) if self.enable_jax_named_scopes else contextlib.nullcontext()
+
+  def _maybe_remat(self, layer_forward):
+    """Wraps the per-layer forward with `nnx.remat` under the driver-chosen policy (no-op without one)."""
+    if self.remat_policy is None:
+      return layer_forward
+    return nnx.remat(layer_forward, prevent_cse=not self.scan_layers, policy=self.remat_policy)
 
   def compute_kv_cache(
       self,
@@ -2085,39 +2329,41 @@ class WanModel(nnx.Module):
     # Wan 2.2 TI2V only (unused by Wan 2.1): a per-token timestep [B, seq_len] gives the first-frame tokens t=0.
     # Kept for the Wan 2.2 port.
     per_token_t = timestep.ndim == 2
+    # wan_flash: pad the video tokens once to the kernel's block-friendly length (masked as padding inside the kernel,
+    # sliced off before the head) instead of a pad / slice around every attention call. Not with MagCache
+    # (`skip_blocks`): its cached residuals are unpadded.
+    num_video_tokens = hidden_states.shape[1]
+    token_pad = 0
+    if self.pad_tokens_for_wan_flash and kv_cache is None and not per_token_t and not skip_blocks:
+      tunables = fixed_max_flash_attention.default_tunables()
+      token_pad = fixed_max_flash_attention.padded_len(num_video_tokens, tunables) - num_video_tokens
+    if token_pad:
+      hidden_states = jnp.pad(hidden_states, ((0, 0), (0, token_pad), (0, 0)))
+      rotary_emb = jnp.pad(rotary_emb, ((0, 0), (0, 0), (0, token_pad), (0, 0)))
     with self.conditional_named_scope("condition_embedder"):
       if per_token_t:
-        # Per-token timestep: process time and text embeddings separately.
-        # This matches the official WAN 2.2 TI2V pipeline where first-frame
-        # tokens receive timestep=0 (clean) and other tokens receive timestep=t.
         bt, sl = timestep.shape
-        t_flat = timestep.reshape(-1)  # [B*seq_len]
-        t_sinusoidal = self.condition_embedder.timesteps_proj(t_flat)  # [B*sl, freq_dim]
-        t_sinusoidal = t_sinusoidal.reshape(bt, sl, -1)  # [B, sl, freq_dim]
-        temb = self.condition_embedder.time_embedder(t_sinusoidal)  # [B, sl, dim]
-        with jax.named_scope("time_proj"):
-          timestep_proj = self.condition_embedder.time_proj(self.condition_embedder.act_fn(temb))  # [B, sl, dim*6]
-        timestep_proj = timestep_proj.reshape(bt, sl, 6, -1)  # [B, sl, 6, dim]
-        # Text processing
-        if kv_cache is None:
-          encoder_hidden_states_out = self.condition_embedder.text_embedder(encoder_hidden_states)
-        else:
-          encoder_hidden_states_out = encoder_hidden_states
-        encoder_hidden_states_image_out = None
-        encoder_attention_mask_out = None
+        ts_input = timestep.reshape(-1)
+        ts_seq_len = sl
       else:
-        (
-            temb,
-            timestep_proj,
-            encoder_hidden_states_out,
-            encoder_hidden_states_image_out,
-            encoder_attention_mask_out,
-        ) = self.condition_embedder(
-            timestep,
-            encoder_hidden_states,
-            encoder_hidden_states_image,
-            skip_embeddings=(kv_cache is not None),
-        )
+        ts_input = timestep
+        ts_seq_len = None
+      (
+          temb,
+          timestep_proj,
+          encoder_hidden_states_out,
+          encoder_hidden_states_image_out,
+          encoder_attention_mask_out,
+      ) = self.condition_embedder(
+          ts_input,
+          encoder_hidden_states,
+          encoder_hidden_states_image,
+          skip_embeddings=(kv_cache is not None),
+          timestep_seq_len=ts_seq_len,
+      )
+      if per_token_t:
+        timestep_proj = timestep_proj.reshape(bt, sl, 6, -1)  # [B, sl, 6, dim]
+      else:
         timestep_proj = timestep_proj.reshape(timestep_proj.shape[0], 6, -1)
 
     if encoder_attention_mask is None:
@@ -2137,6 +2383,10 @@ class WanModel(nnx.Module):
       encoder_hidden_states = encoder_hidden_states.astype(hidden_states.dtype)
     else:
       encoder_hidden_states = encoder_hidden_states_out.astype(hidden_states.dtype)
+
+    # Real video tokens when they were padded once for wan_flash (the kernel masks tokens >= seq_real); a static int
+    # captured by the per-layer closures below, in both the scanned and the unrolled path.
+    seq_real = num_video_tokens if token_pad else None
 
     def _run_all_blocks(h):
       if self.scan_layers:
@@ -2158,10 +2408,12 @@ class WanModel(nnx.Module):
               rngs_carry,
               encoder_attention_mask,
               cached_kv=layer_kv_cache,
+              seq_real=seq_real,
           )
           new_carry = (hidden_states, rngs_carry)
           return new_carry, None
 
+        rematted_block_forward = self._maybe_remat(scan_fn)
         initial_carry = (h, rngs)
 
         if kv_cache is not None:
@@ -2170,7 +2422,7 @@ class WanModel(nnx.Module):
           scan_input = self.blocks
 
         final_carry, _ = nnx.scan(
-            scan_fn,
+            rematted_block_forward,
             length=self.num_layers,
             in_axes=(nnx.Carry, 0),
             out_axes=(nnx.Carry, 0),
@@ -2178,27 +2430,30 @@ class WanModel(nnx.Module):
 
         h_out, _ = final_carry
       else:
+
+        # `block` and `rngs` are explicit args (not closure captures) so `nnx.remat` lifts them into its trace:
+        # dropout advances the `rngs` counters, which a captured `rngs` cannot do inside the checkpointed function.
+        def layer_forward(layer, hidden_states, l_kv, layer_rngs):
+          return layer(
+              hidden_states,
+              encoder_hidden_states,
+              timestep_proj,
+              rotary_emb,
+              deterministic,
+              layer_rngs,
+              encoder_attention_mask=encoder_attention_mask,
+              cached_kv=l_kv,
+              seq_real=seq_real,
+          )
+
+        rematted_layer_forward = self._maybe_remat(layer_forward)
         h_out = h
         for i, block in enumerate(self.blocks):
           layer_kv_cache = None
           if kv_cache is not None:
             # Lambda is applied immediately within this iteration.
             layer_kv_cache = jax.tree.map(lambda x: x[i], kv_cache)  # pylint: disable=cell-var-from-loop
-
-          def layer_forward(hidden_states, l_kv):
-            # Called within this iteration, so `block` is bound correctly.
-            return block(  # pylint: disable=cell-var-from-loop
-                hidden_states,
-                encoder_hidden_states,
-                timestep_proj,
-                rotary_emb,
-                deterministic,
-                rngs,
-                encoder_attention_mask=encoder_attention_mask,
-                cached_kv=l_kv,
-            )
-
-          h_out = layer_forward(h_out, layer_kv_cache)
+          h_out = rematted_layer_forward(block, h_out, layer_kv_cache, rngs)
       return h_out
 
     hidden_states_before_blocks = hidden_states
@@ -2211,6 +2466,9 @@ class WanModel(nnx.Module):
       hidden_states = _run_all_blocks(hidden_states)
 
     residual_x = hidden_states - hidden_states_before_blocks
+    if token_pad:
+      hidden_states = hidden_states[:, :num_video_tokens]
+      residual_x = residual_x[:, :num_video_tokens]
 
     if per_token_t:
       # temb: [B, seq_len, dim] — per-token modulation for final head (Wan 2.2 TI2V only)

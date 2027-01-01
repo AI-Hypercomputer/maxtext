@@ -14,6 +14,7 @@
 
 """Multimodal data preprocessor router."""
 
+from maxtext.common.common_types import AudioDecoderBlockType
 from maxtext.multimodal import utils as mm_utils
 
 # model_name -> (vision_encoder_block, decoder_block) mapping
@@ -23,6 +24,7 @@ _MODEL_TO_BLOCKS = {
     "gemma3-12b": ("gemma3", "gemma3"),
     "gemma3-27b": ("gemma3", "gemma3"),
     # Gemma 4
+    "gemma4-12b": (None, "gemma4"),
     "gemma4-26b": ("gemma4", "gemma4"),
     "gemma4-31b": ("gemma4", "gemma4"),
     "gemma4-e2b": ("gemma4", "gemma4_small"),
@@ -48,6 +50,9 @@ _MODEL_TO_BLOCKS = {
     "weaver-max": ("qwen3_vl", "qwen3"),
     # Ming (audio-only, no vision tower)
     "ming-3.0-audio-tiny": (None, "ming"),
+    # DeepSeek V4.1
+    "deepseek4.1-flash": ("deepseek41", "deepseek41"),
+    "deepseek4.1-flash-mini": ("deepseek41", "deepseek41"),
 }
 
 
@@ -115,6 +120,11 @@ def preprocess_mm_data(config):
     from maxtext.multimodal.processor_qwen3_omni import preprocess_mm_data_qwen3_omni  # pylint: disable=import-outside-toplevel
 
     processor_outputs = preprocess_mm_data_qwen3_omni(config)
+  elif vision_block in ["deepseek41"]:
+    from maxtext.multimodal.processor_deepseek41 import preprocess_mm_data_deepseek41  # pylint: disable=import-outside-toplevel
+
+    images = [mm_utils.load_image_from_path(p) for p in config.image_path.split(",") if p]
+    processor_outputs = preprocess_mm_data_deepseek41(images, config)
   elif _get_decoder_block(config) in ["ming"]:
     from maxtext.multimodal.processor_ming import preprocess_mm_data_ming  # pylint: disable=import-outside-toplevel
 
@@ -146,8 +156,28 @@ def preprocess_image_for_training(image, config):
     from maxtext.multimodal.processor_qwen3_omni import preprocess_mm_data_qwen3_omni_for_training  # pylint: disable=import-outside-toplevel
 
     return preprocess_mm_data_qwen3_omni_for_training(image, config)
+  elif vision_block in ["deepseek41"]:
+    from maxtext.multimodal.processor_deepseek41 import preprocess_mm_data_deepseek41  # pylint: disable=import-outside-toplevel
+
+    return preprocess_mm_data_deepseek41(image, config)
   else:
     raise ValueError(f"Model {config.model_name} (vision block {vision_block}) not supported for image preprocessing.")
+
+
+def preprocess_audio_for_training(audio, config, max_mel_frames=None):
+  """Preprocesses one dataset audio value (HF `Audio` dict, bytes or path) into static-shape features.
+
+  Clips are padded / truncated to `max_mel_frames` (default `config.audio_max_mel_frames`).
+  """
+  decoder_block = _get_decoder_block(config)
+  if decoder_block in ["ming"]:
+    from maxtext.multimodal.processor_ming import preprocess_audio_for_training_ming  # pylint: disable=import-outside-toplevel
+
+    frames = config.audio_max_mel_frames if max_mel_frames is None else max_mel_frames
+    return preprocess_audio_for_training_ming(audio, frames)
+  raise ValueError(
+      f"Model {config.model_name} (decoder block {decoder_block}) not supported for audio SFT preprocessing."
+  )
 
 
 def get_image_offsets(config, processor_output: mm_utils.PreprocessorOutput | None):
@@ -175,6 +205,10 @@ def get_image_offsets(config, processor_output: mm_utils.PreprocessorOutput | No
     from maxtext.multimodal.processor_qwen3_omni import get_mm_offsets_qwen3_omni  # pylint: disable=import-outside-toplevel
 
     return get_mm_offsets_qwen3_omni(config, processor_output)
+  elif vision_block in ["deepseek41"]:
+    from maxtext.multimodal.processor_deepseek41 import get_image_offsets_deepseek41  # pylint: disable=import-outside-toplevel
+
+    return get_image_offsets_deepseek41(config, processor_output)
   elif decoder_block in ["ming"]:
     from maxtext.multimodal.processor_ming import get_audio_offsets_ming  # pylint: disable=import-outside-toplevel
 
@@ -221,12 +255,28 @@ def reformat_prompt(
         video_placeholder=video_placeholder,
         num_videos=num_videos,
     )
+  elif decoder_block in ["deepseek41"]:
+    from maxtext.multimodal.processor_deepseek41 import reformat_prompt_deepseek41  # pylint: disable=import-outside-toplevel
+
+    return reformat_prompt_deepseek41(prompt, image_placeholder, num_images)
   elif decoder_block in ["ming"]:
     from maxtext.multimodal.processor_ming import reformat_prompt_ming  # pylint: disable=import-outside-toplevel
 
     return reformat_prompt_ming(prompt, audio_placeholder=audio_placeholder, num_audios=num_audios)
   else:
     return prompt
+
+
+def reformatted_prompt_needs_bos(model_name):
+  """Whether the BOS token id has to be prepended to the tokens of a `reformat_prompt` output.
+
+  The chat formats written by `reformat_prompt` either spell out their BOS token (Gemma 4's `<bos>`, Llama 4's
+  `<|begin_of_text|>`) or have none (Qwen3). Gemma 3's format starts with `<bos>` as well, but it is left to the token
+  ids because the Gemma 3 SentencePiece tokenizer does not parse `<bos>` written in text. Callers that skip the
+  tokenizer's own BOS (decoding with a chat-template tokenizer, multimodal SFT) must add it back: without BOS, Gemma 3
+  output is unreliable, e.g. an immediate `<end_of_turn>` (an empty answer).
+  """
+  return _get_vision_block(model_name) is not None and _get_decoder_block(model_name) == "gemma3"
 
 
 def reformat_response(response, model_name):
@@ -248,6 +298,10 @@ def reformat_response(response, model_name):
   elif decoder_block in ["qwen3", "qwen3_moe", "qwen3_5"]:
     formatted_response = f"{response}<|im_end|>"
     return formatted_response
+  elif decoder_block in ["deepseek41"]:
+    from maxtext.multimodal.processor_deepseek41 import reformat_response_deepseek41  # pylint: disable=import-outside-toplevel
+
+    return reformat_response_deepseek41(response)
   elif decoder_block in ["ming"]:
     formatted_response = f"{response}<|role_end|>"
     return formatted_response
@@ -286,6 +340,10 @@ def prepare_text_for_image_fusion(tokens, config, processor_output=None):
     from maxtext.multimodal.processor_qwen3_omni import add_extra_tokens_for_qwen3_omni  # pylint: disable=import-outside-toplevel
 
     return add_extra_tokens_for_qwen3_omni(tokens, config, processor_output)
+  elif vision_block in ["deepseek41"]:
+    from maxtext.multimodal.processor_deepseek41 import add_extra_tokens_for_images_deepseek41  # pylint: disable=import-outside-toplevel
+
+    return add_extra_tokens_for_images_deepseek41(tokens, config, processor_output)
   elif decoder_block in ["ming"]:
     from maxtext.multimodal.processor_ming import add_extra_tokens_for_ming  # pylint: disable=import-outside-toplevel
 
@@ -294,10 +352,14 @@ def prepare_text_for_image_fusion(tokens, config, processor_output=None):
     raise ValueError(f"Model {config.model_name} (vision block {vision_block}) does not support multimodal inference.")
 
 
-def get_dummy_image_shape_for_init(model_name, batch_size=1, num_image_per_sequence=1):
+def get_dummy_image_shape_for_init(model_name, batch_size=1, num_image_per_sequence=1, config=None):
   """Return the shape of the dummy image for specific model's initialization."""
   image_shape = ()
   vision_block = _get_vision_block(model_name)
+  if vision_block is None and config is not None:
+    cand_block = _get_vision_block(config)
+    if cand_block in {b for b, _ in _MODEL_TO_BLOCKS.values() if b is not None}:
+      vision_block = cand_block
   if vision_block in ["gemma3"]:
     from maxtext.multimodal.processor_gemma3 import get_dummy_image_shape_for_init_gemma3  # pylint: disable=import-outside-toplevel
 
@@ -314,28 +376,35 @@ def get_dummy_image_shape_for_init(model_name, batch_size=1, num_image_per_seque
     from maxtext.multimodal.processor_qwen3_omni import get_dummy_image_shape_for_init_qwen3_omni  # pylint: disable=import-outside-toplevel
 
     image_shape = get_dummy_image_shape_for_init_qwen3_omni(batch_size)
+  elif vision_block in ["deepseek41"]:
+    from maxtext.multimodal.processor_deepseek41 import get_dummy_image_shape_for_init_deepseek41  # pylint: disable=import-outside-toplevel
+
+    image_shape = get_dummy_image_shape_for_init_deepseek41(
+        batch_size=batch_size, num_image_per_sequence=num_image_per_sequence, config=config
+    )
   return image_shape
 
 
-def get_dummy_audio_shape_for_init(config):
+def get_dummy_audio_shape_for_init(config, batch_size: int | None = None):
   """Return the shape of the dummy audio for specific model's initialization.
 
   Args:
     config: Model configuration containing audio parameters
+    batch_size: Optional leading batch dimension; defaults to `config.micro_batch_size_to_train_on`.
 
   Returns:
-    Tuple representing audio shape: (batch, num_mel_bins, audio_length)
+    Tuple representing audio shape: (batch, num_mel_bins, audio_length) or (batch, T_mel, num_mel_bins)
     Returns empty tuple if audio is not configured for the model
   """
   audio_shape = ()
   if config.model_name.startswith("qwen3-omni"):
     from maxtext.multimodal.processor_qwen3_omni import get_dummy_audio_shape_for_init_qwen3_omni  # pylint: disable=import-outside-toplevel
 
-    audio_shape = get_dummy_audio_shape_for_init_qwen3_omni(config)
+    audio_shape = get_dummy_audio_shape_for_init_qwen3_omni(config, batch_size=batch_size)
   elif config.model_name.startswith("ming"):
     from maxtext.multimodal.processor_ming import get_dummy_audio_shape_for_init_ming  # pylint: disable=import-outside-toplevel
 
-    audio_shape = get_dummy_audio_shape_for_init_ming(config)
+    audio_shape = get_dummy_audio_shape_for_init_ming(config, batch_size=batch_size)
 
   return audio_shape
 
@@ -377,6 +446,16 @@ def get_bidirectional_mask_vision(config, decoder_input_tokens, is_video: bool =
       bidirectional_mask_vision = decoder_input_tokens == tokens.video_pad
     else:
       bidirectional_mask_vision = decoder_input_tokens == tokens.image_pad
+  elif vision_block in ["deepseek41"]:
+    if is_video:
+      raise ValueError("DeepSeek-V4.1 does not support video inputs.")
+    token_id = config.ds41_image_token_id
+    if token_id <= 0 or token_id >= config.vocab_size:
+      raise ValueError(
+          "get_bidirectional_mask_vision for DeepSeek-V4.1 requires 0 < ds41_image_token_id < vocab_size "
+          f"({config.vocab_size}), got {token_id!r}."
+      )
+    bidirectional_mask_vision = decoder_input_tokens == token_id
   return bidirectional_mask_vision
 
 
@@ -408,3 +487,37 @@ def downsample_video_mask_to_tokens(video_mask, config):
 
     return downsample_qwen3_video_mask(video_mask, config)
   raise ValueError(f"Model {config.model_name} does not support padded video-mask reduction.")
+
+
+# --------------------------------------------------------------------------
+# Speech generation (text -> speech) frontends, routed by `config.audio_decoder_block`.
+# --------------------------------------------------------------------------
+
+
+def split_tts_text(config) -> list[str]:
+  """Splits `config.prompt` into the text fragments the audio decoder synthesizes one at a time."""
+  if config.audio_decoder_block == AudioDecoderBlockType.MING_TALKER:
+    from maxtext.multimodal.processor_ming import split_text  # pylint: disable=import-outside-toplevel
+
+    return split_text(config.prompt, config.ming_talker_max_fragment_length)
+  raise ValueError(f"audio_decoder_block={config.audio_decoder_block} does not support speech generation.")
+
+
+def get_tts_input_ids(config, tokenizer, text: str):
+  """Decoder prompt token ids `[L]` that make the audio decoder speak `text`."""
+  if config.audio_decoder_block == AudioDecoderBlockType.MING_TALKER:
+    from maxtext.multimodal import processor_ming  # pylint: disable=import-outside-toplevel
+
+    prompt = processor_ming.build_tts_prompt(config.ming_talker_language)
+    instruction = processor_ming.build_ip_instruction(config.ming_talker_ip_name)
+    return processor_ming.talker_input_ids(tokenizer, text, prompt, instruction)
+  raise ValueError(f"audio_decoder_block={config.audio_decoder_block} does not support speech generation.")
+
+
+def postprocess_tts_waveform(config, waveform, sample_rate: int):
+  """Model-specific cleanup of one fragment's waveform `[T]` (e.g. trailing-silence trimming)."""
+  if config.audio_decoder_block == AudioDecoderBlockType.MING_TALKER:
+    from maxtext.multimodal.processor_ming import trim_trailing_silence  # pylint: disable=import-outside-toplevel
+
+    return trim_trailing_silence(waveform, sample_rate)
+  return waveform

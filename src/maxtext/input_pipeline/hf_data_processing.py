@@ -24,12 +24,15 @@ import transformers
 
 import grain.python as grain
 
+from maxtext.configs.types import resolve_tokenizer_path
 from maxtext.input_pipeline import data_processing_utils
 from maxtext.input_pipeline import dpo_utils
 from maxtext.input_pipeline import input_pipeline_utils
 from maxtext.input_pipeline import instruction_data_processing
 from maxtext.input_pipeline import multihost_dataloading
+from maxtext.multimodal import processor as mm_processor
 from maxtext.utils import elastic_utils
+from maxtext.utils import max_logging
 
 
 def _get_pad_id(tokenizer):
@@ -42,55 +45,8 @@ def _get_pad_id(tokenizer):
   return pad_id
 
 
-def _get_training_objective_transform(
-    config: ml_collections.ConfigDict,
-    *,
-    shift: bool,
-    use_dpo: bool,
-    use_sft: bool,
-    packing: bool,
-    pad_id: int,
-    bos_token_id: int | None,
-) -> input_pipeline_utils.ShiftData | input_pipeline_utils.BlockDiffusionCorruption | None:
-  """Selects target preparation for causal or block-diffusion training.
-
-  Args:
-    config: Training configuration containing the objective-specific settings.
-    shift: Whether causal language-model targets should be shifted by one token.
-    use_dpo: Whether the pipeline is preparing direct-preference data.
-    use_sft: Whether the pipeline is preparing supervised fine-tuning data.
-    packing: Whether multiple examples are packed into each sequence.
-    pad_id: Token ID used to pad causal language-model examples.
-    bos_token_id: Beginning-of-sequence token ID, or None when unavailable.
-
-  Returns:
-    The objective-specific Grain transform, or None when target shifting is disabled.
-
-  Raises:
-    ValueError: If the objective is unsupported or block diffusion is combined with
-      DPO or packing.
-  """
-  objective = getattr(config, "training_objective", "causal_lm")
-  if objective == "block_diffusion":
-    completion_only = bool(use_sft and getattr(config, "sft_train_on_completion_only", False))
-    if use_dpo:
-      raise ValueError("Block-diffusion training is not compatible with DPO.")
-    if packing:
-      raise ValueError("Block-diffusion training requires packing=False.")
-    return input_pipeline_utils.BlockDiffusionCorruption(
-        block_size=config.causal_block_size,
-        mask_id=config.block_diffusion_mask_id,
-        min_noise=config.block_diffusion_min_noise,
-        logit_alignment=config.block_diffusion_logit_alignment,
-        canvas_policy=config.block_diffusion_canvas_policy,
-        axis=1,
-        completion_only=completion_only,
-    )
-  if objective != "causal_lm":
-    raise ValueError(f"Unsupported training objective: {objective}")
-  if shift and not use_dpo:
-    return input_pipeline_utils.ShiftData(ignored_ids=[pad_id, bos_token_id], axis=1)
-  return None
+# Kept as an alias for existing callers; shared with the Grain pipeline.
+_get_training_objective_transform = data_processing_utils.get_training_objective_transform
 
 
 def add_default_prompt_if_missing(dataset, text_columns, config):
@@ -104,24 +60,7 @@ def add_default_prompt_if_missing(dataset, text_columns, config):
   return dataset
 
 
-def format_sharegpt(example):
-  """Convert a ShareGPT conversation into query and response fields."""
-  query = ""
-  response = ""
-  conversations = example.get("conversations", [])
-  if not isinstance(conversations, list):
-    raise TypeError(f"Expected 'conversations' to be a list, got {type(conversations).__name__}.")
-  for turn in conversations:
-    if not isinstance(turn, dict):
-      continue
-    if turn.get("from") == "human":
-      query = turn.get("value", "")
-    elif turn.get("from") == "gpt":
-      response = turn.get("value", "")
-      break
-  example["query"] = query
-  example["response"] = [response]
-  return example
+format_sharegpt = input_pipeline_utils.format_sharegpt
 
 
 def vision_sft_preprocessing_pipeline(
@@ -133,6 +72,7 @@ def vision_sft_preprocessing_pipeline(
     text_columns,
     image_column,
     global_batch_size,
+    is_eval: bool = False,
 ):
   """pipeline for multimodal SFT with HF dataset"""
 
@@ -148,13 +88,18 @@ def vision_sft_preprocessing_pipeline(
   # Tunix GA requires per-micro-batch slicing at the data level,
   # whereas Native GA processes the full batch and splits it internally.
   if config.elastic_enabled:
-    local_batch_size = elastic_utils.get_local_batch_size(config)
+    batch_size = elastic_utils.get_local_batch_size(config, is_eval=is_eval)
   else:
-    local_batch_size = global_batch_size // jax.process_count()
-  if config.use_tunix_gradient_accumulation:
-    batch_size = local_batch_size // config.gradient_accumulation_steps
-  else:
-    batch_size = local_batch_size
+    if not is_eval and config.use_tunix_gradient_accumulation:
+      grad_accum = int(config.gradient_accumulation_steps)
+      if global_batch_size % grad_accum != 0:
+        raise ValueError(
+            f"global_batch_size ({global_batch_size}) must be divisible by "
+            f"gradient_accumulation_steps ({grad_accum}) when use_tunix_gradient_accumulation=True."
+        )
+      batch_size = (global_batch_size // grad_accum) // jax.process_count()
+    else:
+      batch_size = global_batch_size // jax.process_count()
 
   # for multi-epoch with shuffle, shuffle each epoch with different seeds then concat
   import datasets  # pylint: disable=import-outside-toplevel
@@ -205,12 +150,13 @@ def vision_sft_preprocessing_pipeline(
   )
 
   tokenizer = transformers.AutoTokenizer.from_pretrained(
-      config.tokenizer_path,
+      resolve_tokenizer_path(config.tokenizer_path),
       add_bos_token=False,
       add_eos_token=False,
       legacy=False,
       token=config.hf_access_token,
       extra_special_tokens={},
+      trust_remote_code=getattr(config, "tokenizer_trust_remote_code", False),
   )
   pad_id = _get_pad_id(tokenizer)
 
@@ -225,6 +171,12 @@ def vision_sft_preprocessing_pipeline(
           "column_names": text_columns,
       },
   )
+  # Formats that leave BOS to the token ids (Gemma 3) need it added back to the prompt.
+  if mm_processor.reformatted_prompt_needs_bos(config.model_name):
+    dataset = dataset.map(
+        input_pipeline_utils.prepend_bos,
+        fn_kwargs={"column_name": text_columns[0], "bos_id": tokenizer.bos_token_id},
+    )
   dataset = dataset.map(
       input_pipeline_utils.prepare_text_for_image_fusion,
       fn_kwargs={"column_name": text_columns[0], "config": config},
@@ -247,7 +199,7 @@ def vision_sft_preprocessing_pipeline(
           pad_id=pad_id,
       )
   )
-  # TODO(aireenmei, hengtaoguo): support packing
+  # TODO: support packing
   operations.append(
       input_pipeline_utils.PadOrTrimToMaxLength(
           config.max_target_length,
@@ -258,7 +210,7 @@ def vision_sft_preprocessing_pipeline(
   )
   operations.append(input_pipeline_utils.ExtractImagesAndMasks())
   operations.append(grain.Batch(batch_size=batch_size, drop_remainder=True))
-  operations.append(input_pipeline_utils.FoldImagesIntoBatch(model_name=config.model_name))
+  operations.append(input_pipeline_utils.FoldImagesIntoBatch(model_name=config.model_name, config=config))
   if config.use_mrope:
     operations.append(
         input_pipeline_utils.ComputeQwen3OmniPositions(
@@ -329,6 +281,7 @@ def preprocessing_pipeline(
     chat_template: Optional[str] = None,
     formatting_func_path: Optional[str] = None,
     formatting_func_kwargs: Optional[dict] = None,
+    is_eval: bool = False,
 ):
   """pipeline for preprocessing HF dataset"""
   import datasets  # pylint: disable=import-outside-toplevel
@@ -337,13 +290,21 @@ def preprocessing_pipeline(
   # Tunix GA requires per-micro-batch slicing at the data level,
   # whereas Native GA processes the full batch and splits it internally.
   if config.elastic_enabled:
-    local_batch_size = elastic_utils.get_local_batch_size(config)
+    batch_size = elastic_utils.get_local_batch_size(config, is_eval=is_eval)
   else:
-    local_batch_size = global_batch_size // jax.process_count()
-  if use_tunix_gradient_accumulation:
-    batch_size = local_batch_size // num_microbatches
-  else:
-    batch_size = local_batch_size
+    if not is_eval and use_tunix_gradient_accumulation:
+      if global_batch_size % num_microbatches != 0:
+        raise ValueError(
+            f"global_batch_size ({global_batch_size}) must be divisible by "
+            f"num_microbatches ({num_microbatches}) when use_tunix_gradient_accumulation=True."
+        )
+      loaded_global_batch_size = global_batch_size // num_microbatches
+      assert (
+          loaded_global_batch_size % global_mesh.size == 0
+      ), "Per-microbatch global batch size should be divisible by number of global devices."
+      batch_size = loaded_global_batch_size // jax.process_count()
+    else:
+      batch_size = global_batch_size // jax.process_count()
 
   # for multi-epoch with shuffle, shuffle each epoch with different seeds then concat
   if shuffle and num_epoch > 1:
@@ -355,12 +316,13 @@ def preprocessing_pipeline(
     dataset = dataset.repeat(num_epoch)
 
   tokenizer = transformers.AutoTokenizer.from_pretrained(
-      tokenizer_path,
+      resolve_tokenizer_path(tokenizer_path),
       add_bos_token=add_bos if not use_sft else False,
       add_eos_token=add_eos if not use_sft else False,
       legacy=False,
       token=hf_access_token,
       extra_special_tokens={},
+      trust_remote_code=getattr(config, "tokenizer_trust_remote_code", False),
   )
 
   dataset = dataset.select_columns(data_column_names)
@@ -403,10 +365,18 @@ def preprocessing_pipeline(
             "tokenizer_model": tokenizer,
             "data_column_name": data_column_names[0],
             "model_name": getattr(config, "model_name", None),
+            "label_mode": getattr(config, "sft_label_mode", "generation_blocks"),
         },
     )
 
   pad_id = _get_pad_id(tokenizer)
+  eos_id = getattr(tokenizer, "eos_token_id", None)
+  if use_sft and pad_id is not None and pad_id == eos_id:
+    max_logging.warning(
+        f"SFT pad_id ({pad_id}) equals eos_token_id; prompt masking and ShiftData will drop completion EOS "
+        "targets from loss (for example GPT-2 style tokenizers without a distinct pad token). "
+        "Configure a distinct pad_token if available."
+    )
 
   if tokenize:
     dataset = dataset.map(
@@ -475,6 +445,7 @@ def preprocessing_pipeline(
       packing=packing,
       pad_id=pad_id,
       bos_token_id=tokenizer.bos_token_id,
+      eos_token_id=getattr(tokenizer, "eos_token_id", None),
   )
   if target_transform is not None:
     operations.append(target_transform)
@@ -537,6 +508,7 @@ def make_hf_train_iterator(
         text_columns=config.train_data_columns,
         image_column=config.train_image_column,
         global_batch_size=config.global_batch_size_to_load,
+        is_eval=False,
     )
   else:
     train_iter = preprocessing_pipeline(
@@ -569,6 +541,7 @@ def make_hf_train_iterator(
         formatting_func_path=config.formatting_func_path,
         formatting_func_kwargs=config.formatting_func_kwargs,
         grain_worker_count=config.grain_worker_count,
+        is_eval=False,
     )
   return train_iter
 
@@ -603,6 +576,7 @@ def make_hf_eval_iterator(
         text_columns=config.eval_data_columns,
         image_column=config.eval_image_column,
         global_batch_size=config.global_batch_size_to_load_eval,
+        is_eval=True,
     )
   else:
     eval_iter = preprocessing_pipeline(
@@ -633,5 +607,6 @@ def make_hf_eval_iterator(
         formatting_func_path=config.formatting_func_path,
         formatting_func_kwargs=config.formatting_func_kwargs,
         grain_worker_count=config.grain_worker_count,
+        is_eval=True,
     )
   return eval_iter

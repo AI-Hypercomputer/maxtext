@@ -938,6 +938,50 @@ class TestMMapGrainPipeline:
         break
     assert len(items) > 0
 
+  def test_get_datasets_mmap_mixture_budgets_read_options(self, tmp_dir):
+    """Budgets num_threads and prefetch_buffer_size across mmap mixture components."""
+    from maxtext.input_pipeline._mmap_datasource import get_mmap_dataset  # pylint: disable=import-outside-toplevel
+
+    p1 = create_mmap_test_data(os.path.join(tmp_dir, "b1"), [np.array([1, 2], dtype=np.int32)])
+    p2 = create_mmap_test_data(os.path.join(tmp_dir, "b2"), [np.array([3, 4], dtype=np.int32)])
+    p3 = create_mmap_test_data(os.path.join(tmp_dir, "b3"), [np.array([5, 6], dtype=np.int32)])
+
+    def run_and_capture(pattern, num_threads, prefetch_buffer_size):
+      recorded = []
+
+      def capture_transforms(ds, _shuf, _seed, num_epoch, host_idx, host_cnt, comp_threads, comp_buffer):
+        recorded.append((comp_threads, comp_buffer))
+        return ds.repeat(num_epoch)[host_idx::host_cnt].to_iter_dataset(
+            read_options=grain.ReadOptions(num_threads=comp_threads, prefetch_buffer_size=comp_buffer)
+        )
+
+      ds = get_mmap_dataset(
+          data_file_pattern=pattern,
+          split_sentences=False,
+          seq_length=0,
+          eod_id=0,
+          shuffle=False,
+          shuffle_seed=0,
+          num_epoch=1,
+          host_index=0,
+          host_count=1,
+          num_threads=num_threads,
+          prefetch_buffer_size=prefetch_buffer_size,
+          apply_transforms=capture_transforms,
+      )
+      assert next(iter(ds)) is not None
+      return recorded
+
+    assert run_and_capture(f"{p1},0.05;{p2},0.25;{p3},0.70", 16, 500) == [(1, 25), (4, 125), (12, 350)]
+    # Avoid +1 overshoot from binary float representation (e.g. 100 * 0.07 == 7.000000000000001).
+    assert run_and_capture(f"{p1},0.07;{p2},0.93", 16, 100) == [(2, 7), (15, 93)]
+    # Threads are capped at each component's prefetch_buffer_size to avoid Grain ReadOptions warnings.
+    assert run_and_capture(f"{p1},0.25;{p2},0.75", 16, 4) == [(1, 1), (3, 3)]
+    # Zero threads or zero buffer size (separately or together) disable thread-pool prefetching cleanly.
+    assert run_and_capture(f"{p1},0.3;{p2},0.7", 0, 500) == [(0, 150), (0, 350)]
+    assert run_and_capture(f"{p1},0.3;{p2},0.7", 16, 0) == [(0, 0), (0, 0)]
+    assert run_and_capture(f"{p1},0.3;{p2},0.7", 0, 0) == [(0, 0), (0, 0)]
+
   def test_shuffle_determinism(self, tmp_dir):
     """Same seed produces same order."""
     from maxtext.input_pipeline.grain_data_processing import get_datasets  # pylint: disable=import-outside-toplevel
@@ -1384,6 +1428,8 @@ class TestMMapPretrainPipeline:
     config.train_data_columns = ["text"]
     config.max_target_length = max_target_length
     config.global_batch_size_to_load = batch_size
+    config.use_tunix_gradient_accumulation = False
+    config.gradient_accumulation_steps = 1
     config.expansion_factor_real_data = 1
     config.elastic_enabled = False
     config.packing = packing
@@ -1888,6 +1934,8 @@ class GrainMmapNpyEvalConfigTest(TestCase):
     return SimpleNamespace(
         global_batch_size_to_load=8,
         global_batch_size_to_load_eval=4,
+        use_tunix_gradient_accumulation=False,
+        gradient_accumulation_steps=1,
         max_target_length=128,
         grain_file_type="mmap_npy",
         eval_steps=3,
@@ -1900,12 +1948,15 @@ class GrainMmapNpyEvalConfigTest(TestCase):
         blend_cache_dir="",
         blend_index_dir="",
         grain_eval_files="unused",
+        grain_eval_file_manifest_path="",
+        grain_write_file_manifest=False,
         grain_shuffle_buffer_size=0,
         grain_worker_count_eval=0,
         grain_num_threads_eval=1,
         grain_prefetch_buffer_size_eval=1,
         grain_per_worker_buffer_size_eval=1,
         grain_data_source_max_workers=1,
+        hf_access_token=None,
         eval_data_columns=("text",),
         tokenize_eval_data=False,
         use_sft=False,
@@ -2015,6 +2066,43 @@ class GrainMmapNpyEvalConfigTest(TestCase):
   def test_one_data_replica_has_no_blend_window(self):
     self.assertIsNone(self._capture_dataset_config(self._config("99,1")).blend_shard_window)
 
+  def test_mmap_npy_train_tunix_ga_keeps_num_samples_and_divides_blend_window(self):
+    """Train mmap_npy keeps num_samples at step scale while dividing blend_shard_window for Tunix GA."""
+    config = self._config("99,1")
+    config.use_tunix_gradient_accumulation = True
+    config.gradient_accumulation_steps = 2
+    config.num_data_replicas_per_process = 2
+    config.data_replica_index = 0
+    config.grain_train_files = "unused"
+    config.grain_train_mixture_config_path = ""
+    config.grain_train_file_manifest_path = ""
+    config.enable_data_shuffling = False
+    config.grain_worker_count = 0
+    config.grain_num_threads = 1
+    config.grain_prefetch_buffer_size = 1
+    config.grain_per_worker_buffer_size = 1
+    config.train_data_columns = ("text",)
+    config.tokenize_train_data = False
+    config.generate_padding_batch_train = False
+    config.use_dpo = False
+    config.num_epoch = 1
+    config.elastic_enabled = False
+    config.grain_use_elastic_iterator = False
+    config.enable_diloco = False
+    config.expansion_factor_real_data = 1
+
+    with (
+        mock.patch.object(grain_data_processing, "_get_pipeline_fn", return_value=lambda **_kwargs: object()),
+        mock.patch.object(grain_data_processing, "get_datasets", return_value=object()) as get_datasets,
+        mock.patch.object(grain_data_processing.multihost_dataloading, "MultiHostDataLoadIterator"),
+    ):
+      grain_data_processing.make_grain_train_iterator(config, SimpleNamespace(size=1), [0])
+
+    dataset_config = get_datasets.call_args.kwargs["dataset_config"]
+    # 10 steps * 2 replicas * 8 step_batch = 160 samples total; blend_shard_window = 2 replicas * (8 // 2) = 8.
+    self.assertEqual(dataset_config.num_samples, 160)
+    self.assertEqual(dataset_config.blend_shard_window, 8)
+
 
 @pytest.mark.cpu_only
 class GrainMmapNpyDataReplicaTest(TestCase):
@@ -2083,6 +2171,20 @@ class GrainMmapNpyDataReplicaTest(TestCase):
       for batch in batches:
         self.assertEqual(batch.shape[0], replica_batch)
         self.assertTrue((batch != self.EOD).any(axis=1).all(), "padding row in a training batch")
+
+  def test_tunix_gradient_accumulation_yields_microbatches_for_all_steps(self):
+    """Per-replica mmap_npy iterator yields STEPS * GA micro-batches without exhausting num_samples."""
+    replica_batch = self.config.global_batch_size_to_load // self.NUM_REPLICAS
+    cfg = self._replica_config(0).replace(
+        global_batch_size_to_load=replica_batch * 2,
+        use_tunix_gradient_accumulation=True,
+        gradient_accumulation_steps=2,
+    )
+    batches = self._batches(cfg, self.STEPS * 2)
+    self.assertEqual(len(batches), self.STEPS * 2)
+    for batch in batches:
+      self.assertEqual(batch.shape[0], replica_batch)
+      self.assertTrue((batch != self.EOD).any(axis=1).all(), "padding row in a training batch")
 
   def test_replicas_split_each_global_batch_into_mixed_parts(self):
     control = self._batches(self.config, self.STEPS)
@@ -3190,6 +3292,8 @@ class TestMegatronNpyFixedLengthOutput:
         max_target_length=seq_length,
         use_truncation=False,
         global_batch_size_to_load=4,
+        use_tunix_gradient_accumulation=False,
+        gradient_accumulation_steps=1,
         expansion_factor_real_data=1,
         elastic_enabled=False,
         packing=False,
@@ -3225,103 +3329,14 @@ class TestMegatronNpyFixedLengthOutput:
           f"{key}: expected shape ({batch_size}, {seq_length}), " f"got {batch[key].shape}"
       )
 
-  def test_pretrain_pipeline_with_mp_prefetch(self):
-    """End-to-end pipeline with grain_worker_count=2 (mp_prefetch enabled).
-
-    Verifies that the mmap_npy path — which places mp_prefetch BEFORE batch
-    — produces correct output shapes when multiprocessing is active.
-    """
-    from maxtext.input_pipeline.grain_data_processing import (  # pylint: disable=import-outside-toplevel
-        get_datasets,
-        pretrain_preprocessing_pipeline,
-    )
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-      bin_dir = os.path.join(tmp_dir, "bin_dir")
-      npy_dir = os.path.join(tmp_dir, "npy_dir")
-      os.makedirs(bin_dir)
-      os.makedirs(npy_dir)
-
-      # Create enough data for mp_prefetch to be meaningful:
-      # 10 documents, ~15 tokens each, 3 epochs -> many samples
-      seqs = [np.arange(i * 20 + 1, i * 20 + 16, dtype=np.int32) for i in range(10)]
-      prefix = create_mmap_test_data(
-          os.path.join(bin_dir, "test_data"),
-          seqs,
-          doc_boundaries=list(range(len(seqs) + 1)),
-      )
-      seq_length = 8
-      convert([prefix], npy_dir, seq_length=seq_length, num_epochs=3, seed=42)
-
-      pattern = f"{npy_dir}|{prefix}"
-      ds = get_datasets(
-          data_file_pattern=pattern,
-          data_file_type="mmap_npy",
-          shuffle=False,
-          shuffle_seed=0,
-          shuffle_buffer_size=0,
-          num_epoch=1,
-          dataloading_host_index=0,
-          dataloading_host_count=1,
-          grain_worker_count=0,
-          grain_num_threads=1,
-          grain_prefetch_buffer_size=1,
-          grain_data_source_max_workers=1,
-          dataset_config=MMapDatasetConfig(max_target_length=seq_length, eod_id=0, mmap_split_sentences=False),
-      )
-      cfg = SimpleNamespace(
-          grain_file_type="mmap_npy",
-          mmap_eod_id=0,
-          tokenizer_path="",
-          tokenizer_type="sentencepiece",
-          add_bos=False,
-          add_eos=False,
-          hf_access_token="",
-          dataset_type="grain",
-          max_target_length=seq_length,
-          use_truncation=False,
-          global_batch_size_to_load=4,
-          expansion_factor_real_data=1,
-          elastic_enabled=False,
-          packing=False,
-          grain_packing_type="concat_then_split",
-          max_segments_per_seq=None,
-          reset_attention_mask=False,
-          grain_ram_budget_mb=256,
-          eod_mask_loss=False,
-      )
-      pipe = pretrain_preprocessing_pipeline(
-          ds,
-          cfg,
-          data_columns=["text"],
-          tokenize=False,
-          grain_worker_count=2,
-          grain_per_worker_buffer_size=2,
-      )
-      batch = next(iter(pipe))
-
-      expected_keys = {
-          "inputs",
-          "targets",
-          "inputs_segmentation",
-          "targets_segmentation",
-          "inputs_position",
-          "targets_position",
-      }
-      assert set(batch.keys()) == expected_keys
-      batch_size = 4
-      for key in expected_keys:
-        assert batch[key].shape == (
-            batch_size,
-            seq_length,
-        ), f"{key}: expected shape ({batch_size}, {seq_length}), got {batch[key].shape}"
-
   def test_mp_prefetch_preserves_sample_ordering(self):
     """grain_worker_count=2 produces identical token content as grain_worker_count=0.
 
     Guards against Grain library changes that might alter mp_prefetch
     ordering semantics.  Collects all batches from both configurations
-    and compares inputs/targets element-by-element.
+    and compares inputs/targets element-by-element.  Also verifies that the
+    mmap_npy path — which places mp_prefetch BEFORE batch — produces the
+    expected keys and shapes when multiprocessing is active.
     """
     from maxtext.input_pipeline.grain_data_processing import (  # pylint: disable=import-outside-toplevel
         get_datasets,
@@ -3356,6 +3371,8 @@ class TestMegatronNpyFixedLengthOutput:
           max_target_length=seq_length,
           use_truncation=False,
           global_batch_size_to_load=4,
+          use_tunix_gradient_accumulation=False,
+          gradient_accumulation_steps=1,
           expansion_factor_real_data=1,
           elastic_enabled=False,
           packing=False,
@@ -3398,6 +3415,23 @@ class TestMegatronNpyFixedLengthOutput:
 
       batches_w0 = _collect_all_batches(worker_count=0, buffer_size=1)
       batches_w2 = _collect_all_batches(worker_count=2, buffer_size=2)
+
+      expected_keys = {
+          "inputs",
+          "targets",
+          "inputs_segmentation",
+          "targets_segmentation",
+          "inputs_position",
+          "targets_position",
+      }
+      batch_size = 4
+      assert batches_w2, "worker_count=2 produced no batches"
+      assert set(batches_w2[0].keys()) == expected_keys
+      for key in expected_keys:
+        assert batches_w2[0][key].shape == (
+            batch_size,
+            seq_length,
+        ), f"{key}: expected shape ({batch_size}, {seq_length}), got {batches_w2[0][key].shape}"
 
       assert len(batches_w0) == len(
           batches_w2
