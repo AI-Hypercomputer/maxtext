@@ -1129,6 +1129,7 @@ class ScannedCheckpointLoaderIntegrationTest(absltest.TestCase):
         weight_dtype="float32",
         fp8_moe=False,
         rollout_fp8_moe=False,
+        rollout_fp8_full=False,
         kv_tp_size=0,
         moe_mlp_tp_size=0,
     )

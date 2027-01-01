@@ -925,7 +925,10 @@ class MlpBlockTest(unittest.TestCase):
     self.assertTrue(hasattr(layer_bf16, "wi_0"))
     self.assertTrue(hasattr(layer_bf16, "wi_1"))
 
+    self.assertFalse(layer_bf16.uses_fused_wi)
     self.assertEqual(linears.fuse_model_mlp_wi(layer_bf16), 1)
+    # `config.fused_mlp` stays False after an in-place fusion; `uses_fused_wi` follows the module.
+    self.assertTrue(layer_bf16.uses_fused_wi)
     self.assertFalse(hasattr(layer_bf16, "wi_0"))
     self.assertFalse(hasattr(layer_bf16, "wi_1"))
     self.assertEqual(layer_bf16.wi.kernel[...].shape, (in_features, 2, intermediate_dim))

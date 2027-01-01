@@ -1405,6 +1405,14 @@ class MlpBlock(nnx.Module):
     output = checkpoint_name(output, "mlpwo")
     return output
 
+  @property
+  def uses_fused_wi(self) -> bool:
+    """Whether this block runs one fused `wi` (built with `fused_mlp`, or fused in place by `fuse_wi_weights`).
+
+    Use this rather than `config.fused_mlp`, which stays False after an in-place fusion removed `wi_0`/`wi_1`.
+    """
+    return self._use_fused_wi
+
   def fuse_wi_weights(self) -> bool:
     """Fuses separate `wi_0`, `wi_1`, ... `DenseGeneral` layers in-place into `self.wi`.
 
