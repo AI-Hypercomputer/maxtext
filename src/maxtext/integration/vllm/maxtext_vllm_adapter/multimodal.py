@@ -14,14 +14,68 @@
 
 """Model-specific multimodal processing for the MaxText vLLM adapter."""
 
+import functools
 from typing import Any, Protocol
 
+from flax import nnx
 from flax.core.spmd import logical_axis_rules
 import jax
 import jax.numpy as jnp
+from jax.sharding import NamedSharding, PartitionSpec
 from maxtext.multimodal import processor_qwen3_omni
 import numpy as np
-from tpu_inference.models.jax.utils.multi_modal_utils import convert_torch_tensor_to_jax, normalize_mm_grid_thw
+from tpu_inference.models.jax.utils.multi_modal_utils import normalize_mm_grid_thw
+
+
+def _freeze_axis_rules(rules: Any) -> tuple[Any, ...]:
+  """Converts nested logical axis rules into a hashable tuple for JAX static_argnums."""
+  if isinstance(rules, (list, tuple)):
+    return tuple(_freeze_axis_rules(item) for item in rules)
+  return rules
+
+
+def _pixel_values_to_numpy(pixel_values: Any, dtype: Any) -> np.ndarray:
+  """Converts CPU torch, NumPy, or JAX pixel patches to a host NumPy array of ``dtype``."""
+  target_dtype = np.dtype(jnp.dtype(dtype))
+  if hasattr(pixel_values, "detach"):
+    tensor = pixel_values.detach().cpu()
+    if str(tensor.dtype) == "torch.bfloat16":
+      # PyTorch bfloat16 tensors cannot convert directly to NumPy; widening to float32 is exact.
+      tensor = tensor.float()
+    return np.asarray(tensor.numpy(), dtype=target_dtype)
+  return np.asarray(pixel_values, dtype=target_dtype)
+
+
+# Each distinct (grid_t, grid_h, grid_w) triggers a separate XLA compile (~8 s on TPU v6e), so this JIT is scoped to
+# fixed-grid workloads such as default resized multimodal_eval runs. Variable-resolution online serving or
+# `--image_resize=0` needs bucketing or tpu-inference's MMEncoderJITManager in a follow-up.
+@functools.partial(jax.jit, static_argnums=(0, 3, 4))
+def _encode_qwen3_vl_images(
+    vision_graphdef: nnx.GraphDef,
+    vision_state: nnx.State,
+    input_images: jax.Array,
+    mesh: jax.sharding.Mesh,
+    axis_rules: tuple[Any, ...],
+) -> jax.Array:
+  """Runs the Qwen3-VL vision encoder on one image and packs deepstack features under a single JIT.
+
+  tpu-inference calls ``nnx.merge`` on every ``run_embed_multimodal`` invocation without JIT,
+  so splitting ``model.vision_encoder`` and passing ``vision_graphdef`` into a module-level
+  ``jax.jit`` reuses the compiled XLA executable across calls while preserving TP-sharded weights.
+  """
+  vision_encoder = nnx.merge(vision_graphdef, vision_state)
+  with logical_axis_rules(axis_rules):
+    image_embeddings, deepstack_features = vision_encoder(input_images=input_images, deterministic=True)
+    # vLLM carries one array per image from here to the decoder, so the deepstack features of each layer ride
+    # in extra columns next to the token embeddings.
+    if deepstack_features:
+      combined = jnp.concatenate([image_embeddings, *deepstack_features], axis=-1)
+    else:
+      combined = image_embeddings
+    # Match tpu-inference's replicated embed_sharding so flatten_pad_mm_embeds needs no reshard.
+    combined = jax.lax.with_sharding_constraint(combined, NamedSharding(mesh, PartitionSpec()))
+    # Squeeze the singleton batch axis inside JIT to return a 2D (num_tokens, cols) array.
+    return combined[0]
 
 
 class MultimodalHandler(Protocol):
@@ -91,32 +145,43 @@ class Qwen3VLMultimodalHandler:
       **processor_outputs: Any,
   ) -> list[jax.Array]:
     """Runs the MaxText vision encoder on vLLM Qwen3-VL processor outputs."""
-    pixel_values = convert_torch_tensor_to_jax(processor_outputs["pixel_values"], dtype=maxtext_config.dtype)
     image_grid_thw = normalize_mm_grid_thw(processor_outputs["image_grid_thw"])
+    if not image_grid_thw:
+      return []
 
-    embeddings = []
+    pixel_values = _pixel_values_to_numpy(processor_outputs["pixel_values"], dtype=maxtext_config.dtype)
+    expected_patches = sum(grid_t * grid_h * grid_w for grid_t, grid_h, grid_w in image_grid_thw)
+    if pixel_values.shape[0] != expected_patches:
+      raise ValueError(
+          f"Expected {expected_patches} image patches for image_grid_thw={image_grid_thw}, "
+          f"got pixel_values with {pixel_values.shape[0]} rows."
+      )
+
+    vision_graphdef, vision_state = nnx.split(model.vision_encoder)
+    axis_rules = _freeze_axis_rules(maxtext_config.logical_axis_rules)
+    replicated = NamedSharding(mesh, PartitionSpec())
+
+    embeddings: list[jax.Array] = []
     current_idx = 0
     patch_size = maxtext_config.patch_size_for_vit
     temporal_patch_size = maxtext_config.temporal_patch_size_for_vit
     channels = maxtext_config.num_channels_for_vit
 
-    for grid_t, grid_h, grid_w in image_grid_thw:
-      image_size = grid_t * grid_h * grid_w
-      image_pixels = pixel_values[current_idx : current_idx + image_size, :]
-      input_images = image_pixels.reshape(
-          1,
-          channels,
-          grid_t * temporal_patch_size,
-          grid_h * patch_size,
-          grid_w * patch_size,
-      )
-
-      with mesh, logical_axis_rules(maxtext_config.logical_axis_rules):
-        image_embeddings, deepstack_features = model.vision_encoder(input_images=input_images, deterministic=True)
-      # vLLM carries one array per image from here to the decoder, so the deepstack features of each layer ride
-      # in extra columns next to the token embeddings.
-      embeddings.append(jnp.concatenate([image_embeddings, *(deepstack_features or ())], axis=-1).squeeze(0))
-      current_idx += image_size
+    with jax.set_mesh(mesh):
+      for grid_t, grid_h, grid_w in image_grid_thw:
+        image_size = grid_t * grid_h * grid_w
+        image_np = np.ascontiguousarray(
+            pixel_values[current_idx : current_idx + image_size, :].reshape(
+                1,
+                channels,
+                grid_t * temporal_patch_size,
+                grid_h * patch_size,
+                grid_w * patch_size,
+            )
+        )
+        input_images = jax.make_array_from_process_local_data(replicated, image_np)
+        embeddings.append(_encode_qwen3_vl_images(vision_graphdef, vision_state, input_images, mesh, axis_rules))
+        current_idx += image_size
 
     return embeddings
 

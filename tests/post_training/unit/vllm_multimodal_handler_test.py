@@ -14,6 +14,7 @@
 
 """Unit tests for the Qwen3-VL handler of the MaxText vLLM adapter: MRoPE positions and deepstack features."""
 
+import os
 import types
 import unittest
 
@@ -25,15 +26,19 @@ pytest.importorskip("tpu_inference")
 pytestmark = pytest.mark.post_training
 
 from flax import nnx
+from flax.core.spmd import logical_axis_rules
 import jax
 from jax import numpy as jnp
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding
 import numpy as np
 import torch
+from maxtext.configs import pyconfig
 from maxtext.integration.vllm.maxtext_vllm_adapter import adapter
 from maxtext.integration.vllm.maxtext_vllm_adapter import multimodal
+from maxtext.layers import encoders
 from maxtext.layers import nnx_decoders
 from maxtext.multimodal import processor_qwen3_omni
+from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
 _TEXT_TOKEN = 100  # Any id that is not a Qwen special token.
 
@@ -426,6 +431,309 @@ class AdapterDeepstackTest(unittest.TestCase):
     updated = nnx_decoders.deepstack_process(hidden, is_image_row[:, None], features)
 
     np.testing.assert_array_equal(updated, jnp.where(is_image_row[:, None, None], hidden + features, hidden))
+
+
+class _TraceCounter:
+  """Identity-hashed counter so NNX GraphDef stays hashable across nnx.merge calls."""
+
+  def __init__(self):
+    self.count = 0
+
+
+class _VisionModelContainer(nnx.Module):
+  """Minimal wrapper mirroring MaxTextForCausalLM.model holding a vision_encoder."""
+
+  def __init__(self, vision_encoder: nnx.Module):
+    self.vision_encoder = vision_encoder
+
+
+class _TracingVisionEncoder(nnx.Module):
+  """Deterministic vision encoder that counts JAX traces (not cached executions)."""
+
+  def __init__(
+      self,
+      counter: _TraceCounter,
+      emb_dim: int = 8,
+      num_deepstack_layers: int = 2,
+      return_none_deepstack: bool = False,
+  ):
+    self.counter = counter
+    self.emb_dim = emb_dim
+    self.num_deepstack_layers = num_deepstack_layers
+    self.return_none_deepstack = return_none_deepstack
+    self.scale = nnx.Param(jnp.arange(1, emb_dim + 1, dtype=jnp.float32) * 0.25)
+
+  def __call__(self, input_images: jax.Array, deterministic: bool = True):
+    del deterministic
+    self.counter.count += 1
+    batch_size, _, temporal, height, width = input_images.shape
+    num_tokens = (temporal // 2) * (height // 32) * (width // 32)
+    token_means = input_images.reshape(batch_size, num_tokens, -1).astype(jnp.float32).mean(axis=-1, keepdims=True)
+    image_embeddings = token_means * self.scale[...]
+    if self.return_none_deepstack:
+      return image_embeddings, None
+    deepstack_features = [image_embeddings * float(layer + 2) for layer in range(self.num_deepstack_layers)]
+    return image_embeddings, deepstack_features
+
+
+def _tiny_vit_config(dtype=jnp.float32):
+  return types.SimpleNamespace(
+      dtype=dtype,
+      patch_size_for_vit=16,
+      temporal_patch_size_for_vit=2,
+      num_channels_for_vit=3,
+      logical_axis_rules=[["embed", []]],
+  )
+
+
+def _vllm_mesh() -> Mesh:
+  return Mesh(
+      np.array(jax.devices()).reshape((1, 1, -1, 1, 1, 1, 1)),
+      ("data", "attn_dp", "model", "expert", "attn_dp_expert", "dcp", "pcp"),
+  )
+
+
+def _build_reduced_qwen3_vl_vision_encoder(mesh: Mesh):
+  """Initializes a small real Qwen3-VL VisionEncoder sharded on the vLLM mesh."""
+  vllm_config_path = os.path.join(MAXTEXT_CONFIGS_DIR, "inference", "vllm.yml")
+  config = pyconfig.initialize(
+      [
+          "",
+          vllm_config_path,
+          "model_name=qwen3-vl-2b",
+          "override_model_config=true",
+          "skip_jax_distributed_system=true",
+          "use_multimodal=true",
+          "attention_for_vit=dot_product",
+          "num_hidden_layers_for_vit=2",
+          "hidden_size_for_vit=32",
+          "intermediate_size_for_vit=64",
+          "num_attention_heads_for_vit=4",
+          "out_hidden_size_for_vit=32",
+          "num_position_embeddings_for_vit=16",
+          "deepstack_visual_indexes_for_vit=[1]",
+          "dtype=float32",
+          "weight_dtype=float32",
+          "log_config=false",
+      ]
+  )
+
+  def _create():
+    return encoders.VisionEncoder(config, mesh=mesh, rngs=nnx.Rngs(0))
+
+  with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
+    abstract = nnx.eval_shape(_create)
+    graphdef, abstract_state = nnx.split(abstract)
+    partition_specs = nnx.get_partition_spec(abstract_state)
+    state_shardings = jax.tree.map(lambda spec: NamedSharding(mesh, spec), partition_specs)
+
+    @jax.jit(out_shardings=state_shardings)
+    def _init_state():
+      _, state = nnx.split(_create())
+      return state
+
+    vision_encoder = nnx.merge(graphdef, _init_state())
+  return config, vision_encoder
+
+
+class EmbedMultimodalJitTest(unittest.TestCase):
+  """JIT caching, numerical parity, sharding, and input handling for Qwen3VLMultimodalHandler."""
+
+  def setUp(self):
+    super().setUp()
+    multimodal._encode_qwen3_vl_images.clear_cache()  # pylint: disable=protected-access
+    self.addCleanup(multimodal._encode_qwen3_vl_images.clear_cache)  # pylint: disable=protected-access
+
+  def test_embed_multimodal_matches_eager_and_reuses_jit_across_nnx_merge(self):
+    mesh = _vllm_mesh()
+    config, vision_encoder = _build_reduced_qwen3_vl_vision_encoder(mesh)
+    container = _VisionModelContainer(vision_encoder)
+    outer_graphdef, outer_state = nnx.split(container)
+
+    if len(jax.devices()) > 1:
+
+      def _has_model_axis(spec) -> bool:
+        return any(axis == "model" or (isinstance(axis, tuple) and "model" in axis) for axis in spec)
+
+      has_model_sharded_leaf = any(
+          _has_model_axis(getattr(leaf.sharding, "spec", ()))
+          for leaf in jax.tree_util.tree_leaves(outer_state)
+          if isinstance(leaf, jax.Array)
+      )
+      self.assertTrue(has_model_sharded_leaf, "Expected TP-sharded ViT attention weights across 'model' mesh axis.")
+
+    patch_dim = config.num_channels_for_vit * config.temporal_patch_size_for_vit * config.patch_size_for_vit**2
+    rng = np.random.default_rng(0)
+    grid = np.array([[1, 4, 4], [1, 4, 4]], dtype=np.int64)
+    batch1 = rng.standard_normal((32, patch_dim)).astype(np.float32)
+    batch2 = rng.standard_normal((32, patch_dim)).astype(np.float32)
+
+    def _eager_ref(pixel_batch: np.ndarray) -> list[jax.Array]:
+      refs = []
+      for i in range(2):
+        img = jnp.asarray(pixel_batch[i * 16 : (i + 1) * 16].reshape((1, 3, 2, 64, 64)), dtype=config.dtype)
+        with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
+          emb, deep = vision_encoder(input_images=img, deterministic=True)
+        refs.append(jnp.concatenate([emb, *deep], axis=-1).squeeze(0))
+      return refs
+
+    ref1 = _eager_ref(batch1)
+    ref2 = _eager_ref(batch2)
+
+    handler = multimodal.Qwen3VLMultimodalHandler()
+    cache_before = multimodal._encode_qwen3_vl_images._cache_size()  # pylint: disable=protected-access
+
+    out1 = handler.embed_multimodal(
+        nnx.merge(outer_graphdef, outer_state),
+        config,
+        mesh,
+        pixel_values=torch.from_numpy(batch1),
+        image_grid_thw=torch.from_numpy(grid),
+    )
+    cache_after_first = multimodal._encode_qwen3_vl_images._cache_size()  # pylint: disable=protected-access
+
+    out2 = handler.embed_multimodal(
+        nnx.merge(outer_graphdef, outer_state),
+        config,
+        mesh,
+        pixel_values=torch.from_numpy(batch2),
+        image_grid_thw=torch.from_numpy(grid),
+    )
+    cache_after_second = multimodal._encode_qwen3_vl_images._cache_size()  # pylint: disable=protected-access
+
+    self.assertEqual(cache_after_first - cache_before, 1)
+    self.assertEqual(cache_after_second - cache_after_first, 0)
+
+    for outputs, refs in ((out1, ref1), (out2, ref2)):
+      self.assertEqual(len(outputs), 2)
+      for actual, expected in zip(outputs, refs, strict=True):
+        self.assertEqual(actual.shape, (4, 64))
+        self.assertTrue(actual.sharding.is_fully_replicated)
+        np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-5, atol=1e-5)
+
+  def test_embed_multimodal_without_deepstack_layers(self):
+    mesh = _vllm_mesh()
+    config = _tiny_vit_config()
+    handler = multimodal.Qwen3VLMultimodalHandler()
+    patch_dim = 3 * 2 * 16 * 16
+    pixels = np.linspace(-1.0, 1.0, 16 * patch_dim, dtype=np.float32).reshape((16, patch_dim))
+    grid = np.array([[1, 4, 4]], dtype=np.int64)
+
+    for return_none in (False, True):
+      encoder = _TracingVisionEncoder(
+          _TraceCounter(), emb_dim=8, num_deepstack_layers=0, return_none_deepstack=return_none
+      )
+      model = _VisionModelContainer(encoder)
+      expected, _ = encoder(jnp.asarray(pixels.reshape((1, 3, 2, 64, 64))), deterministic=True)
+      outputs = handler.embed_multimodal(model, config, mesh, pixel_values=pixels, image_grid_thw=grid)
+      self.assertEqual(len(outputs), 1)
+      self.assertEqual(outputs[0].shape, (4, 8))
+      np.testing.assert_allclose(np.asarray(outputs[0]), np.asarray(expected.squeeze(0)), rtol=1e-5, atol=1e-5)
+
+  def test_embed_multimodal_mixed_shapes_preserves_order_and_caches_per_shape(self):
+    mesh = _vllm_mesh()
+    config = _tiny_vit_config()
+    counter = _TraceCounter()
+    encoder = _TracingVisionEncoder(counter, emb_dim=8, num_deepstack_layers=2)
+    outer_graphdef, outer_state = nnx.split(_VisionModelContainer(encoder))
+    handler = multimodal.Qwen3VLMultimodalHandler()
+
+    patch_dim = 3 * 2 * 16 * 16
+    grids = [(1, 4, 4), (1, 2, 4), (1, 4, 4), (1, 2, 2)]
+    expected_token_counts = [4, 2, 4, 1]
+    patch_counts = [t * h * w for t, h, w in grids]
+    rng = np.random.default_rng(7)
+    pixels1 = rng.standard_normal((sum(patch_counts), patch_dim)).astype(np.float32)
+    pixels2 = rng.standard_normal((sum(patch_counts), patch_dim)).astype(np.float32)
+
+    def _eager_refs(pixels_arr: np.ndarray) -> list[np.ndarray]:
+      refs = []
+      idx = 0
+      for (gt, gh, gw), count in zip(grids, patch_counts, strict=True):
+        img = jnp.asarray(pixels_arr[idx : idx + count].reshape((1, 3, gt * 2, gh * 16, gw * 16)))
+        emb, deep = encoder(img, deterministic=True)
+        refs.append(np.asarray(jnp.concatenate([emb, *deep], axis=-1).squeeze(0)))
+        idx += count
+      return refs
+
+    refs1 = _eager_refs(pixels1)
+    refs2 = _eager_refs(pixels2)
+    counter.count = 0  # Reset after eager reference calls.
+
+    out1 = handler.embed_multimodal(
+        nnx.merge(outer_graphdef, outer_state),
+        config,
+        mesh,
+        pixel_values=torch.from_numpy(pixels1),
+        image_grid_thw=torch.tensor(grids, dtype=torch.int64),
+    )
+    traces_after_first = counter.count
+
+    out2 = handler.embed_multimodal(
+        nnx.merge(outer_graphdef, outer_state),
+        config,
+        mesh,
+        pixel_values=torch.from_numpy(pixels2),
+        image_grid_thw=torch.tensor(grids, dtype=torch.int64),
+    )
+    traces_after_second = counter.count
+
+    self.assertEqual(traces_after_first, 3)  # Three distinct grid shapes.
+    self.assertEqual(traces_after_second, 3)  # Zero extra traces on fresh nnx.merge replay.
+
+    for outputs, refs in ((out1, refs1), (out2, refs2)):
+      self.assertEqual(len(outputs), 4)
+      for actual, expected, num_toks in zip(outputs, refs, expected_token_counts, strict=True):
+        self.assertEqual(actual.shape, (num_toks, 24))
+        np.testing.assert_allclose(np.asarray(actual), expected, rtol=1e-5, atol=1e-5)
+
+  def test_embed_multimodal_torch_bfloat16_and_1d_grid(self):
+    mesh = _vllm_mesh()
+    config = _tiny_vit_config(dtype=jnp.bfloat16)
+    encoder = _TracingVisionEncoder(_TraceCounter(), emb_dim=8, num_deepstack_layers=1)
+    model = _VisionModelContainer(encoder)
+    handler = multimodal.Qwen3VLMultimodalHandler()
+
+    patch_dim = 3 * 2 * 16 * 16
+    pixels_f32 = np.linspace(-2.0, 2.0, 16 * patch_dim, dtype=np.float32).reshape((16, patch_dim))
+    pixels_bf16_torch = torch.from_numpy(pixels_f32).to(torch.bfloat16)
+    expected_np = pixels_bf16_torch.float().numpy().astype(np.dtype(jnp.bfloat16))
+    emb, deep = encoder(jnp.asarray(expected_np.reshape((1, 3, 2, 64, 64))), deterministic=True)
+    expected = np.asarray(jnp.concatenate([emb, *deep], axis=-1).squeeze(0))
+
+    outputs = handler.embed_multimodal(
+        model,
+        config,
+        mesh,
+        pixel_values=pixels_bf16_torch,
+        image_grid_thw=torch.tensor([1, 4, 4], dtype=torch.int64),
+    )
+    self.assertEqual(len(outputs), 1)
+    self.assertEqual(outputs[0].shape, (4, 16))
+    np.testing.assert_allclose(np.asarray(outputs[0]), expected, rtol=1e-5, atol=1e-5)
+
+  def test_embed_multimodal_empty_grid_and_patch_mismatch(self):
+    mesh = _vllm_mesh()
+    config = _tiny_vit_config()
+    counter = _TraceCounter()
+    model = _VisionModelContainer(_TracingVisionEncoder(counter, emb_dim=8, num_deepstack_layers=1))
+    handler = multimodal.Qwen3VLMultimodalHandler()
+    patch_dim = 3 * 2 * 16 * 16
+
+    self.assertEqual(
+        handler.embed_multimodal(model, config, mesh, pixel_values=np.zeros((0, patch_dim)), image_grid_thw=[]),
+        [],
+    )
+    self.assertEqual(counter.count, 0)
+
+    with self.assertRaisesRegex(ValueError, "Expected 16 image patches"):
+      handler.embed_multimodal(
+          model,
+          config,
+          mesh,
+          pixel_values=np.zeros((10, patch_dim), dtype=np.float32),
+          image_grid_thw=np.array([[1, 4, 4]], dtype=np.int64),
+      )
 
 
 if __name__ == "__main__":
