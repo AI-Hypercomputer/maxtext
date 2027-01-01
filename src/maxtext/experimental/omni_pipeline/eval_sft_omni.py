@@ -62,6 +62,8 @@ def main(argv: Sequence[str]) -> None:
   parser.add_argument("--ckpt_type", type=str, default="sft", choices=["base", "sft"])
   parser.add_argument("--image_resize", type=int, default=-1)
   parser.add_argument("--hf_eval_split", "--split", type=str, default="test")
+  # Omni has no vLLM model implementation, so it stays on the JetStream backend.
+  parser.set_defaults(backend="jetstream")
 
   local_args, remaining_args = parser.parse_known_args(list(argv[1:]))
 
