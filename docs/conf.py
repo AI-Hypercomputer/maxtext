@@ -1,4 +1,4 @@
-# Copyright 2023–2026 Google LLC
+# Copyright 2023–2027 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -41,7 +41,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(MAXTEXT_REPO_ROOT, "src")))
 
 project = "MaxText"
 # pylint: disable=redefined-builtin
-copyright = "2023–2026, Google LLC"
+copyright = "2023–2027, Google LLC"
 author = "MaxText developers"
 
 # Get version from the version.py file
