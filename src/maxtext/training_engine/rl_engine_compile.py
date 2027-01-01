@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tunix GRPO engine and synthetic micro-batch builders for `maxtext_engine_compile`."""
+"""RL/GRPO abstract training engine and synthetic micro-batch builders for `base_engine_compile`."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from typing import Any, TYPE_CHECKING
 import jax
 from maxtext.configs import pyconfig
 from maxtext.integration.tunix import tunix_adapter
-from maxtext.training_engine import maxtext_engine_compile
+from maxtext.training_engine import base_engine_compile
 from maxtext.training_engine import rl_engine
 import numpy as np
 
@@ -194,7 +194,7 @@ def describe_rl_micro_batch(
 
 
 class AbstractRLTrainingEngine(
-    maxtext_engine_compile.AbstractMaxTextEngine,
+    base_engine_compile.AbstractMaxTextEngine,
     rl_engine.RLTrainingEngine,
 ):
   """An `RLTrainingEngine` whose weights and moments are shapes rather than arrays."""
@@ -222,7 +222,7 @@ class AbstractRLTrainingEngine(
     self._kernels_compiled = False
 
   def _build_model(self) -> Any:
-    abstract_model = maxtext_engine_compile.AbstractMaxTextEngine._build_model(self)  # pylint: disable=protected-access
+    abstract_model = base_engine_compile.AbstractMaxTextEngine._build_model(self)  # pylint: disable=protected-access
     if self._wrap_with_tunix_adapter:
       return tunix_adapter.TunixMaxTextAdapter.from_config(abstract_model, self._config, self._tokenizer_pad_id)
     return abstract_model
