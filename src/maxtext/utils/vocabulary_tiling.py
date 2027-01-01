@@ -31,7 +31,6 @@ from maxtext.utils.sharding import (
     mesh_axes_for_dim,
 )
 from maxtext.common.common_types import ShardMode
-from maxtext.utils import max_utils
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +79,77 @@ def _make_output_head_param_filter(model):
     return is_final_norm or any(k in keys for k in head_keys)
 
   return _is_output_head_param_path
+
+
+def _target_logits_from_integer_labels(logits_f32, labels):
+  """Gathers target logits safely, returning 0.0 for out-of-range labels to match one-hot."""
+  vocab_size = logits_f32.shape[-1]
+  in_range = (labels >= 0) & (labels < vocab_size)
+  safe_labels = jnp.where(in_range, labels, 0)
+  gathered = jnp.take_along_axis(
+      logits_f32, jnp.expand_dims(safe_labels, -1), axis=-1, mode="clip"
+  ).squeeze(-1)
+  return jnp.where(in_range, gathered, jnp.zeros((), dtype=jnp.float32))
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _fused_masked_ce_with_integer_labels(logits, labels, mask, z_loss=0.0):
+  """Computes masked cross-entropy and z-loss directly from integer labels.
+
+  Uses a custom VJP that gathers target logits in forward and computes gradients
+  via comparison mask in backward, avoiding one-hot materialization and backward
+  scatter-add. Out-of-range labels (for example, -100 ignore indices or values
+  >= vocab_size) are masked to 0.0 target logit rather than producing NaN.
+
+  Args:
+    logits: Tensor of shape (..., vocab_size).
+    labels: Integer target token IDs of shape (...).
+    mask: Boolean or float mask of shape (...) marking active tokens.
+    z_loss: Optional z-loss coefficient.
+
+  Returns:
+    Tuple of scalar float32 sums (total_loss_with_z, total_z_loss).
+  """
+  logits_f32 = logits.astype(jnp.float32)
+  lse = jax.scipy.special.logsumexp(logits_f32, axis=-1, keepdims=True)
+  log_z = jnp.squeeze(lse, axis=-1)
+  tgt = _target_logits_from_integer_labels(logits_f32, labels)
+  ce = log_z - tgt
+  z_term = z_loss * jax.lax.square(log_z)
+  m = mask.astype(jnp.float32)
+  return jnp.sum((ce + z_term) * m), jnp.sum(z_term * m)
+
+
+def _fused_masked_ce_fwd(logits, labels, mask, z_loss):
+  """Forward pass saving logits, logsumexp, labels, and mask for backward."""
+  logits_f32 = logits.astype(jnp.float32)
+  lse = jax.scipy.special.logsumexp(logits_f32, axis=-1, keepdims=True)
+  log_z = jnp.squeeze(lse, axis=-1)
+  tgt = _target_logits_from_integer_labels(logits_f32, labels)
+  ce = log_z - tgt
+  z_term = z_loss * jax.lax.square(log_z)
+  m = mask.astype(jnp.float32)
+  return (jnp.sum((ce + z_term) * m), jnp.sum(z_term * m)), (logits, lse, labels, m)
+
+
+def _fused_masked_ce_bwd(z_loss, res, cts):
+  """Backward pass computing d_logits without scatter-add."""
+  logits, lse, labels, m = res
+  ct_tot, ct_z = cts
+  logits_f32 = logits.astype(jnp.float32)
+  probs = jnp.exp(logits_f32 - lse)
+  log_z = jnp.squeeze(lse, axis=-1)
+  p_scale = m * (ct_tot + 2.0 * z_loss * log_z * (ct_tot + ct_z))
+  t_scale = m * ct_tot
+  v_idx = jnp.arange(logits.shape[-1], dtype=labels.dtype)
+  is_tgt = v_idx == jnp.expand_dims(labels, -1)
+  d_logits = probs * jnp.expand_dims(p_scale, -1) - jnp.where(
+      is_tgt, jnp.expand_dims(t_scale, -1), jnp.zeros((), jnp.float32)
+  )
+  return d_logits.astype(logits.dtype), None, None
+
+
+_fused_masked_ce_with_integer_labels.defvjp(_fused_masked_ce_fwd, _fused_masked_ce_bwd)
 
 
 def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
@@ -315,14 +385,9 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
       input_segmentation_chunk,
   ):
     chunk_logits = _logits_for_chunk(input_head_params, input_other_params, input_rest, input_hidden_chunk)
-    one_hot_label_chunk = jax.nn.one_hot(input_label_chunk, config.vocab_size)
-    chunk_xent, chunk_z_loss = max_utils.cross_entropy_with_logits(
-        chunk_logits, one_hot_label_chunk, z_loss=config.z_loss_multiplier
+    return _fused_masked_ce_with_integer_labels(
+        chunk_logits, input_label_chunk, input_segmentation_chunk != 0, config.z_loss_multiplier
     )
-    mask = input_segmentation_chunk != 0
-    masked_xent = jnp.sum(chunk_xent * mask)
-    masked_z_loss = jnp.sum(chunk_z_loss * mask)
-    return masked_xent, masked_z_loss
 
   @jax.custom_vjp
   def chunked_cross_entropy_loss(
@@ -354,8 +419,8 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
       )
       return (loss_accumulator + masked_xent, z_loss_accumulator + masked_z_loss), None
 
-    # Always accumulate in fp32 — `cross_entropy_with_logits` returns fp32 regardless of
-    # logits dtype, and a bf16 carry would mismatch the body output type under lax.scan.
+    # Accumulate in fp32 because _fused_masked_ce_with_integer_labels returns fp32
+    # regardless of logits dtype, avoiding a bf16 carry mismatch in lax.scan.
     initial_acc = (jnp.zeros((), dtype=jnp.float32), jnp.zeros((), dtype=jnp.float32))
     (total_loss, total_z_loss), _ = jax.lax.scan(
         _fwd_scan_body, initial_acc, (reshaped_hidden_states, reshaped_labels, reshaped_segmentation)
