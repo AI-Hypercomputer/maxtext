@@ -21,8 +21,12 @@ from typing import Any
 import jax
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
+from maxtext.kernels.attention import qsa_bitmap_utils as qbu
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core.sharding import DefaultSharding, Sharding, TensorType
+
+compute_qsa_doc_start = qbu.compute_qsa_doc_start
+pack_qsa_block_mask_32bit = qbu.pack_qsa_block_mask_32bit
 
 
 def get_batch_mesh_axes(sharding: Sharding | None = None) -> tuple[str, ...]:
@@ -110,53 +114,22 @@ def resolve_auto_mesh_context(
   return AutoMeshContext(mesh=mesh, concrete_mesh=concrete_mesh, sharding=sharding_obj, active=active)
 
 
-def compute_qsa_doc_start(segment_ids: jax.Array) -> jax.Array:
-  """Computes first token index of each token's document segment in O(B * S log S) without O(S^2) masks."""
-  s = segment_ids.shape[-1]
-
-  def _row_doc_start(seg_row: jax.Array) -> jax.Array:
-    pos = jnp.arange(s, dtype=jnp.int32)
-    sorted_seg, sorted_pos = jax.lax.sort([seg_row.astype(jnp.int32), pos], dimension=-1, is_stable=True)
-    is_first = jnp.concatenate([jnp.ones((1,), dtype=bool), sorted_seg[1:] != sorted_seg[:-1]], axis=-1)
-    first_sorted_idx = jax.lax.associative_scan(jnp.maximum, jnp.where(is_first, pos, 0), axis=-1)
-    sorted_doc_start = jnp.where(sorted_seg != 0, jnp.take_along_axis(sorted_pos, first_sorted_idx, axis=-1), 0)
-    return jnp.zeros((s,), dtype=jnp.int32).at[sorted_pos].set(sorted_doc_start)
-
-  return jax.vmap(_row_doc_start)(segment_ids)
-
-
-def pack_qsa_block_mask_32bit(selected_block_indices: jax.Array, num_words: int) -> jax.Array:
-  """Packs document-local selected_block_indices (B, S, topk) into a carry-free 32-bit uint32 bitmap (B, S, num_words)."""
-  if num_words <= 0:
-    raise ValueError(f"Expected num_words > 0, got {num_words}.")
-  idx = jax.lax.stop_gradient(selected_block_indices).astype(jnp.int32)
-  max_block = num_words * 32
-  valid = (idx >= 0) & (idx < max_block)
-  word_idx = jnp.where(valid, idx >> 5, -1)
-  bit_mask = jnp.where(valid, jnp.uint32(1) << (idx & 31).astype(jnp.uint32), jnp.uint32(0))
-
-  word_chunk = 16
-  if num_words <= word_chunk:
-    w_iota = jnp.arange(num_words, dtype=jnp.int32)[None, None, None, :]
-    return jnp.bitwise_or.reduce(
-        jnp.where(word_idx[..., None] == w_iota, bit_mask[..., None], jnp.uint32(0)),
-        axis=2,
-    )
-
-  num_chunks = (num_words + word_chunk - 1) // word_chunk
-  w_chunks = jnp.arange(num_chunks * word_chunk, dtype=jnp.int32).reshape(num_chunks, word_chunk)
-
-  def _pack_word_chunk(carry: None, w_c: jax.Array) -> tuple[None, jax.Array]:
-    chunk_words = jnp.bitwise_or.reduce(
-        jnp.where(word_idx[..., None] == w_c[None, None, None, :], bit_mask[..., None], jnp.uint32(0)),
-        axis=2,
-    )
-    return carry, chunk_words
-
-  _, packed_chunks = jax.lax.scan(_pack_word_chunk, None, w_chunks)
-  b, s, _ = idx.shape
-  packed = packed_chunks.transpose(1, 2, 0, 3).reshape(b, s, num_chunks * word_chunk)
-  return packed[:, :, :num_words] if num_chunks * word_chunk > num_words else packed
+def resolve_qsa_mesh_sharding(
+    sharding: Sharding | None,
+    probe: Any,
+    batch_size: int,
+) -> qbu.QsaMeshSharding:
+  """Resolves m3 sharding into a pure-JAX `QsaMeshSharding` for kernel-layer dispatch."""
+  ctx = resolve_auto_mesh_context(sharding, probe=probe)
+  return qbu.QsaMeshSharding(
+      mesh=ctx.mesh,
+      shmap_mesh=ctx.shmap_mesh,
+      batch_axes=ctx.batch_spec(batch_size),
+      head_axes=get_heads_mesh_axes(ctx.sharding) if ctx.active else (),
+      length_axes=get_length_mesh_axes(ctx.sharding) if ctx.active else (),
+      concrete_mesh=ctx.concrete_mesh,
+      active=ctx.active,
+  )
 
 
 def flash_block_sparse_attention(
@@ -169,12 +142,37 @@ def flash_block_sparse_attention(
     attention_mask: jax.Array | None = None,
     segment_ids: jax.Array | None = None,
     doc_start: jax.Array | None = None,
+    output_gate: jax.Array | None = None,
     block_q: int | None = None,
     block_kv: int | None = None,
     sharding: Sharding | None = None,
     kv_sharded_on_length: bool = False,
+    kernel: str = "jax",
 ) -> jax.Array:
   """Runs tiled online-softmax FlashAttention with a packed 32-bit block bitmap and LSE custom_vjp."""
+  if kernel == "pallas":
+    from maxtext.kernels.attention import qsa_block_sparse_pallas  # pylint: disable=import-outside-toplevel
+
+    mesh_sharding = resolve_qsa_mesh_sharding(sharding, query_states, query_states.shape[0])
+    return qsa_block_sparse_pallas.flash_block_sparse_attention_pallas(
+        query_states,
+        key_states,
+        value_states,
+        selected_block_indices,
+        compress_ratio=compress_ratio,
+        attention_mask=attention_mask,
+        segment_ids=segment_ids,
+        doc_start=doc_start,
+        output_gate=output_gate,
+        block_q=block_q,
+        block_kv=block_kv,
+        mesh_sharding=mesh_sharding,
+        kv_sharded_on_length=kv_sharded_on_length,
+    )
+  if kernel != "jax":
+    raise ValueError(f"Expected QSA block-sparse kernel in ('jax', 'pallas'), got {kernel!r}.")
+  if output_gate is not None:
+    raise ValueError("output_gate fusion is only supported when kernel='pallas'.")
   b, s, h_q, d = query_states.shape
   c = compress_ratio
   num_blocks = max(1, s // c)
