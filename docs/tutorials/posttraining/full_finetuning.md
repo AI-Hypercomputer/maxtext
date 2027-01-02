@@ -78,25 +78,11 @@ export MAXTEXT_CKPT_PATH=<CKPT_PATH> # gs://my-bucket/my-checkpoint-directory/0/
 
 ## Dataset
 
-MaxText provides examples to work with [Common Crawl](https://commoncrawl.org/). The dataset is available in TFRecords format in a cloud bucket. MaxText provides scripts to copy the dataset to a Google Cloud Storage Bucket.
+This tutorial streams the [allenai/c4](https://huggingface.co/datasets/allenai/c4) dataset (stored in JSON format on the Hugging Face Hub, using the `en` subset) directly through the [Grain pipeline](../../guides/data_input_pipeline/data_input_grain.md) with `grain_file_type=hf`. No dataset download or separate dataset GCS bucket is required.
 
-### Common Crawl (c4) dataset setup
+For gated Hugging Face datasets, pass `hf_access_token=<YOUR_TOKEN>` (or log in via `hf auth login` above). To evaluate during training, set a positive `eval_interval` (for example, `eval_interval=5 eval_steps=10`) together with `hf_eval_split=validation`.
 
-Run these steps once per project prior to any local development or cluster experiments.
-
-1. Create two gcs buckets in your project, one for downloading and retrieving the dataset and the other for storing the logs.
-2. Download the dataset in your gcs bucket.
-
-MaxText assumes these GCS buckets are created in the same project and that it has permissions to read and write from them.
-
-```sh
-export PROJECT_ID=<PROJECT_ID>
-export DATASET_GCS_BUCKET=<DATASET_PATH> # e.g., gs://my-bucket/my-dataset
-
-bash tools/data_generation/download_dataset.sh ${PROJECT_ID?} ${DATASET_GCS_BUCKET?}
-```
-
-The above will download the c4 dataset to the GCS BUCKET.
+For other Grain-supported formats (such as ArrayRecord, Parquet, or TFRecord stored in GCS) and large multi-host training runs where you want to avoid Hugging Face Hub rate limits, see the [Grain pipeline guide](../../guides/data_input_pipeline/data_input_grain.md).
 
 ## Sample Full Fine tuning script
 
@@ -109,9 +95,11 @@ python3 -m maxtext.trainers.pre_train.train \
   load_parameters_path=${MAXTEXT_CKPT_PATH?} \
   model_name=${MODEL?} \
   dataset_type=grain \
-  grain_file_type=tfrecord \
-  dataset_path=${DATASET_GCS_BUCKET?} \
-  async_checkpointing=False  \
+  grain_file_type=hf \
+  hf_path=allenai/c4 \
+  hf_data_dir=en \
+  train_split=train \
+  async_checkpointing=False \
   steps=10 per_device_batch_size=1
 ```
 
