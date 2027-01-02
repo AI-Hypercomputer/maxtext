@@ -71,6 +71,18 @@ def _tokamax_cp_metadata_cls() -> type[Any]:
   )
 
 
+def _tokamax_bounded_hop_carry(num_hops: int, num_exact_heads: int) -> Any:
+  """Returns a Tokamax `BoundedHopCarry`, or raises a clear `ImportError`."""
+  try:
+    from tokamax._src.ops.kda import cp_utils  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+
+    return cp_utils.BoundedHopCarry(num_hops=num_hops, num_exact_heads=num_exact_heads)
+  except (ImportError, AttributeError) as e:
+    raise ImportError(
+        "gdn_cp_bounded_hops > 0 requires a tokamax build providing `tokamax._src.ops.kda.cp_utils.BoundedHopCarry`."
+    ) from e
+
+
 def _resolve_implementation(
     query: Array,
     implementation: str | Sequence[str] | None,
@@ -162,6 +174,8 @@ def tokamax_chunk_gated_delta_rule(
     segment_ids: Array | None = None,
     residual_checkpoint_name: str | None = TOKAMAX_GDN_RESIDUAL_CHECKPOINT_NAME,
     cp_residual_checkpoint_name: str | None = TOKAMAX_GDN_CP_RESIDUAL_CHECKPOINT_NAME,
+    cp_bounded_hops: int = 0,
+    cp_exact_heads: int = 0,
     implementation: str | Sequence[str] | None = None,
 ) -> tuple[Array, Array | None]:
   """Evaluates chunked Gated Delta Net via `tokamax.ops.gated_delta_net` in `[B, T, H, D]` layout.
@@ -189,6 +203,9 @@ def tokamax_chunk_gated_delta_rule(
     segment_ids: Optional `[B, T]` packed document segment IDs (`<= 0` for padding).
     residual_checkpoint_name: `jax.ad_checkpoint.checkpoint_name` tag for chunk state residuals.
     cp_residual_checkpoint_name: `jax.ad_checkpoint.checkpoint_name` tag for sequence-CP incoming state.
+    cp_bounded_hops: If > 0, sequence-CP builds each head's incoming state from only this many upstream ranks
+      when its truncation error bound allows. 0 keeps the exact cross-rank scan.
+    cp_exact_heads: With `cp_bounded_hops > 0`, heads per step that keep the exact cross-rank scan.
     implementation: Optional explicit Tokamax backend override (`"mosaic"` or `"xla"`).
 
   Returns:
@@ -246,6 +263,11 @@ def tokamax_chunk_gated_delta_rule(
         mesh=mesh,
         axis_name=active_cp_axes[0],
         cp_residual_checkpoint_name=cp_residual_checkpoint_name,
+        **(
+            {"bounded_hop_carry": _tokamax_bounded_hop_carry(cp_bounded_hops, cp_exact_heads)}
+            if cp_bounded_hops > 0
+            else {}
+        ),
     )
 
   call_kwargs = {
