@@ -325,7 +325,7 @@ class Profiler:
         if not self.upload_all_profiler_results:
           max_logging.log(f"Profiling one representative process per pipeline stage: processes {stage_procs}")
     self.profile_cleanly = config.profile_cleanly
-    self.xplane_trace_active = False
+    self._active = False  # whether an nsys / xplane trace is currently running on this process
     self.profile_period = config.profile_periodically_period
     self.start_initial_profile_step = self._set_first_profiler_step(config.skip_first_n_steps_for_profiler, offset_step)
     self.finished_initial_profile_step = self._set_last_profiler_step(config.profiler_steps, config.steps)
@@ -400,6 +400,12 @@ class Profiler:
   def activate(self, blocking_object=None, optional_postfix=""):
     """Start the profiler.
     nsys profiler becomes no-op when libcudart.so is not available on the system."""
+    if self._active or self._pp_session_active:
+      # Defensive: the step schedule never calls activate() while a trace is running. Checks a flag that every
+      # process shares (_pp_session_active) so that, in pipeline-profiling runs, all processes skip together
+      # instead of some of them entering the collectives below.
+      max_logging.log("Profiler already active; skipping activate().")
+      return
     if self.profile_cleanly and blocking_object is not None:
       jax.block_until_ready(blocking_object)
 
@@ -435,12 +441,13 @@ class Profiler:
         max_logging.log(f"WARNING: Failed to load library for nsys: {e}\n" "profiler has no effect")
         return
       self.libcudart.cudaProfilerStart()
+      self._active = True
     elif self.mode == "xplane":
       # Write metadata before start_trace so remote storage latency does not skew the first profiled step.
       if self.pipeline_stage_profiling_active:
         self._write_pipeline_trace_metadata()
       jax.profiler.start_trace(self.output_path, profiler_options=self.profiling_options)
-      self.xplane_trace_active = True
+      self._active = True
 
   def _write_pipeline_trace_metadata(self):
     """Writes the pipeline trace metadata sidecar next to this process's trace. Never raises."""
@@ -526,22 +533,21 @@ class Profiler:
     pp_session_active = self._pp_session_active
     self._pp_session_active = False
 
-    if self._should_profile():
+    if self._should_profile() and self._active:
+      # Nothing is running otherwise: deactivate() can be called more than once (e.g. by the step schedule and
+      # by train_loop when training stops early), and stop_trace() raises if no trace is active.
+      # Clear the flag before stopping so that a failed stop does not leave _active set, which would make a
+      # later deactivate() (e.g. the StopTraining handler) try to stop again.
+      self._active = False
       if self.mode == "nsys":
-        if self.libcudart is not None:
-          self.libcudart.cudaProfilerStop()
-        else:
-          max_logging.log("WARNING: library for nsys was not loaded \n" "profiler has no effect")
-          return
+        self.libcudart.cudaProfilerStop()
         # Popen() instead of run() for non-blocking behavior
         if shutil.which("gcloud") is not None:
           subprocess.Popen(["gcloud", "storage", "cp", "*nsys-rep", self.output_path])  # pylint: disable=consider-using-with
         else:
           max_logging.log("WARNING: gcloud is not installed or not found in the system's PATH. Skipping upload...")
-      elif self.mode == "xplane" and self.xplane_trace_active:
-        # train_loop also calls this when training stops early, possibly after the trace has ended.
+      elif self.mode == "xplane":
         jax.profiler.stop_trace()
-        self.xplane_trace_active = False
 
     if pp_session_active and self.mode == "xplane":
       # Unconditional across ALL processes so non-profiled processes do not deadlock waiting on the barrier.
