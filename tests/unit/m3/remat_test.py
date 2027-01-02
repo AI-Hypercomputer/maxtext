@@ -785,6 +785,7 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
               "moe_disp_ep_half",
               "moe_disp_ep_qtr",
               "moe_gate_up",
+              "moe_swiglu_hidden",
               "moe_routed_slots",
               "moe_routed_output",
               "qkv_proj",
