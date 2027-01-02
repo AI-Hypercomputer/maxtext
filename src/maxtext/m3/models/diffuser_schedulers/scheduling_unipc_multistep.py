@@ -29,6 +29,7 @@ from .scheduling_utils import (
     FlaxSchedulerMixin,
     FlaxSchedulerOutput,
     add_noise_common,
+    broadcast_to_shape_from_left,
     register_to_config,
 )
 
@@ -209,9 +210,6 @@ class FlaxUniPCMultistepScheduler(FlaxSchedulerMixin):
           " 'linspace', 'leading' or 'trailing'."
       )
 
-    # initial running values
-    sigmas = state.sigmas
-
     if self.config.use_flow_sigmas:
       sigmas = jnp.linspace(1.0, 1.0 / self.config.num_train_timesteps, num_inference_steps + 1)[:-1]
       sigmas = self.config.flow_shift * sigmas / (1 + (self.config.flow_shift - 1) * sigmas)
@@ -228,6 +226,7 @@ class FlaxUniPCMultistepScheduler(FlaxSchedulerMixin):
         )
       sigmas = jnp.concatenate([sigmas, jnp.array([sigma_last])]).astype(jnp.float32)
     else:  # Default case if none of the specialized sigmas are used
+      sigmas = ((1 - state.common.alphas_cumprod) / state.common.alphas_cumprod) ** 0.5
       sigmas = jnp.interp(timesteps, jnp.arange(0, len(sigmas)), sigmas)
       if self.config.final_sigmas_type == "sigma_min":
         sigma_last = ((1 - state.common.alphas_cumprod[0]) / state.common.alphas_cumprod[0]) ** 0.5
@@ -337,9 +336,9 @@ class FlaxUniPCMultistepScheduler(FlaxSchedulerMixin):
       rks, D1s = carry
       history_idx = self.config.solver_order - 2 - i
       mi = state.model_outputs[history_idx]
-      si_val = state.timestep_list[history_idx]
+      si = state.step_index - (i + 1)
 
-      alpha_si, sigma_si = self._sigma_to_alpha_sigma_t(state.sigmas[self.index_for_timestep(state, si_val)])
+      alpha_si, sigma_si = self._sigma_to_alpha_sigma_t(state.sigmas[si])
       lambda_si = jnp.log(alpha_si + 1e-10) - jnp.log(sigma_si + 1e-10)
 
       rk = (lambda_si - lambda_s0) / h
@@ -485,9 +484,9 @@ class FlaxUniPCMultistepScheduler(FlaxSchedulerMixin):
       # Get history from state buffer
       history_idx = self.config.solver_order - (i + 2)
       mi = state.model_outputs[history_idx]
-      si_val = state.timestep_list[history_idx]  # This is the actual timestep value
+      si = state.step_index - (i + 2)
 
-      alpha_si, sigma_si = self._sigma_to_alpha_sigma_t(state.sigmas[self.index_for_timestep(state, si_val)])
+      alpha_si, sigma_si = self._sigma_to_alpha_sigma_t(state.sigmas[si])
       lambda_si = jnp.log(alpha_si + 1e-10) - jnp.log(sigma_si + 1e-10)
 
       rk = (lambda_si - lambda_s0) / h
@@ -759,7 +758,24 @@ class FlaxUniPCMultistepScheduler(FlaxSchedulerMixin):
       noise: jnp.ndarray,
       timesteps: jnp.ndarray,
   ) -> jnp.ndarray:
-    return add_noise_common(state.common, original_samples, noise, timesteps)
+    """Adds noise to `original_samples` at `timesteps`."""
+    if not self.config.use_flow_sigmas:
+      return add_noise_common(state.common, original_samples, noise, timesteps)
+    if state.timesteps is None:
+      raise ValueError("Scheduler's `timesteps` is not set. Please call `set_timesteps` before `add_noise`.")
+    sigmas = state.sigmas.astype(original_samples.dtype)
+    noise = jnp.asarray(noise, dtype=original_samples.dtype)
+    schedule_timesteps = state.timesteps
+    flat_timesteps = jnp.atleast_1d(jnp.asarray(timesteps)).reshape(-1)
+    if state.begin_index is None:
+      step_indices = jax.vmap(lambda t: self.index_for_timestep(state, t, schedule_timesteps))(flat_timesteps)
+    elif state.step_index is not None:
+      step_indices = jnp.full((flat_timesteps.size,), state.step_index, dtype=jnp.int32)
+    else:
+      step_indices = jnp.full((flat_timesteps.size,), state.begin_index, dtype=jnp.int32)
+    sigma = broadcast_to_shape_from_left(sigmas[step_indices], original_samples.shape)
+    alpha_t, sigma_t = self._sigma_to_alpha_sigma_t(sigma)
+    return alpha_t * original_samples + sigma_t * noise
 
   def _sigma_to_alpha_sigma_t(self, sigma):
     if self.config.use_flow_sigmas:
