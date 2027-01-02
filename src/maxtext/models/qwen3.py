@@ -1158,6 +1158,267 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
     read_state_indices = jnp.clip(block_tables_sliced[batch_idx, read_col], 0, local_rows - 1)
     return write_state_indices.astype(jnp.int32), read_state_indices.astype(jnp.int32)
 
+  def _try_fused_tokamax_qkv(
+      self,
+      *,
+      qkv: Array,
+      a: Array,
+      b: Array,
+      packed_segment_ids: Array | None,
+      conv_kernel_size: int,
+      model_mode: str,
+      active_cache: Any,
+      gdn_head_axis: str,
+      head_sharding: jax.sharding.NamedSharding | None,
+  ) -> Array | None:
+    """Runs fused 3D qkv+conv1d+gate Tokamax GDN if eligible, else None."""
+    cfg = self.config
+    if not (
+        cfg.use_tokamax_gdn
+        and model_mode == MODEL_MODE_TRAIN
+        and active_cache is None
+        # Gate fused 3D qkv+conv1d+gate to packed training
+        # (`packed_segment_ids is not None`) to avoid unpacked HBM regressions
+        # (`remat_policy=none` saving both `qkv_raw` and `qkv_conv`) and
+        # preserve `_chunk_gdn_fwd_single_kernel`.
+        and packed_segment_ids is not None
+        and 1 <= conv_kernel_size <= 4
+        and tokamax_gdn.supports_fused_qkv()
+    ):
+      return None
+
+    conv_bias_val = (
+        self.conv1d.bias[...]
+        if getattr(self.conv1d, "bias", None) is not None
+        else None
+    )
+    conv_weight_2d = self.conv1d.kernel[...][:, 0, :]
+    a_log = jnp.asarray(self.A_log[...], dtype=jnp.float32)
+    dt_bias = jnp.asarray(self.dt_bias[...], dtype=jnp.float32)
+
+    bs_needs_concrete_mesh = (
+        getattr(cfg, "enable_batch_split", False)
+        and jax.sharding.get_abstract_mesh().empty
+    )
+    a_sharding = getattr(jax.typeof(a), "sharding", None)
+    has_active_mesh = isinstance(a_sharding, jax.sharding.NamedSharding) and (
+        not bs_needs_concrete_mesh
+        or (
+            self.mesh is not None
+            and not getattr(
+                a_sharding, "mesh", jax.sharding.AbstractMesh((), ())
+            ).empty
+        )
+    )
+    use_mesh = self.mesh is not None and (
+        cfg.shard_mode != ShardMode.EXPLICIT or has_active_mesh
+    )
+    if use_mesh:
+      assert self.mesh is not None
+      logical_rules, cp_axes_active, cp_axis_for_pspec, cp_len = (
+          get_gdn_cp_sharding_info(cfg, self.mesh)
+      )
+      cp_size = (
+          math.prod(self.mesh.shape[ax] for ax in cp_axes_active)
+          if cp_axes_active
+          else 1
+      )
+      use_head_cp, _ = resolve_gdn_cp_mode(
+          cfg, cp_size, self.num_k_heads, model_mode, prefer_head_cp=True
+      )
+      g_beta_pspec = logical_to_mesh_axes(
+          (KV_BATCH, cp_len, gdn_head_axis),
+          mesh=self.mesh,
+          rules=logical_rules,
+      )
+      if cp_axes_active and g_beta_pspec[1] is None:
+        g_beta_pspec = jax.sharding.PartitionSpec(
+            g_beta_pspec[0], cp_axis_for_pspec, *g_beta_pspec[2:]
+        )
+      g_beta_pspec = remove_incompatible_mesh_axes_from_partition_spec(
+          g_beta_pspec,
+          a.shape,
+          self.mesh,
+          dims=(0,),
+          allow_remove_axes=True,
+      )
+      if use_head_cp or g_beta_pspec[2] is not None:
+        return None
+
+      qkv_flat_pspec = jax.sharding.PartitionSpec(
+          g_beta_pspec[0], g_beta_pspec[1], None
+      )
+      out_4d_pspec = jax.sharding.PartitionSpec(
+          g_beta_pspec[0], g_beta_pspec[1], None, None
+      )
+      conv_w_pspec = jax.sharding.PartitionSpec(None, None)
+      conv_b_pspec = (
+          jax.sharding.PartitionSpec(None)
+          if conv_bias_val is not None
+          else jax.sharding.PartitionSpec()
+      )
+      head_1d_pspec = jax.sharding.PartitionSpec(None)
+      seg_pspec = jax.sharding.PartitionSpec(g_beta_pspec[0], g_beta_pspec[1])
+
+      qkv_sharded = qkv
+      a_sharded = a
+      b_sharded = b
+      seg_sharded = packed_segment_ids
+      if cfg.shard_mode == ShardMode.EXPLICIT:
+
+        def _reshard_fast(arr, spec):
+          target = (
+              jax.sharding.NamedSharding(self.mesh, spec)
+              if bs_needs_concrete_mesh
+              else spec
+          )
+          return jax.sharding.reshard(arr, target)
+
+        qkv_sharded = _reshard_fast(qkv, qkv_flat_pspec)
+        conv_weight_2d = _reshard_fast(conv_weight_2d, conv_w_pspec)
+        if conv_bias_val is not None:
+          conv_bias_val = _reshard_fast(conv_bias_val, conv_b_pspec)
+        a_sharded = _reshard_fast(a, g_beta_pspec)
+        b_sharded = _reshard_fast(b, g_beta_pspec)
+        a_log = _reshard_fast(a_log, head_1d_pspec)
+        dt_bias = _reshard_fast(dt_bias, head_1d_pspec)
+        seg_sharded = _reshard_fast(seg_sharded, seg_pspec)
+
+      cp_axes_for_scan = cp_axes_active or None
+
+      @functools.partial(
+          jax.shard_map,
+          mesh=self.mesh,
+          in_specs=(
+              qkv_flat_pspec,
+              conv_w_pspec,
+              conv_b_pspec,
+              g_beta_pspec,
+              g_beta_pspec,
+              head_1d_pspec,
+              head_1d_pspec,
+              seg_pspec,
+          ),
+          out_specs=out_4d_pspec,
+          check_vma=False,
+      )
+      def _shard_mapped_fused_tokamax(
+          qkv_l, cw_l, cb_l, a_l, b_l, alog_l, dtb_l, seg_l
+      ):
+        out, _ = tokamax_gdn.tokamax_fused_gated_delta_rule(
+            qkv=qkv_l,
+            conv_weight=cw_l,
+            conv_bias=cb_l,
+            a=a_l,
+            b=b_l,
+            a_log=alog_l,
+            delta_time_bias=dtb_l,
+            num_k_heads=self.num_k_heads,
+            num_v_heads=self.num_v_heads,
+            head_k_dim=self.head_k_dim,
+            head_v_dim=self.head_v_dim,
+            chunk_size=cfg.gdn_chunk_size,
+            use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
+            compute_dtype=cfg.dtype,
+            two_pass_bf16=cfg.gdn_two_pass_bf16,
+            mesh=self.mesh,
+            cp_axis=cp_axes_for_scan,
+            segment_ids=seg_l,
+        )
+        return out
+
+      core_attn_out = _shard_mapped_fused_tokamax(
+          qkv_sharded,
+          conv_weight_2d,
+          conv_bias_val,
+          a_sharded,
+          b_sharded,
+          a_log,
+          dt_bias,
+          seg_sharded,
+      )
+      if cfg.shard_mode == ShardMode.EXPLICIT and head_sharding is not None:
+        core_attn_out = jax.sharding.reshard(core_attn_out, head_sharding)
+    else:
+      core_attn_out, _ = tokamax_gdn.tokamax_fused_gated_delta_rule(
+          qkv=qkv,
+          conv_weight=conv_weight_2d,
+          conv_bias=conv_bias_val,
+          a=a,
+          b=b,
+          a_log=a_log,
+          delta_time_bias=dt_bias,
+          num_k_heads=self.num_k_heads,
+          num_v_heads=self.num_v_heads,
+          head_k_dim=self.head_k_dim,
+          head_v_dim=self.head_v_dim,
+          chunk_size=cfg.gdn_chunk_size,
+          use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
+          compute_dtype=cfg.dtype,
+          two_pass_bf16=cfg.gdn_two_pass_bf16,
+          segment_ids=packed_segment_ids,
+      )
+    return checkpoint_name(core_attn_out, "gdn_core_attn_out")
+
+  def _finish_gdn_output(
+      self,
+      *,
+      core_attn_out: Array,
+      z: Array,
+      batch: int,
+      seq_len: int,
+      model_mode: str,
+      use_fp8_projections: bool,
+      head_sharding: jax.sharding.NamedSharding | None,
+      flat_sharding: jax.sharding.NamedSharding | None,
+      out_sharding: jax.sharding.NamedSharding | None,
+      active_cache: Any,
+  ) -> tuple[Array, Any | None]:
+    """Applies gated RMSNorm and output projection (STEP D)."""
+    cfg = self.config
+    out_proj_token_minor = model_mode == MODEL_MODE_TRAIN and getattr(
+        cfg, "gdn_out_proj_token_minor", False
+    )
+    gated_norm_layout = (
+        getattr(cfg, "gdn_gated_norm_layout", "auto")
+        if out_proj_token_minor
+        else "auto"
+    )
+    if gated_norm_layout == "token_minor":
+      core_attn_out = _pin_gdn_gated_norm_layout(
+          core_attn_out, gated_norm_layout
+      )
+
+    # Apply the norm and gate. Output shape: (B, S, H_v, D_v)
+    gated_output_reshaped = self.norm(
+        core_attn_out, z, out_sharding=head_sharding
+    )
+    if gated_norm_layout in ("natural", "natural_fwd_bwd"):
+      gated_output_reshaped = _pin_gdn_gated_norm_layout(
+          gated_output_reshaped, gated_norm_layout
+      )
+
+    # Reshape back to a single feature dimension for the final projection.
+    # Shape from (B, S, H_v, D_v) -> (B, S, value_dim)
+    gated_output = jnp.reshape(
+        gated_output_reshaped,
+        (batch, seq_len, -1),
+        out_sharding=flat_sharding,
+    )
+    if out_proj_token_minor:
+      gated_output = max_utils.forward_layout_constraint(
+          gated_output, (0, 2, 1)
+      )
+
+    # Final output shape: (B, S, E)
+    if use_fp8_projections:
+      output = self._fp8_projection(self.out_proj, gated_output, "out_proj")
+    else:
+      output = self.out_proj(gated_output, out_sharding=out_sharding)
+    output = checkpoint_name(output, "out_proj")
+
+    return output, active_cache
+
   def __call__(
       self,
       hidden_states: Array,
@@ -1497,6 +1758,31 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
     )
     packed_segment_ids = decoder_segment_ids if use_packed_segments else None
     _, cp_axes_active_conv, _, _ = get_gdn_cp_sharding_info(cfg, self.mesh)
+
+    core_attn_out = self._try_fused_tokamax_qkv(
+        qkv=qkv,
+        a=a,
+        b=b,
+        packed_segment_ids=packed_segment_ids,
+        conv_kernel_size=conv_kernel_size,
+        model_mode=model_mode,
+        active_cache=active_cache,
+        gdn_head_axis=gdn_head_axis,
+        head_sharding=head_sharding,
+    )
+    if core_attn_out is not None:
+      return self._finish_gdn_output(
+          core_attn_out=core_attn_out,
+          z=z,
+          batch=batch,
+          seq_len=seq_len,
+          model_mode=model_mode,
+          use_fp8_projections=use_fp8_projections,
+          head_sharding=head_sharding,
+          flat_sharding=flat_sharding,
+          out_sharding=out_sharding,
+          active_cache=active_cache,
+      )
 
     conv_state = None
     recurrent_state = None
@@ -2046,32 +2332,18 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
     # =========================================================================
     # STEP D: Final Output Stage
     # =========================================================================
-
-    # The normalization and gating is applied per-head on the value dimension.
-    out_proj_token_minor = model_mode == MODEL_MODE_TRAIN and getattr(cfg, "gdn_out_proj_token_minor", False)
-    gated_norm_layout = getattr(cfg, "gdn_gated_norm_layout", "auto") if out_proj_token_minor else "auto"
-    if gated_norm_layout == "token_minor":
-      core_attn_out = _pin_gdn_gated_norm_layout(core_attn_out, gated_norm_layout)
-
-    # Apply the norm and gate. Output shape: (B, S, H_v, D_v)
-    gated_output_reshaped = self.norm(core_attn_out, z, out_sharding=head_sharding)
-    if gated_norm_layout in ("natural", "natural_fwd_bwd"):
-      gated_output_reshaped = _pin_gdn_gated_norm_layout(gated_output_reshaped, gated_norm_layout)
-
-    # Reshape back to a single feature dimension for the final projection.
-    # Shape from (B, S, H_v, D_v) -> (B, S, value_dim)
-    gated_output = jnp.reshape(gated_output_reshaped, (batch, seq_len, -1), out_sharding=flat_sharding)
-    if out_proj_token_minor:
-      gated_output = max_utils.forward_layout_constraint(gated_output, (0, 2, 1))
-
-    # Final output shape: (B, S, E)
-    if use_fp8_projections:
-      output = self._fp8_projection(self.out_proj, gated_output, "out_proj")
-    else:
-      output = self.out_proj(gated_output, out_sharding=out_sharding)
-    output = checkpoint_name(output, "out_proj")
-
-    return output, active_cache
+    return self._finish_gdn_output(
+        core_attn_out=core_attn_out,
+        z=z,
+        batch=batch,
+        seq_len=seq_len,
+        model_mode=model_mode,
+        use_fp8_projections=use_fp8_projections,
+        head_sharding=head_sharding,
+        flat_sharding=flat_sharding,
+        out_sharding=out_sharding,
+        active_cache=active_cache,
+    )
 
   def init_kv_caches(self, batch_size: int):
     """Initializes KVCache dynamically using the traced runtime batch size."""
