@@ -94,12 +94,8 @@ class Qwen3VLConfig(Qwen3Config):
     """Qwen3-VL does not implement `shard_mode='explicit'` yet (overrides `Qwen3Config`)."""
     return False
 
-  def supports_vllm_serving(self) -> bool:
-    """Qwen3-VL does not implement vLLM paged-cache serving yet (overrides `Qwen3Config`)."""
-    return False
-
   def supports_sharding_presets(self) -> bool:
-    """Qwen3-VL hardcodes `DefaultSharding` rather than `sharding_from_config` (overrides `Qwen3Config`)."""
+    """Qwen3-VL uses `DefaultSharding` for training rather than `sharding_from_config` (overrides `Qwen3Config`)."""
     return False
 
   MODEL_CONSTRUCTOR: ClassVar[str] = "qwen3_vl.modeling_qwen3_vl:create_qwen3_vl_model"
