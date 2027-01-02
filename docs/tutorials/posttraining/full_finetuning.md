@@ -111,6 +111,7 @@ python3 -m maxtext.trainers.pre_train.train \
   dataset_type=grain \
   grain_file_type=tfrecord \
   dataset_path=${DATASET_GCS_BUCKET?} \
+  dataset_name=c4/en:3.0.1 \
   async_checkpointing=False  \
   steps=10 per_device_batch_size=1
 ```
